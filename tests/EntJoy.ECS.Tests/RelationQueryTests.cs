@@ -138,10 +138,11 @@ namespace EntJoy.ECS.Tests
             // 双组件 + 关系过滤：只返回 A 的 5 个孩子（含 Position+Velocity）
             int count = 0;
             float sumX = 0;
-            foreach (var r in world.Query<Position, Velocity>().WithRelationship<ChildOf>(parentA))
+            foreach (var chunk in world.Query<Position, Velocity>().WithRelationship<ChildOf>(parentA))
             {
-                count++;
-                sumX += r.Comp0.X;
+                var positions = chunk.ReadOnlySpan<Position>();
+                count += chunk.Count;
+                for (int i = 0; i < positions.Length; i++) sumX += positions[i].X;
             }
             Assert.Equal(5, count);
             Assert.Equal(0 + 1 + 2 + 3 + 4, (int)sumX);  // X = 0..4 精确
@@ -162,11 +163,11 @@ namespace EntJoy.ECS.Tests
 
             // 双组件 + 关系过滤 + enabled 过滤（都启用）→ 4 个
             int count = 0;
-            foreach (var r in world.Query<Position, Velocity>()
+            foreach (var chunk in world.Query<Position, Velocity>()
                 .WithRelationship<ChildOf>(parent)
                 .WithEnabled<RelActiveComponent>())
             {
-                count++;
+                count += chunk.Count;
             }
             Assert.Equal(4, count);
         }

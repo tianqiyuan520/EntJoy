@@ -139,9 +139,9 @@ namespace EntJoy.ECS.Tests
 
             // WithRelationship<ChildOf>(parentA) 只返回 A 的 10 个子实体
             int count = 0;
-            foreach (var r in world.Query<Position>().WithRelationship<ChildOf>(parentA))
+            foreach (var chunk in world.Query<Position>().WithRelationship<ChildOf>(parentA))
             {
-                count++;
+                count += chunk.Count;
             }
             Assert.Equal(10, count);
         }
@@ -157,13 +157,13 @@ namespace EntJoy.ECS.Tests
             em.AddRelationship<ChildOf>(child, parent);
 
             int singleCount = 0;
-            foreach (var r in world.Query<Position>().WithRelationship<ChildOf>(parent)) singleCount++;
+            foreach (var chunk in world.Query<Position>().WithRelationship<ChildOf>(parent)) singleCount += chunk.Count;
             Assert.Equal(1, singleCount);
 
             em.DestroyEntity(parent);
             // target 已销毁（version 失效）→ 过滤不命中
             int emptyCount = 0;
-            foreach (var r in world.Query<Position>().WithRelationship<ChildOf>(parent)) emptyCount++;
+            foreach (var chunk in world.Query<Position>().WithRelationship<ChildOf>(parent)) emptyCount += chunk.Count;
             Assert.Equal(0, emptyCount);
         }
 

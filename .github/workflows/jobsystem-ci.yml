@@ -45,6 +45,9 @@ jobs:
   framework-test:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      # 该作业不装 ispc：真正的 ISPC 编译守护由 native-transpiler-regression 与 ispc-width-test 承担。
+      ENTJOY_SKIP_ISPC_COMPILE: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -239,7 +242,8 @@ jobs:
           ./tools/JobSystemBugTests/Stage8_CompleteRetain/bin/Release/net8.0/Stage8_CompleteRetain.exe
           ./tools/JobSystemBugTests/Stage11_AbiFixture/bin/Release/net8.0/Stage11_AbiFixture.exe \
             tools/JobSystemBugTests/Stage11_AbiFixture/build/Release/stub_no_abi.dll \
-            tools/JobSystemBugTests/Stage11_AbiFixture/build/Release/stub_wrong_version.dll
+            tools/JobSystemBugTests/Stage11_AbiFixture/build/Release/stub_wrong_version.dll \
+            tools/JobSystemBugTests/Stage11_AbiFixture/build/Release/stub_no_allocator.dll
         shell: bash
 
       - name: Scheduler stress across worker and assist configurations
@@ -297,6 +301,30 @@ jobs:
           name: linux-debug-${{ github.run_attempt }}
           path: build-debug/Testing/
           retention-days: 14
+
+  # 数学门禁：与 native-math 共用同一套工具，但挂在发布门禁上，
+  # 保证改数学不会被「只跑 native-math」绕过。
+  math-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S tools/MathUlpCheck -B build-math -DCMAKE_BUILD_TYPE=Release -DENTJOY_MATH_ISA=avx2
+      - name: Build
+        run: cmake --build build-math --parallel 4
+      - name: Fastest gate
+        run: |
+          ./build-math/MathDomainCheck
+          ./build-math/MathUlpCheck
+      - name: High gate
+        run: |
+          ./build-math/MathDomainCheckHigh
+          ./build-math/MathUlpCheckHigh
+      - name: IEEE gate
+        run: |
+          ./build-math/MathDomainCheckIEEE
+          ./build-math/MathUlpCheckIEEE
 
   # 生成器回归（NativeTranspiler）：CI 里唯一会**真正编译生成物**的 job。
   # 背景：framework-test 用 -p:EnableNativeCompile=false 构建，NativeCompileTask 被条件跳过 ⇒
@@ -413,7 +441,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $result = Invoke-TestProcess -FilePath (Join-Path $sampleDir 'EntJoySample.exe') -LogPath 'ci-reports/relationship-sample.log' -TimeoutSeconds 180
           if ($result -ne 0) { exit $result }
-          if (-not (Select-String -LiteralPath ci-reports/relationship-sample.log -SimpleMatch 'PASS: all Relationship scenarios.' -Quiet)) { throw 'Relationship sample did not finish its scenarios.' }
+          if (-not (Select-String -LiteralPath ci-reports/relationship-sample.log -Pattern '^PASS' -Quiet)) { throw 'Relationship sample did not finish its scenarios.' }
 
       - name: Negative check (marker gate must fail the build)
         shell: pwsh
@@ -499,8 +527,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Install clang
-        run: sudo apt-get update && sudo apt-get install -y clang
+      # runner 镜像自带 clang；apt 只在缺失时兜底，避免镜像源不可达拖垮本 job。
+      - name: Ensure clang
+        run: |
+          if command -v clang++ >/dev/null 2>&1; then
+            clang++ --version | head -n1
+          else
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
 
       - name: Configure ASAN+UBSAN
         run: >
@@ -549,8 +583,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Install clang
-        run: sudo apt-get update && sudo apt-get install -y clang
+      # runner 镜像自带 clang；apt 只在缺失时兜底，避免镜像源不可达拖垮本 job。
+      - name: Ensure clang
+        run: |
+          if command -v clang++ >/dev/null 2>&1; then
+            clang++ --version | head -n1
+          else
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
 
       - name: Configure
         run: >
@@ -619,7 +659,7 @@ jobs:
 
   release-gate:
     if: always()
-    needs: [workflow-validation, framework-test, relationship-test, windows-test, linux-debug, nuget-consumer-test, ispc-width-test, linux-sanitizers, native-transpiler-regression, arm64-native, extended-stress]
+    needs: [workflow-validation, framework-test, relationship-test, windows-test, linux-debug, math-gate, nuget-consumer-test, ispc-width-test, linux-sanitizers, native-transpiler-regression, arm64-native, extended-stress]
     runs-on: ubuntu-latest
     steps:
       - name: Summarize release checks

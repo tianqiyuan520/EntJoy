@@ -108,8 +108,9 @@ namespace EntJoySample.ECS
         private static SortedSet<float> Snapshot(World world)
         {
             var set = new SortedSet<float>();
-            foreach (var r in world.Query<Position, Velocity>())
-                set.Add(r.Comp0.X);
+            foreach (var chunk in world.Query<Position, Velocity>())
+                foreach (ref readonly var position in chunk.ReadOnlySpan<Position>())
+                    set.Add(position.X);
             return set;
         }
 

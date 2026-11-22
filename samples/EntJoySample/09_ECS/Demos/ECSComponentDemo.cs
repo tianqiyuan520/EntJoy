@@ -28,15 +28,20 @@ namespace EntJoySample.ECS
                 entities[i] = e;
             }
 
-            // Query 遍历（生成器补齐接口后，双组件强类型遍历）
+            // Query 按 Chunk 返回连续组件列。
             Console.WriteLine("--- Query<GenPosition, GenVelocity>() ---");
             int count = 0;
             long sumX = 0;
-            foreach (var r in world.Query<GenPosition, GenVelocity>())
+            foreach (var chunk in world.Query<GenPosition, GenVelocity>())
             {
-                sumX += (long)r.Comp0.X;
-                r.Comp0.X += r.Comp1.X;
-                count++;
+                var positions = chunk.Span<GenPosition>();
+                var velocities = chunk.ReadOnlySpan<GenVelocity>();
+                for (int i = 0; i < chunk.Count; i++)
+                {
+                    sumX += (long)positions[i].X;
+                    positions[i].X += velocities[i].X;
+                    count++;
+                }
             }
             Console.WriteLine($"  matched {count} entities (expect 3), sumX={sumX} (expect 0+10+20=30)");
             Console.WriteLine($"  {(count == 3 && sumX == 30 ? "OK" : "BAD")}\n");

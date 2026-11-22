@@ -20,8 +20,9 @@ namespace EntJoySample.ECS
             public void OnUpdate()
             {
                 long sum = 0;
-                foreach (var r in World.DefaultWorld.Query<Position, Velocity>())
-                    sum += (long)r.Comp0.X;
+                foreach (var chunk in World.DefaultWorld.Query<Position, Velocity>())
+                    foreach (ref readonly var position in chunk.ReadOnlySpan<Position>())
+                        sum += (long)position.X;
                 TotalSum = sum;
             }
         }

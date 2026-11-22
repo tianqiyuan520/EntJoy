@@ -105,8 +105,8 @@ namespace EntJoy.ECS.Tests
             em.AddRelationship<Owns>(e4, bow);
 
             int swordCount = 0, bowCount = 0;
-            foreach (var r in world.Query<Position>().WithRelationship<Owns>(sword)) swordCount++;
-            foreach (var r in world.Query<Position>().WithRelationship<Owns>(bow)) bowCount++;
+            foreach (var chunk in world.Query<Position>().WithRelationship<Owns>(sword)) swordCount += chunk.Count;
+            foreach (var chunk in world.Query<Position>().WithRelationship<Owns>(bow)) bowCount += chunk.Count;
             Assert.Equal(2, swordCount);
             Assert.Equal(2, bowCount);
         }

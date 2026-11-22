@@ -49,11 +49,16 @@ namespace EntJoy.ECS.Tests
 
             int count = 0;
             long sumX = 0;
-            foreach (var r in world.Query<AutoPos, AutoVel>())
+            foreach (var chunk in world.Query<AutoPos, AutoVel>())
             {
-                sumX += (long)r.Comp0.X;
-                Assert.Equal(1, (int)r.Comp1.X);
-                count++;
+                var positions = chunk.ReadOnlySpan<AutoPos>();
+                var velocities = chunk.ReadOnlySpan<AutoVel>();
+                for (int i = 0; i < chunk.Count; i++)
+                {
+                    sumX += (long)positions[i].X;
+                    Assert.Equal(1, (int)velocities[i].X);
+                    count++;
+                }
             }
 
             Assert.Equal(3, count);
@@ -71,10 +76,14 @@ namespace EntJoy.ECS.Tests
             em.AddComponent(e, new AutoVel { X = 7, Y = 8 });
 
             int count = 0;
-            foreach (var r in world.Query<AutoPos, AutoVel>())
+            foreach (var chunk in world.Query<AutoPos, AutoVel>())
             {
-                Assert.Equal(7, (int)r.Comp1.X);
-                count++;
+                var velocities = chunk.ReadOnlySpan<AutoVel>();
+                for (int i = 0; i < velocities.Length; i++)
+                {
+                    Assert.Equal(7, (int)velocities[i].X);
+                    count++;
+                }
             }
             Assert.Equal(1, count);
 

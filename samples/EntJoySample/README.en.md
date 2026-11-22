@@ -15,7 +15,7 @@ Usage examples, correctness checks, and benchmarks. The default entry point is `
 | [05 GridSearch](05_Algorithms/GridSearch) | Grid search, nearest points, and range queries |
 | [06 HotField](06_HotFieldHandle) | Shared storage for object fields and SoA |
 | [08 Random Access](08_EntityRandomAccess) | Entity random-access costs |
-| [09 ECS](09_ECS) | Queries, change tracking, Systems, events, relations, Observers, and snapshots |
+| [09 ECS](09_ECS) | Queries, iteration safety and deferred structural changes, change tracking, Systems, events, relations, Observers, and snapshots |
 | [10 SIMD](10_SIMD) | C#/C++/AutoSIMD/ISPC correctness and performance |
 | [12 Native Lookup](12_EntityNativeLookup) | Entity lookup, cross-Chunk access, and ECB bulk operations |
 | [13 Enable Bitmap](13_EnableBitMapNative) | Component enable bitmaps and native jobs |
@@ -39,6 +39,13 @@ For example, run Native Execution:
 ```powershell
 dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-incremental -p:ENTJOY_STARTUP=EntJoySample.NativeExecution.Program
 .\bin\EntJoySample.exe
+```
+
+Run the query iteration safety sample to verify rejected immediate structural changes during iteration, deferred playback through `BeginDeferred()`, and stale query-result invalidation:
+
+```powershell
+dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-incremental -p:ENTJOY_STARTUP=EntJoySample.ECS.QueryIterationSafetyProgram -o artifacts/query-iteration-safety-sample
+dotnet artifacts/query-iteration-safety-sample/EntJoySample.dll
 ```
 
 `IJobChunkMoveCompareTest` also needs `-p:ENTJOY_SAMPLE_SET=movecompare`. The default AutoSIMD sample set and the move comparison set are mutually exclusive.

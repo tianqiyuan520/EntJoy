@@ -3,6 +3,143 @@ using System.Runtime.CompilerServices;
 
 namespace EntJoy.ECS
 {
+    public unsafe ref struct ChunkEnumerator<T0> where T0 : struct
+    {
+        private static readonly ComponentType[] Columns = { typeof(T0) };
+        private QueryTraversalCursor _cursor;
+        private readonly QueryReadState _readState;
+        private readonly EntityManager.QueryIterationLease _iterationLease;
+        private ChunkResult<T0> _current;
+        private bool _hasCurrent;
+        private bool _completed;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ChunkEnumerator(EntityManager manager, QueryBuilder builder)
+        {
+            var lease = manager.EnterQueryIteration();
+            try
+            {
+                _cursor = new QueryTraversalCursor(manager, builder, Columns);
+                _readState = new QueryReadState(manager, builder.HasRelationshipFilter || ComponentTypeManager.IsRelationType<T0>());
+                _iterationLease = lease;
+                _current = default;
+                _hasCurrent = false;
+                _completed = false;
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool MoveNext()
+        {
+            if (_completed) return false;
+            _iterationLease.Validate();
+            QueryTraversalCursor.Next(ref _cursor);
+            if (_cursor.HasChunk)
+            {
+                _hasCurrent = true;
+                return true;
+            }
+            Dispose();
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SetCurrent()
+            => _current = new ChunkResult<T0>(in _cursor.ChunkReference, _cursor.ComponentBase(0), _cursor.Slot, _cursor.RangeEnd - _cursor.Slot, _readState);
+
+        public void Dispose()
+        {
+            _completed = true;
+            _hasCurrent = false;
+            _iterationLease.Dispose();
+        }
+
+        public ref readonly ChunkResult<T0> Current
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                if (!_hasCurrent) throw new InvalidOperationException("The enumerator is not positioned on a chunk.");
+                _iterationLease.Validate();
+                SetCurrent();
+                return ref _current;
+            }
+        }
+    }
+
+    public unsafe readonly ref struct ChunkResult<T0> where T0 : struct
+    {
+        private readonly ref readonly Chunk _chunk;
+        private readonly nint _base0;
+        private readonly int _start;
+        private readonly int _count;
+        private readonly QueryReadState _readState;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ChunkResult(in Chunk chunk, nint base0, int start, int count, QueryReadState readState)
+        {
+            _chunk = ref chunk;
+            _base0 = base0;
+            _start = start;
+            _count = count;
+            _readState = readState;
+        }
+
+        public int Count { [MethodImpl(MethodImplOptions.AggressiveInlining)] get { _readState.ValidateTracked(); return _count; } }
+        public int Length { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Count; }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Span<T0> GetSpan0()
+        {
+            ComponentTypeManager.CheckWritableAccess<T0>(_readState);
+            if (_base0 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+            return new Span<T0>((void*)((byte*)_base0 + _start * Unsafe.SizeOf<T0>()), _count);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ReadOnlySpan<T0> GetReadOnlySpan0()
+        {
+            _readState.ValidateTracked();
+            if (_base0 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+            return new ReadOnlySpan<T0>((void*)((byte*)_base0 + _start * Unsafe.SizeOf<T0>()), _count);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Span<T> Span<T>() where T : struct
+        {
+            ComponentTypeManager.CheckWritableAccess<T>(_readState);
+            if (typeof(T) == typeof(T0))
+            {
+                if (_base0 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+                return new Span<T>((void*)((byte*)_base0 + _start * Unsafe.SizeOf<T>()), _count);
+            }
+            int index = _chunk.Archetype.GetComponentTypeIndex<T>();
+            if (_chunk.Archetype.Types[index].IsShared) throw new NotSupportedException("Shared components have no per-entity column.");
+            void* pointer = (void*)_chunk.GetComponentArrayPointer(index);
+            return new Span<T>((void*)((byte*)pointer + _start * Unsafe.SizeOf<T>()), _count);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ReadOnlySpan<T> ReadOnlySpan<T>() where T : struct
+        {
+            _readState.ValidateTracked();
+            if (typeof(T) == typeof(T0))
+            {
+                if (_base0 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+                return new ReadOnlySpan<T>((void*)((byte*)_base0 + _start * Unsafe.SizeOf<T>()), _count);
+            }
+            int index = _chunk.Archetype.GetComponentTypeIndex<T>();
+            if (_chunk.Archetype.Types[index].IsShared) throw new NotSupportedException("Shared components have no per-entity column.");
+            void* pointer = (void*)_chunk.GetComponentArrayPointer(index);
+            return new ReadOnlySpan<T>((void*)((byte*)pointer + _start * Unsafe.SizeOf<T>()), _count);
+        }
+    }
+
     public unsafe ref struct ChunkEnumerable<T0, T1> where T0 : struct where T1 : struct
     {
         private readonly EntityManager _entityManager;
@@ -14,133 +151,199 @@ namespace EntJoy.ECS
             _builder = builder;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ChunkEnumerator<T0, T1> GetEnumerator()
             => new ChunkEnumerator<T0, T1>(_entityManager, _builder);
+
+        /// <summary>按块推进、逐实体回调：不构造查询结果，循环体在块循环里展开。</summary>
+        public void ForEach<TIter>(ref TIter body) where TIter : struct, IEntityForEach<T0, T1>
+        {
+            foreach (var chunk in this)
+            {
+                var c0 = chunk.GetSpan0();
+                var c1 = chunk.GetSpan1();
+#if DEBUG
+                for (int i = 0; i < c0.Length; i++)
+                {
+                    chunk.ValidateBorrow();
+                    body.Execute(ref c0[i], ref c1[i]);
+                }
+#else
+                for (int i = 0; i < c0.Length; i++) body.Execute(ref c0[i], ref c1[i]);
+#endif
+            }
+        }
     }
 
     public unsafe ref struct ChunkEnumerator<T0, T1> where T0 : struct where T1 : struct
     {
-        private readonly EntityManager _entityManager;
-        private readonly QueryBuilder _builder;
+        private static readonly ComponentType[] Columns = ComponentTypes<T0, T1>.Share;
+        private QueryTraversalCursor _cursor;
         private readonly QueryReadState _readState;
-        private int _archIndex;
-        private int _chunkIndex;
-        private Archetype _currentArch;
-        private Chunk _currentChunk;
-        private int _t0Idx;
-        private int _t1Idx;
+        private readonly EntityManager.QueryIterationLease _iterationLease;
+        private ChunkResult<T0, T1> _current;
+        private bool _hasCurrent;
+        private bool _completed;
 
-        internal ChunkEnumerator(EntityManager em, QueryBuilder builder)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ChunkEnumerator(EntityManager manager, QueryBuilder builder)
         {
-            _entityManager = em;
-            _builder = builder;
-            _archIndex = 0;
-            _chunkIndex = 0;
-            _currentArch = null;
-            _currentChunk = default;
-            _t0Idx = -1;
-            _t1Idx = -1;
-            if (builder.HasRelationshipFilter) throw new NotSupportedException("Chunk queries do not expose per-entity relationship masks; use an entity query.");
-            _readState = new QueryReadState(em, ComponentTypeManager.IsRelationType<T0>() || ComponentTypeManager.IsRelationType<T1>());
+            var lease = manager.EnterQueryIteration();
+            try
+            {
+                _cursor = new QueryTraversalCursor(manager, builder, Columns);
+                _readState = new QueryReadState(manager, builder.HasRelationshipFilter || ComponentTypeManager.IsRelationType<T0>() || ComponentTypeManager.IsRelationType<T1>());
+                _iterationLease = lease;
+                _current = default;
+                _hasCurrent = false;
+                _completed = false;
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
         }
 
-        private bool MoveNextArchetype()
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool MoveNext()
         {
-            while (_archIndex < _entityManager.Archetypes.Length)
+            if (_completed) return false;
+            _iterationLease.Validate();
+            QueryTraversalCursor.Next(ref _cursor);
+            if (_cursor.HasChunk)
             {
-                var arch = _entityManager.Archetypes[_archIndex];
-                _archIndex++;
-                if (arch != null && arch.IsMatch(_builder))
-                {
-                    _currentArch = arch;
-                    _t0Idx = arch.GetComponentTypeIndex<T0>();
-                    _t1Idx = arch.GetComponentTypeIndex<T1>();
-                    _chunkIndex = 0;
-                    return MoveNextChunk();
-                }
+                _hasCurrent = true;
+                return true;
             }
+            Dispose();
             return false;
         }
 
-        private bool MoveNextChunk()
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SetCurrent()
+            => _current = new ChunkResult<T0, T1>(in _cursor.ChunkReference, _cursor.ComponentBase(0), _cursor.ComponentBase(1), _cursor.Slot, _cursor.RangeEnd - _cursor.Slot, _readState);
+
+        public void Dispose()
         {
-            if (_currentArch == null) return false;
-            var chunks = _currentArch.ChunkList;
-            while (_chunkIndex < chunks.Count)
-            {
-                _currentChunk = chunks[_chunkIndex];
-                _chunkIndex++;
-                if (_currentChunk.EntityCount > 0)
-                {
-                    return true;
-                }
-            }
-            _currentChunk = default;
-            return MoveNextArchetype();
+            _completed = true;
+            _hasCurrent = false;
+            _iterationLease.Dispose();
         }
 
-        public bool MoveNext()
+        public ref readonly ChunkResult<T0, T1> Current
         {
-            _readState.Validate();
-            if (_currentArch == null)
-            {
-                return MoveNextArchetype();
-            }
-            // 循环跳过空 chunk，而不是遇到空的就终止
-            while (_chunkIndex < _currentArch.ChunkList.Count)
-            {
-                _currentChunk = _currentArch.ChunkList[_chunkIndex];
-                _chunkIndex++;
-                if (_currentChunk.EntityCount > 0)
-                    return true;
-            }
-            return MoveNextArchetype();
-        }
-
-        public ChunkResult<T0, T1> Current
-        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
-                _readState.Validate();
-                if (_currentChunk.MemoryBlock == nint.Zero) throw new InvalidOperationException();
-                return new ChunkResult<T0, T1>(_currentChunk, _t0Idx, _t1Idx, _readState);
+                if (!_hasCurrent) throw new InvalidOperationException("The enumerator is not positioned on a chunk.");
+                _iterationLease.Validate();
+                SetCurrent();
+                return ref _current;
             }
         }
-
-
     }
 
     public unsafe readonly ref struct ChunkResult<T0, T1> where T0 : struct where T1 : struct
     {
-        private readonly Chunk _chunk;
-        private readonly int _t0Idx;
-        private readonly int _t1Idx;
+        private readonly ref readonly Chunk _chunk;
+        private readonly nint _base0;
+        private readonly nint _base1;
+        private readonly int _start;
+        private readonly int _count;
         private readonly QueryReadState _readState;
 
-        internal ChunkResult(Chunk chunk, int t0Idx, int t1Idx, QueryReadState readState = default)
+#if DEBUG
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void ValidateBorrow() => _readState.ValidateTracked();
+#endif
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ChunkResult(in Chunk chunk, nint base0, nint base1, int start, int count, QueryReadState readState)
         {
-            _chunk = chunk;
-            _t0Idx = t0Idx;
-            _t1Idx = t1Idx;
+            _chunk = ref chunk;
+            _base0 = base0;
+            _base1 = base1;
+            _start = start;
+            _count = count;
             _readState = readState;
         }
 
-        public int Length { get { _readState.Validate(); return _chunk.EntityCount; } }
+        public int Length { [MethodImpl(MethodImplOptions.AggressiveInlining)] get { _readState.ValidateTracked(); return _count; } }
+        public int Count { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Length; }
 
-        public T0* GetPtr0() { _readState.Validate(); return (T0*)_chunk.GetComponentArrayPointer(_t0Idx); }
-        public T1* GetPtr1() { _readState.Validate(); return (T1*)_chunk.GetComponentArrayPointer(_t1Idx); }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public T0* GetPtr0() { ComponentTypeManager.CheckWritableAccess<T0>(_readState); if (_base0 == 0) throw new NotSupportedException("Shared components have no per-entity column."); return (T0*)_base0 + _start; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public T1* GetPtr1() { ComponentTypeManager.CheckWritableAccess<T1>(_readState); if (_base1 == 0) throw new NotSupportedException("Shared components have no per-entity column."); return (T1*)_base1 + _start; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Span<T0> GetSpan0()
         {
-            ComponentTypeManager.CheckWritableAccess<T0>();
-            return new Span<T0>(GetPtr0(), Length);
+            ComponentTypeManager.CheckWritableAccess<T0>(_readState);
+            if (_base0 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+            return new Span<T0>((void*)((byte*)_base0 + _start * Unsafe.SizeOf<T0>()), _count);
         }
-        public ReadOnlySpan<T0> GetReadOnlySpan0() => new ReadOnlySpan<T0>(GetPtr0(), Length);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ReadOnlySpan<T0> GetReadOnlySpan0()
+        {
+            _readState.ValidateTracked();
+            if (_base0 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+            return new ReadOnlySpan<T0>((void*)((byte*)_base0 + _start * Unsafe.SizeOf<T0>()), _count);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Span<T1> GetSpan1()
         {
-            ComponentTypeManager.CheckWritableAccess<T1>();
-            return new Span<T1>(GetPtr1(), Length);
+            ComponentTypeManager.CheckWritableAccess<T1>(_readState);
+            if (_base1 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+            return new Span<T1>((T1*)_base1 + _start, _count);
         }
-        public ReadOnlySpan<T1> GetReadOnlySpan1() => new ReadOnlySpan<T1>(GetPtr1(), Length);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ReadOnlySpan<T1> GetReadOnlySpan1()
+        {
+            _readState.ValidateTracked();
+            if (_base1 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+            return new ReadOnlySpan<T1>((T1*)_base1 + _start, _count);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Span<T> Span<T>() where T : struct
+        {
+            ComponentTypeManager.CheckWritableAccess<T>(_readState);
+            if (typeof(T) == typeof(T0))
+            {
+                if (_base0 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+                return new Span<T>((void*)((byte*)_base0 + _start * Unsafe.SizeOf<T>()), _count);
+            }
+            if (typeof(T) == typeof(T1))
+            {
+                if (_base1 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+                return new Span<T>((void*)((byte*)_base1 + _start * Unsafe.SizeOf<T>()), _count);
+            }
+            int index = _chunk.Archetype.GetComponentTypeIndex<T>();
+            if (_chunk.Archetype.Types[index].IsShared) throw new NotSupportedException("Shared components have no per-entity column.");
+            void* pointer = (void*)_chunk.GetComponentArrayPointer(index);
+            return new Span<T>((void*)((byte*)pointer + _start * Unsafe.SizeOf<T>()), _count);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ReadOnlySpan<T> ReadOnlySpan<T>() where T : struct
+        {
+            _readState.ValidateTracked();
+            if (typeof(T) == typeof(T0))
+            {
+                if (_base0 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+                return new ReadOnlySpan<T>((void*)((byte*)_base0 + _start * Unsafe.SizeOf<T>()), _count);
+            }
+            if (typeof(T) == typeof(T1))
+            {
+                if (_base1 == 0) throw new NotSupportedException("Shared components have no per-entity column.");
+                return new ReadOnlySpan<T>((void*)((byte*)_base1 + _start * Unsafe.SizeOf<T>()), _count);
+            }
+            int index = _chunk.Archetype.GetComponentTypeIndex<T>();
+            if (_chunk.Archetype.Types[index].IsShared) throw new NotSupportedException("Shared components have no per-entity column.");
+            void* pointer = (void*)_chunk.GetComponentArrayPointer(index);
+            return new ReadOnlySpan<T>((void*)((byte*)pointer + _start * Unsafe.SizeOf<T>()), _count);
+        }
 
         /// <summary>
         /// 获取指定 enableable 组件的位图掩码。
@@ -151,11 +354,12 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public unsafe BitMask GetEnabledMask<T>() where T : struct, IEnableableComponent
         {
+            _readState.ValidateTracked();
             int idx = _chunk.Archetype.GetComponentTypeIndex<T>();
             ulong* ptr = _chunk.GetEnableBitMapPointer(idx);
             if (ptr == null)
                 throw new InvalidOperationException($"Component {typeof(T).Name} is not enableable.");
-            return new BitMask(ptr, Length);
+            return new BitMask(ptr, Length, _start);
         }
 
         /// <summary>
@@ -164,8 +368,9 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool IsComponentEnabled<T>(int entityIndex) where T : struct, IEnableableComponent
         {
+            _readState.ValidateTracked();
             int idx = _chunk.Archetype.GetComponentTypeIndex<T>();
-            return _chunk.GetComponentEnabled(idx, entityIndex);
+            return _chunk.GetComponentEnabled(idx, _start + entityIndex);
         }
 
         /// <summary>
@@ -174,8 +379,9 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SetComponentEnabled<T>(int entityIndex, bool enabled) where T : struct, IEnableableComponent
         {
+            _readState.ValidateTracked();
             int idx = _chunk.Archetype.GetComponentTypeIndex<T>();
-            _chunk.SetComponentEnabled(idx, entityIndex, enabled);
+            _chunk.SetComponentEnabled(idx, _start + entityIndex, enabled);
         }
     }
 

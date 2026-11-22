@@ -19,8 +19,8 @@ namespace EntJoySample.ECS
             {
                 LastWorldName = World.DefaultWorld.Name;
                 LastEntityCount = 0;
-                foreach (var _ in World.DefaultWorld.Query<Position, Velocity>())
-                    LastEntityCount++;
+                foreach (var chunk in World.DefaultWorld.Query<Position, Velocity>())
+                    LastEntityCount += chunk.Count;
             }
         }
 

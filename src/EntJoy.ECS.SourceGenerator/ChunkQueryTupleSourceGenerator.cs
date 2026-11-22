@@ -21,18 +21,26 @@ namespace EntJoy.ECS.SourceGenerator
     {
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
-            var arityProvider = context.SyntaxProvider
+            var queryArityProvider = context.SyntaxProvider
+                .CreateSyntaxProvider(
+                    predicate: static (node, _) => TupleQuerySyntax.IsCandidate(node, Config.QueryMethod),
+                    transform: static (ctx, ct) => TupleQuerySyntax.GetArity(ctx, ct, Config.WorldFullName))
+                .Where(static n => n > 0);
+
+            var chunkArityProvider = context.SyntaxProvider
                 .CreateSyntaxProvider(
                     predicate: static (node, _) => TupleQuerySyntax.IsCandidate(node, Config.QueryChunksMethod),
                     transform: static (ctx, ct) => TupleQuerySyntax.GetArity(ctx, ct, Config.WorldFullName))
                 .Where(static n => n > 0);
 
-            var collected = arityProvider.Collect();
+            var collected = queryArityProvider.Collect().Combine(chunkArityProvider.Collect());
 
             context.RegisterSourceOutput(collected, static (spc, arities) =>
             {
                 var unique = new SortedSet<int>();
-                foreach (var n in arities)
+                foreach (var n in arities.Left)
+                    if (n > 0) unique.Add(n);
+                foreach (var n in arities.Right)
                     if (n > 0) unique.Add(n);
 
                 foreach (var n in unique)
@@ -71,165 +79,208 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine("        _builder = builder;");
             sb.AppendLine("    }");
             sb.AppendLine();
+            sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine($"    public ChunkEnumerator<{genList}> GetEnumerator()");
             sb.AppendLine($"        => new ChunkEnumerator<{genList}>(_entityManager, _builder);");
+            sb.AppendLine();
+            sb.AppendLine("    /// <summary>按块推进、逐实体回调：不构造查询结果，循环体在块循环里展开。</summary>");
+            sb.AppendLine($"    public void ForEach<TIter>(ref TIter body) where TIter : struct, IEntityForEach<{genList}>");
+            sb.AppendLine("    {");
+            sb.AppendLine("        foreach (var chunk in this)");
+            sb.AppendLine("        {");
+            for (int i = 0; i < n; i++)
+                sb.AppendLine($"            var c{i} = chunk.GetSpan{i}();");
+            sb.AppendLine("#if DEBUG");
+            sb.AppendLine("            for (int i = 0; i < c0.Length; i++)");
+            sb.AppendLine("            {");
+            sb.AppendLine("                chunk.ValidateBorrow();");
+            sb.Append("                body.Execute(");
+            sb.Append(string.Join(", ", genParams.Select((_, i) => $"ref c{i}[i]")));
+            sb.AppendLine(");");
+            sb.AppendLine("            }");
+            sb.AppendLine("#else");
+            sb.Append("            for (int i = 0; i < c0.Length; i++) body.Execute(");
+            sb.Append(string.Join(", ", genParams.Select((_, i) => $"ref c{i}[i]")));
+            sb.AppendLine(");");
+            sb.AppendLine("#endif");
+            sb.AppendLine("        }");
+            sb.AppendLine("    }");
             sb.AppendLine("}");
             sb.AppendLine();
-
+            // 接口与手写的两组件版本同处 EntJoy.ECS，调用方只需要一个命名空间。
+            sb.AppendLine("namespace EntJoy.ECS");
+            sb.AppendLine("{");
+            sb.AppendLine($"    public interface IEntityForEach<{genList}>");
+            sb.AppendLine($"        {whereClause}");
+            sb.AppendLine("    {");
+            sb.Append("        void Execute(");
+            sb.Append(string.Join(", ", genParams.Select((g, i) => $"ref {g} c{i}")));
+            sb.AppendLine(");");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+            sb.AppendLine();
             // ChunkEnumerator<T0..Tn>
             sb.AppendLine($"public unsafe ref struct ChunkEnumerator<{genList}>");
             sb.AppendLine($"    {whereClause}");
             sb.AppendLine("{");
-            sb.AppendLine("    private readonly EntityManager _entityManager;");
-            sb.AppendLine("    private readonly QueryBuilder _builder;");
+            sb.AppendLine($"    private static readonly ComponentType[] Columns = {{ {typeOfArgs} }};");
+            sb.AppendLine("    private QueryTraversalCursor _cursor;");
             sb.AppendLine("    private readonly QueryReadState _readState;");
-            sb.AppendLine("    private int _archIndex;");
-            sb.AppendLine("    private int _chunkIndex;");
-            sb.AppendLine("    private Archetype _currentArch;");
-            sb.AppendLine("    private Chunk _currentChunk;");
-            for (int i = 0; i < n; i++)
-                sb.AppendLine($"    private int _t{i}Idx;");
-            sb.AppendLine();
-            sb.AppendLine($"    internal ChunkEnumerator(EntityManager em, QueryBuilder builder)");
+            sb.AppendLine("    private readonly EntityManager.QueryIterationLease _iterationLease;");
+            sb.AppendLine($"    private ChunkResult<{genList}> _current;");
+            sb.AppendLine("    private bool _hasCurrent;");
+            sb.AppendLine("    private bool _completed;");
+            sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+            sb.AppendLine($"    internal ChunkEnumerator(EntityManager manager, QueryBuilder builder)");
             sb.AppendLine("    {");
-            sb.AppendLine("        _entityManager = em;");
-            sb.AppendLine("        _builder = builder;");
-            sb.AppendLine("        if (builder.HasRelationshipFilter) throw new NotSupportedException(\"Chunk queries require entity-level relationship masks; use an entity query.\");");
+            sb.AppendLine("        var lease = manager.EnterQueryIteration();");
+            sb.AppendLine("        try");
+            sb.AppendLine("        {");
+            sb.AppendLine("            _cursor = new QueryTraversalCursor(manager, builder, Columns);");
             string relationTypes = string.Join(" || ", genParams.Select(g => $"ComponentTypeManager.IsRelationType<{g}>()"));
-            sb.AppendLine($"        _readState = new QueryReadState(em, {relationTypes});");
-            sb.AppendLine("        _archIndex = 0;");
-            sb.AppendLine("        _chunkIndex = 0;");
-            sb.AppendLine("        _currentArch = null;");
-            sb.AppendLine("        _currentChunk = default;");
-            for (int i = 0; i < n; i++)
-                sb.AppendLine($"        _t{i}Idx = -1;");
-            sb.AppendLine("    }");
-            sb.AppendLine();
-            sb.AppendLine("    private bool MoveNextArchetype()");
-            sb.AppendLine("    {");
-            sb.AppendLine("        while (_archIndex < _entityManager.Archetypes.Length)");
-            sb.AppendLine("        {");
-            sb.AppendLine("            var arch = _entityManager.Archetypes[_archIndex];");
-            sb.AppendLine("            _archIndex++;");
-            sb.AppendLine("            if (arch != null && arch.IsMatch(_builder))");
-            sb.AppendLine("            {");
-            sb.AppendLine("                _currentArch = arch;");
-            for (int i = 0; i < n; i++)
-                sb.AppendLine($"                _t{i}Idx = arch.GetComponentTypeIndex<{genParams[i]}>();");
-            sb.AppendLine("                _chunkIndex = 0;");
-            sb.AppendLine("                return MoveNextChunk();");
-            sb.AppendLine("            }");
+            sb.AppendLine($"            _readState = new QueryReadState(manager, builder.HasRelationshipFilter || {relationTypes});");
+            sb.AppendLine("            _iterationLease = lease;");
+            sb.AppendLine("            _current = default;");
+            sb.AppendLine("            _hasCurrent = false;");
+            sb.AppendLine("            _completed = false;");
             sb.AppendLine("        }");
-            sb.AppendLine("        return false;");
-            sb.AppendLine("    }");
-            sb.AppendLine();
-            sb.AppendLine("    private bool MoveNextChunk()");
-            sb.AppendLine("    {");
-            sb.AppendLine("        if (_currentArch == null) return false;");
-            sb.AppendLine("        var chunks = _currentArch.ChunkList;");
-            sb.AppendLine("        while (_chunkIndex < chunks.Count)");
+            sb.AppendLine("        catch");
             sb.AppendLine("        {");
-            sb.AppendLine("            _currentChunk = chunks[_chunkIndex];");
-            sb.AppendLine("            _chunkIndex++;");
-            sb.AppendLine("            if (_currentChunk.EntityCount > 0)");
-            sb.AppendLine("            {");
-            sb.AppendLine("                return true;");
-            sb.AppendLine("            }");
+            sb.AppendLine("            lease.Dispose();");
+            sb.AppendLine("            throw;");
             sb.AppendLine("        }");
-            sb.AppendLine("        _currentChunk = default;");
-            sb.AppendLine("        return MoveNextArchetype();");
             sb.AppendLine("    }");
-            sb.AppendLine();
+            sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine("    public bool MoveNext()");
             sb.AppendLine("    {");
-            sb.AppendLine("        _readState.Validate();");
-            sb.AppendLine("        if (_currentArch == null)");
+            sb.AppendLine("        if (_completed) return false;");
+            sb.AppendLine("        _iterationLease.Validate();");
+            sb.AppendLine("        QueryTraversalCursor.Next(ref _cursor);");
+            sb.AppendLine("        if (_cursor.HasChunk)");
             sb.AppendLine("        {");
-            sb.AppendLine("            return MoveNextArchetype();");
+            sb.AppendLine("            _hasCurrent = true;");
+            sb.AppendLine("            return true;");
             sb.AppendLine("        }");
-            sb.AppendLine("        while (_chunkIndex < _currentArch.ChunkList.Count)");
-            sb.AppendLine("        {");
-            sb.AppendLine("            _currentChunk = _currentArch.ChunkList[_chunkIndex];");
-            sb.AppendLine("            _chunkIndex++;");
-            sb.AppendLine("            if (_currentChunk.EntityCount > 0)");
-            sb.AppendLine("                return true;");
-            sb.AppendLine("        }");
-            sb.AppendLine("        return MoveNextArchetype();");
+            sb.AppendLine("        Dispose();");
+            sb.AppendLine("        return false;");
             sb.AppendLine("    }");
-            sb.AppendLine();
-            sb.Append($"    public ChunkResult<{genList}> Current");
-            sb.AppendLine();
+            sb.AppendLine("    public void Dispose()");
             sb.AppendLine("    {");
+            sb.AppendLine("        _completed = true;");
+            sb.AppendLine("        _hasCurrent = false;");
+            sb.AppendLine("        _iterationLease.Dispose();");
+            sb.AppendLine("    }");
+            sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+            sb.AppendLine("    private void SetCurrent()");
+            sb.AppendLine($"        => _current = new ChunkResult<{genList}>(in _cursor.ChunkReference, {string.Join(", ", Enumerable.Range(0, n).Select(i => $"_cursor.ComponentBase({i})"))}, _cursor.Slot, _cursor.RangeEnd - _cursor.Slot, _readState);");
+            sb.AppendLine($"    public ref readonly ChunkResult<{genList}> Current");
+            sb.AppendLine("    {");
+            sb.AppendLine("        [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine("        get");
             sb.AppendLine("        {");
-            sb.AppendLine("            _readState.Validate();");
-            sb.AppendLine("            if (_currentChunk.MemoryBlock == nint.Zero) throw new InvalidOperationException();");
-            sb.Append($"            return new ChunkResult<{genList}>(_currentChunk");
-            for (int i = 0; i < n; i++)
-                sb.Append($", _t{i}Idx");
-            sb.AppendLine(", _readState);");
+            sb.AppendLine("            if (!_hasCurrent) throw new InvalidOperationException(\"The enumerator is not positioned on a chunk.\");");
+            sb.AppendLine("            _iterationLease.Validate();");
+            sb.AppendLine("            SetCurrent();");
+            sb.AppendLine("            return ref _current;");
             sb.AppendLine("        }");
             sb.AppendLine("    }");
             sb.AppendLine("}");
             sb.AppendLine();
-
             // ChunkResult<T0..Tn>
             sb.AppendLine($"public unsafe readonly ref struct ChunkResult<{genList}>");
             sb.AppendLine($"    {whereClause}");
             sb.AppendLine("{");
-            sb.AppendLine("    private readonly Chunk _chunk;");
+            sb.AppendLine("    private readonly ref readonly Chunk _chunk;");
             for (int i = 0; i < n; i++)
-                sb.AppendLine($"    private readonly int _t{i}Idx;");
+                sb.AppendLine($"    private readonly nint _base{i};");
             sb.AppendLine();
             sb.AppendLine("    private readonly QueryReadState _readState;");
-            sb.Append($"    internal ChunkResult(Chunk chunk");
+            sb.AppendLine("    private readonly int _start;");
+            sb.AppendLine("    private readonly int _count;");
+            sb.AppendLine("#if DEBUG");
+            sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+            sb.AppendLine("    internal void ValidateBorrow() => _readState.ValidateTracked();");
+            sb.AppendLine("#endif");
+            sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+            sb.Append($"    internal ChunkResult(in Chunk chunk");
             for (int i = 0; i < n; i++)
-                sb.Append($", int t{i}Idx");
-            sb.AppendLine(", QueryReadState readState = default)");
+                sb.Append($", nint base{i}");
+            sb.AppendLine(", int start, int count, QueryReadState readState)");
             sb.AppendLine("    {");
-            sb.AppendLine("        _chunk = chunk;");
+            sb.AppendLine("        _chunk = ref chunk;");
             sb.AppendLine("        _readState = readState;");
+            sb.AppendLine("        _start = start;");
+            sb.AppendLine("        _count = count;");
             for (int i = 0; i < n; i++)
-                sb.AppendLine($"        _t{i}Idx = t{i}Idx;");
+                sb.AppendLine($"        _base{i} = base{i};");
             sb.AppendLine("    }");
             sb.AppendLine();
-            sb.AppendLine("    public int Length { get { _readState.Validate(); return _chunk.EntityCount; } }");
+            sb.AppendLine("    public int Length { [MethodImpl(MethodImplOptions.AggressiveInlining)] get { _readState.ValidateTracked(); return _count; } }");
+            sb.AppendLine("    public int Count { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Length; }");
             sb.AppendLine();
             for (int i = 0; i < n; i++)
             {
-                sb.AppendLine($"    public {genParams[i]}* GetPtr{i}() {{ _readState.Validate(); return ({genParams[i]}*)_chunk.GetComponentArrayPointer(_t{i}Idx); }}");
+                sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+                sb.AppendLine($"    public {genParams[i]}* GetPtr{i}() {{ ComponentTypeManager.CheckWritableAccess<{genParams[i]}>(_readState); if (_base{i} == 0) throw new NotSupportedException(\"Shared components have no per-entity column.\"); return ({genParams[i]}*)_base{i} + _start; }}");
             }
             for (int i = 0; i < n; i++)
             {
-                sb.AppendLine($"    public Span<{genParams[i]}> GetSpan{i}() {{ ComponentTypeManager.CheckWritableAccess<{genParams[i]}>(); return new Span<{genParams[i]}>(GetPtr{i}(), Length); }}");
-                sb.AppendLine($"    public ReadOnlySpan<{genParams[i]}> GetReadOnlySpan{i}() => new ReadOnlySpan<{genParams[i]}>(GetPtr{i}(), Length);");
+                sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+                sb.AppendLine($"    public Span<{genParams[i]}> GetSpan{i}() {{ ComponentTypeManager.CheckWritableAccess<{genParams[i]}>(_readState); if (_base{i} == 0) throw new NotSupportedException(\"Shared components have no per-entity column.\"); return new Span<{genParams[i]}>((byte*)_base{i} + _start * Unsafe.SizeOf<{genParams[i]}>(), _count); }}");
+                sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+                sb.AppendLine($"    public ReadOnlySpan<{genParams[i]}> GetReadOnlySpan{i}() {{ _readState.ValidateTracked(); if (_base{i} == 0) throw new NotSupportedException(\"Shared components have no per-entity column.\"); return new ReadOnlySpan<{genParams[i]}>((byte*)_base{i} + _start * Unsafe.SizeOf<{genParams[i]}>(), _count); }}");
             }
+            sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+            sb.AppendLine("    public Span<T> Span<T>() where T : struct");
+            sb.AppendLine("    {");
+            sb.AppendLine("        ComponentTypeManager.CheckWritableAccess<T>(_readState);");
+            foreach (int i in Enumerable.Range(0, n))
+                sb.AppendLine($"        if (typeof(T) == typeof(T{i})) {{ if (_base{i} == 0) throw new NotSupportedException(\"Shared components have no per-entity column.\"); return new Span<T>((byte*)_base{i} + _start * Unsafe.SizeOf<T>(), _count); }}");
+            sb.AppendLine("        int index = _chunk.Archetype.GetComponentTypeIndex<T>();");
+            sb.AppendLine("        if (_chunk.Archetype.Types[index].IsShared) throw new NotSupportedException(\"Shared components have no per-entity column.\");");
+            sb.AppendLine("        void* pointer = (void*)_chunk.GetComponentArrayPointer(index);");
+            sb.AppendLine("        return new Span<T>((byte*)pointer + _start * Unsafe.SizeOf<T>(), _count);");
+            sb.AppendLine("    }");
+            sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+            sb.AppendLine("    public ReadOnlySpan<T> ReadOnlySpan<T>() where T : struct");
+            sb.AppendLine("    {");
+            sb.AppendLine("        _readState.ValidateTracked();");
+            foreach (int i in Enumerable.Range(0, n))
+                sb.AppendLine($"        if (typeof(T) == typeof(T{i})) {{ if (_base{i} == 0) throw new NotSupportedException(\"Shared components have no per-entity column.\"); return new ReadOnlySpan<T>((byte*)_base{i} + _start * Unsafe.SizeOf<T>(), _count); }}");
+            sb.AppendLine("        int index = _chunk.Archetype.GetComponentTypeIndex<T>();");
+            sb.AppendLine("        if (_chunk.Archetype.Types[index].IsShared) throw new NotSupportedException(\"Shared components have no per-entity column.\");");
+            sb.AppendLine("        void* pointer = (void*)_chunk.GetComponentArrayPointer(index);");
+            sb.AppendLine("        return new ReadOnlySpan<T>((byte*)pointer + _start * Unsafe.SizeOf<T>(), _count);");
+            sb.AppendLine("    }");
             sb.AppendLine();
             sb.AppendLine("    /// <summary>获取指定 enableable 组件的位图掩码。</summary>");
             sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine("    public unsafe BitMask GetEnabledMask<T>() where T : struct, IEnableableComponent");
             sb.AppendLine("    {");
+            sb.AppendLine("        _readState.ValidateTracked();");
             sb.AppendLine("        int idx = _chunk.Archetype.GetComponentTypeIndex<T>();");
             sb.AppendLine("        ulong* ptr = _chunk.GetEnableBitMapPointer(idx);");
             sb.AppendLine("        if (ptr == null)");
             sb.AppendLine("            throw new InvalidOperationException($\"Component {typeof(T).Name} is not enableable.\");");
-            sb.AppendLine("        return new BitMask(ptr, Length);");
+            sb.AppendLine("        return new BitMask(ptr, Length, _start);");
             sb.AppendLine("    }");
             sb.AppendLine();
             sb.AppendLine("    /// <summary>获取指定实体上 enableable 组件的启用状态。</summary>");
             sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine("    public bool IsComponentEnabled<T>(int entityIndex) where T : struct, IEnableableComponent");
             sb.AppendLine("    {");
+            sb.AppendLine("        _readState.ValidateTracked();");
             sb.AppendLine("        int idx = _chunk.Archetype.GetComponentTypeIndex<T>();");
-            sb.AppendLine("        return _chunk.GetComponentEnabled(idx, entityIndex);");
+            sb.AppendLine("        return _chunk.GetComponentEnabled(idx, _start + entityIndex);");
             sb.AppendLine("    }");
             sb.AppendLine();
             sb.AppendLine("    /// <summary>设置指定实体上 enableable 组件的启用状态。</summary>");
             sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine("    public void SetComponentEnabled<T>(int entityIndex, bool enabled) where T : struct, IEnableableComponent");
             sb.AppendLine("    {");
+            sb.AppendLine("        _readState.ValidateTracked();");
             sb.AppendLine("        int idx = _chunk.Archetype.GetComponentTypeIndex<T>();");
-            sb.AppendLine("        _chunk.SetComponentEnabled(idx, entityIndex, enabled);");
+            sb.AppendLine("        _chunk.SetComponentEnabled(idx, _start + entityIndex, enabled);");
             sb.AppendLine("    }");
             sb.AppendLine("}");
             sb.AppendLine();
@@ -237,11 +288,15 @@ namespace EntJoy.ECS.SourceGenerator
             // World.QueryChunks<T0..Tn>（扩展方法：partial 跨程序集不合并，须用 this World）
             sb.AppendLine($"public static class ChunkQueryTupleWorldExtensions{n}");
             sb.AppendLine("{");
+            sb.AppendLine($"    private static class ComponentTypes<{genList}> {whereClause}");
+            sb.AppendLine("    {");
+            sb.AppendLine($"        internal static readonly ComponentType[] All = new ComponentType[] {{ {typeOfArgs} }};");
+            sb.AppendLine("    }");
             sb.AppendLine($"    public static ChunkEnumerable<{genList}> QueryChunks<{genList}>(this World world)");
             sb.AppendLine($"        {whereClause}");
             sb.AppendLine("    {");
             sb.AppendLine("        var builder = new QueryBuilder();");
-            sb.AppendLine($"        builder.All = new ComponentType[] {{ {typeOfArgs} }};");
+            sb.AppendLine($"        builder.All = ComponentTypes<{genList}>.All;");
             sb.AppendLine($"        return new ChunkEnumerable<{genList}>(world._entityManager, builder);");
             sb.AppendLine("    }");
             sb.AppendLine("}");

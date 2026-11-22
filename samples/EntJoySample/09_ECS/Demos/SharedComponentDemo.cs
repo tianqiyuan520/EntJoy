@@ -268,15 +268,14 @@ namespace EntJoySample.ECS
             for (int i = 0; i < 2; i++)
                 em.NewEntity(types, (typeof(Material), (object)new Material(8)));
 
-            // 单组件链：world.Query<T0>().WithShared<TShared>() → QueryEnumerable<T0, TShared>
+            // shared 条件过滤 Chunk，Count 累加匹配实体数。
             int count7 = 0;
-            foreach (var _ in _world.Query<Position>().WithShared(new Material(7)))
-                count7++;
+            foreach (var chunk in _world.Query<Position>().WithShared(new Material(7)))
+                count7 += chunk.Count;
 
-            // 双组件链：world.Query<T0, T1>().WithShared<TShared>() → 返回自身（可继续 WithEnabled 等）
             int count8 = 0;
-            foreach (var _ in _world.Query<Position, Velocity>().WithShared(new Material(8)))
-                count8++;
+            foreach (var chunk in _world.Query<Position, Velocity>().WithShared(new Material(8)))
+                count8 += chunk.Count;
 
             Console.WriteLine($"  Query<Position>().WithShared(Material=7): {count7} entities (expected 4)");
             Console.WriteLine($"  Query<Position, Velocity>().WithShared(Material=8): {count8} entities (expected 2)");

@@ -11,10 +11,15 @@ namespace EntJoySample.ECS
     {
         public void OnUpdate()
         {
-            foreach (var result in World.DefaultWorld.Query<Position, Velocity>())
+            foreach (var chunk in World.DefaultWorld.Query<Position, Velocity>())
             {
-                result.Comp0.X += result.Comp1.X * 0.016f;
-                result.Comp0.Y += result.Comp1.Y * 0.016f;
+                var positions = chunk.Span<Position>();
+                var velocities = chunk.ReadOnlySpan<Velocity>();
+                for (int i = 0; i < chunk.Count; i++)
+                {
+                    positions[i].X += velocities[i].X * 0.016f;
+                    positions[i].Y += velocities[i].Y * 0.016f;
+                }
             }
         }
     }
@@ -26,11 +31,14 @@ namespace EntJoySample.ECS
     {
         public void OnUpdate()
         {
-            foreach (var result in World.DefaultWorld.Query<Position, Health>())
+            foreach (var chunk in World.DefaultWorld.Query<Position, Health>())
             {
-                result.Comp1.Current -= 0.1f;
-                if (result.Comp1.Current < 0)
-                    result.Comp1.Current = 0;
+                var health = chunk.Span<Health>();
+                for (int i = 0; i < chunk.Count; i++)
+                {
+                    health[i].Current -= 0.1f;
+                    if (health[i].Current < 0) health[i].Current = 0;
+                }
             }
         }
     }
@@ -45,11 +53,14 @@ namespace EntJoySample.ECS
         public void OnUpdate()
         {
             Console.WriteLine("  [RegenSystem] Regen triggered by DamageEvent");
-            foreach (var result in World.DefaultWorld.Query<Position, Health>())
+            foreach (var chunk in World.DefaultWorld.Query<Position, Health>())
             {
-                result.Comp1.Current += 5f;
-                if (result.Comp1.Current > 100f)
-                    result.Comp1.Current = 100f;
+                var health = chunk.Span<Health>();
+                for (int i = 0; i < chunk.Count; i++)
+                {
+                    health[i].Current += 5f;
+                    if (health[i].Current > 100f) health[i].Current = 100f;
+                }
             }
         }
     }

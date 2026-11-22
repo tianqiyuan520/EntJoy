@@ -58,17 +58,23 @@ namespace EntJoySample.ECS
             Console.WriteLine($"  matched {chunkEntityCount} entities (expect 5), sumX={chunkSumX} (expect 0+10+20+30+40=100)");
             Console.WriteLine($"  {(chunkEntityCount == 5 && chunkSumX == 100 ? "OK" : "BAD")}\n");
 
-            // 三组件强类型遍历（生成器生成）
+            // 三组件查询直接访问连续列。
             Console.WriteLine("--- Query<Position, Velocity, Health>() ---");
             ResetPositions();
             int count = 0;
             long sumX = 0;
-            foreach (var r in world.Query<Position, Velocity, Health>())
+            foreach (var chunk in world.Query<Position, Velocity, Health>())
             {
-                sumX += (long)r.Comp0.X;
-                r.Comp0.X += r.Comp1.X;          // 用 Comp0/Comp1/Comp2 强类型访问
-                r.Comp2.Current -= 0.1f;
-                count++;
+                var positions = chunk.Span<Position>();
+                var velocities = chunk.ReadOnlySpan<Velocity>();
+                var health = chunk.Span<Health>();
+                for (int i = 0; i < chunk.Count; i++)
+                {
+                    sumX += (long)positions[i].X;
+                    positions[i].X += velocities[i].X;
+                    health[i].Current -= 0.1f;
+                    count++;
+                }
             }
             Console.WriteLine($"  matched {count} entities (expect 5), sumX={sumX} (expect 0+10+20+30+40=100)");
             Console.WriteLine($"  {(count == 5 && sumX == 100 ? "OK" : "BAD")}\n");

@@ -39,14 +39,14 @@ namespace EntJoySample.ECS
 
             // 4. 默认排除：Query<Position,Velocity> 不含 prefab，含 100 实例
             int normalCount = 0;
-            foreach (var _ in world.Query<Position, Velocity>()) normalCount++;
+            foreach (var chunk in world.Query<Position, Velocity>()) normalCount += chunk.Count;
             Console.WriteLine($"Query<Position,Velocity> 匹配: {normalCount} (期望 100，prefab 被排除)");
 
             // 5. 显式包含：WithAll<Prefab> 匹配到 prefab
             int prefabCount = 0;
             var prefabQuery = world.Query<Position, Velocity>(
                 new QueryBuilder().WithAll<Position, Velocity>().WithAll<Prefab>());
-            foreach (var _ in prefabQuery) prefabCount++;
+            foreach (var chunk in prefabQuery) prefabCount += chunk.Count;
             Console.WriteLine($"Query<Position,Velocity>.WithAll<Prefab> 匹配: {prefabCount} (期望 1)");
 
             // 6. 独立副本：改实例不影响 prefab 和其他实例

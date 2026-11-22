@@ -41,7 +41,7 @@ namespace EntJoy.ECS.Tests
                 new MultiSelectionJob().Schedule(builder, world).Complete();
                 Assert.Equal(1f, em.GetComponentReadOnly<Position>(sources[1]).X);
                 int enumerated = 0;
-                foreach (var _ in world.Query<Position>().WithRelationship<T>(target)) enumerated++;
+                foreach (var chunk in world.Query<Position>().WithRelationship<T>(target)) enumerated += chunk.Count;
                 Assert.Equal(44, enumerated);
                 using var copied = new NativeList<Entity>(2);
                 em.CopyRelationships<T>(sources[1], copied);

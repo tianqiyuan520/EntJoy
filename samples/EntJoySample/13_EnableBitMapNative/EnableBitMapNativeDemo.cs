@@ -220,10 +220,13 @@ namespace EntJoySample.EnableBitmap
             // 5) 托管查询过滤与位图一致（WithEnabled 口径）
             long qSum = 0;
             int qCount = 0;
-            foreach (var r in world.Query<EPos>().WithEnabled<EAlive>())
+            foreach (var chunk in world.Query<EPos>().WithEnabled<EAlive>())
             {
-                qSum += (long)r.Comp0.V;
-                qCount++;
+                foreach (ref readonly var position in chunk.ReadOnlySpan<EPos>())
+                {
+                    qSum += position.V;
+                    qCount++;
+                }
             }
             Console.WriteLine($"[5] 托管 `WithEnabled<EAlive>` 查询：{qCount:N0} 个，EPos.V 之和={qSum:N0}"
                 + $" ⇒ 与参考值一致={((qCount == CountOn(expectFlag) && qSum == expectSum) ? 1 : 0)}");
@@ -256,10 +259,13 @@ namespace EntJoySample.EnableBitmap
                 if (on) afterOn++;
             }
             long qCount2 = 0, qSum2 = 0;
-            foreach (var r in world.Query<EPos>().WithEnabled<EAlive>())
+            foreach (var chunk in world.Query<EPos>().WithEnabled<EAlive>())
             {
-                qCount2++;
-                qSum2 += (long)r.Comp0.V;
+                foreach (ref readonly var position in chunk.ReadOnlySpan<EPos>())
+                {
+                    qCount2++;
+                    qSum2 += position.V;
+                }
             }
             Console.WriteLine($"[7] 原生写后逐实体比对 `em.IsComponentEnabled<EAlive>`：不一致={afterMis}（应为 0）"
                 + $"，启用 {afterOn:N0} / {EntityCount:N0}");

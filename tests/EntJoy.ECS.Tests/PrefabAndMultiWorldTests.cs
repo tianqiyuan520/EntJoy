@@ -45,12 +45,12 @@ namespace EntJoy.ECS.Tests
             var instances = world.SpawnFrom(prefab, 10);
 
             int normalCount = 0;
-            foreach (var _ in world.Query<Position, Velocity>()) normalCount++;
+            foreach (var chunk in world.Query<Position, Velocity>()) normalCount += chunk.Count;
             Assert.Equal(10, normalCount);  // 只匹配实例，prefab 被排除
 
             int prefabCount = 0;
             foreach (var _ in world.Query<Position, Velocity>(
-                new QueryBuilder().WithAll<Position, Velocity>().WithAll<Prefab>())) prefabCount++;
+                new QueryBuilder().WithAll<Position, Velocity>().WithAll<Prefab>())) prefabCount += _.Count;
             Assert.Equal(1, prefabCount);   // 显式包含才匹配 prefab
 
             world.Dispose();

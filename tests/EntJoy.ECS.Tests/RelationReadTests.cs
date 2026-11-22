@@ -96,14 +96,17 @@ namespace EntJoy.ECS.Tests
         }
 
         [Fact]
-        public void HeldReadOnlyQueryResult_RejectsWorldDisposalAndDefaultLookup()
+        public void HeldReadOnlyQueryResult_RejectsWorldDisposalAtMoveNext()
         {
             using var f = new Fixture();
             var cursor = f.World.Query<Position>().WithRelationship<LifecycleRelation>(f.A).GetEnumerator();
             Assert.True(cursor.MoveNext());
-            var result = cursor.Current;
+            var chunk = cursor.Current;
+            Assert.Equal(1, chunk.Count);
+            Assert.Throws<InvalidOperationException>(() => f.World.Dispose());
+            cursor.Dispose();
             f.World.Dispose();
-            Assert.ThrowsAny<InvalidOperationException>(() => { _ = result.ReadOnlyComp1.Target; });
+            Assert.False(cursor.MoveNext());
             var empty = default(ReadOnlyComponentLookup<LifecycleRelation>);
             Assert.Throws<InvalidOperationException>(() => { _ = empty[f.Source]; });
         }
@@ -129,6 +132,7 @@ namespace EntJoy.ECS.Tests
             var chunk = new ArchetypeChunk(info.Archetype.ChunkList[info.ChunkIndex]);
             Assert.Throws<InvalidOperationException>(() => { chunk.GetComponentDataSpan<LifecycleRelation>(); });
             Assert.Throws<InvalidOperationException>(() => { chunk.GetComponentDataNativeArray<LifecycleRelation>(); });
+            Assert.Throws<InvalidOperationException>(() => { chunk.GetComponentDataPtr<LifecycleRelation>(); });
             Assert.Equal(f.A.Id, chunk.GetComponentReadOnlyDataSpan<LifecycleRelation>()[info.SlotInChunk].Target.TargetId);
             Assert.Equal(f.A.Id, chunk.GetComponentReadOnlyDataNativeArray<LifecycleRelation>()[info.SlotInChunk].Target.TargetId);
             chunk.GetComponentDataSpan<Position>()[info.SlotInChunk].X = 21;
@@ -142,17 +146,14 @@ namespace EntJoy.ECS.Tests
             using var f = new Fixture();
             var cursor = f.World.Query<Position>().WithRelationship<LifecycleRelation>(f.A).GetEnumerator();
             Assert.True(cursor.MoveNext());
-            var result = cursor.Current;
-            Assert.Equal(f.A.Id, result.ReadOnlyComp1.Target.TargetId);
-            Assert.Throws<InvalidOperationException>(() => { _ = result.Comp1.Target; });
-            result.Comp0.X = 71;
+            var chunk = cursor.Current;
+            Assert.Equal(1, chunk.Count);
+            chunk.Span<Position>()[0].X = 71;
             Assert.Equal(71f, f.Em.GetComponentReadOnly<Position>(f.Source).X);
+            Assert.Throws<InvalidOperationException>(() => f.Em.AddRelationship<LifecycleRelation>(f.Source, f.B));
+            cursor.Dispose();
             f.Em.AddRelationship<LifecycleRelation>(f.Source, f.B);
-            Assert.Throws<InvalidOperationException>(() => { _ = result.ReadOnlyComp1.Target; });
-            Assert.Throws<InvalidOperationException>(() => { _ = result.Comp0.X; });
-            bool invalidated = false;
-            try { cursor.MoveNext(); } catch (InvalidOperationException) { invalidated = true; }
-            Assert.True(invalidated);
+            Assert.False(cursor.MoveNext());
         }
 
         [Fact]
@@ -161,14 +162,15 @@ namespace EntJoy.ECS.Tests
             using var f = new Fixture();
             var cursor = f.World.Query<Position, Velocity, LifecycleRelation>().GetEnumerator();
             Assert.True(cursor.MoveNext());
-            var result = cursor.Current;
-            Assert.Equal(f.A.Id, result.ReadOnlyComp2.Target.TargetId);
-            Assert.Throws<InvalidOperationException>(() => { _ = result.Comp2.Target; });
+            var chunk = cursor.Current;
+            Assert.Equal(f.A.Id, chunk.ReadOnlySpan<LifecycleRelation>()[0].Target.TargetId);
+            bool rejected = false;
+            try { chunk.Span<LifecycleRelation>(); } catch (InvalidOperationException) { rejected = true; }
+            Assert.True(rejected);
+            Assert.Throws<InvalidOperationException>(() => f.Em.AddRelationship<LifecycleRelation>(f.Source, f.B));
+            cursor.Dispose();
             f.Em.AddRelationship<LifecycleRelation>(f.Source, f.B);
-            Assert.Throws<InvalidOperationException>(() => { _ = result.ReadOnlyComp2.Target; });
-            bool invalidated = false;
-            try { cursor.MoveNext(); } catch (InvalidOperationException) { invalidated = true; }
-            Assert.True(invalidated);
+            Assert.False(cursor.MoveNext());
         }
 
         [Fact]
@@ -182,6 +184,9 @@ namespace EntJoy.ECS.Tests
             bool rejected = false;
             try { pairResult.GetSpan1(); } catch (InvalidOperationException) { rejected = true; }
             Assert.True(rejected);
+            rejected = false;
+            try { pairResult.GetPtr1(); } catch (InvalidOperationException) { rejected = true; }
+            Assert.True(rejected);
             var triple = f.World.QueryChunks<Position, Velocity, LifecycleRelation>().GetEnumerator();
             Assert.True(triple.MoveNext());
             var tripleResult = triple.Current;
@@ -189,10 +194,29 @@ namespace EntJoy.ECS.Tests
             rejected = false;
             try { tripleResult.GetSpan2(); } catch (InvalidOperationException) { rejected = true; }
             Assert.True(rejected);
+            rejected = false;
+            try { tripleResult.GetPtr2(); } catch (InvalidOperationException) { rejected = true; }
+            Assert.True(rejected);
+            pair.Dispose();
+            triple.Dispose();
             f.Em.AddRelationship<LifecycleRelation>(f.Source, f.B);
             bool invalidated = false;
             try { _ = tripleResult.Length; } catch (InvalidOperationException) { invalidated = true; }
             Assert.True(invalidated);
+        }
+
+        [Fact]
+        public void ChunkQuery_WritableSpanRejectsRelationshipColumns()
+        {
+            using var f = new Fixture();
+            foreach (var chunk in f.World.Query<LifecycleRelation>().Chunks())
+            {
+                chunk.Span<Position>()[0].X = 21;
+                bool rejected = false;
+                try { chunk.Span<LifecycleRelation>(); } catch (InvalidOperationException) { rejected = true; }
+                Assert.True(rejected);
+            }
+            Assert.Equal(21f, f.Em.GetComponentReadOnly<Position>(f.Source).X);
         }
 
         [Fact]
@@ -202,9 +226,11 @@ namespace EntJoy.ECS.Tests
             var lookup = f.Em.GetReadOnlyComponentLookup<Position>();
             var cursor = f.World.Query<Position, Velocity>().GetEnumerator();
             Assert.True(cursor.MoveNext());
-            var result = cursor.Current;
+            var chunk = cursor.Current;
+            chunk.Span<Position>()[0].X = 9;
+            Assert.Throws<InvalidOperationException>(() => f.Em.AddRelationship<LifecycleRelation>(f.Source, f.B));
+            cursor.Dispose();
             f.Em.AddRelationship<LifecycleRelation>(f.Source, f.B);
-            result.Comp0.X = 9;
             Assert.Equal(9f, lookup[f.Source].X);
             Assert.False(cursor.MoveNext());
         }

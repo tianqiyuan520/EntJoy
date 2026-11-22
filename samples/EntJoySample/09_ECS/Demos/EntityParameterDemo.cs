@@ -62,8 +62,9 @@ namespace EntJoySample.ECS
 
             // 回读校验：每个实体 e.Id 应唯一且覆盖 0..n-1 → X 之和 == 0+1+...+(n-1)
             long sum = 0;
-            foreach (var r in world.Query<Position, Velocity>())
-                sum += (long)r.Comp0.X;
+            foreach (var chunk in world.Query<Position, Velocity>())
+                foreach (ref readonly var position in chunk.ReadOnlySpan<Position>())
+                    sum += (long)position.X;
 
             bool ok = sum == expected;
             Console.WriteLine($"  {label,-16} sum={sum} (expect {expected}) => {(ok ? "PASS" : "FAIL")}");

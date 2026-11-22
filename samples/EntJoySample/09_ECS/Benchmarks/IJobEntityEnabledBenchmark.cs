@@ -98,7 +98,8 @@ namespace EntJoySample.ECS
             for (int i = 0; i < testIterations; i++)
             {
                 qSum = 0;
-                foreach (var r in world.Query<Position>().WithEnabled<ActiveComponent>()) qSum += (int)r.Comp0.X;
+                foreach (var chunk in world.Query<Position>().WithEnabled<ActiveComponent>())
+                    foreach (ref readonly var position in chunk.ReadOnlySpan<Position>()) qSum += (int)position.X;
             }
             sw.Stop();
             double queryMs = sw.Elapsed.TotalMilliseconds / testIterations;

@@ -15,7 +15,7 @@
 | [05 GridSearch](05_Algorithms/GridSearch) | 网格搜索、最近点与范围查询 |
 | [06 HotField](06_HotFieldHandle) | 对象字段与 SoA 存储共享 |
 | [08 Random Access](08_EntityRandomAccess) | 实体随机访问成本 |
-| [09 ECS](09_ECS) | 查询、变更追踪、System、事件、关系、Observer 与快照 |
+| [09 ECS](09_ECS) | 查询（含遍历安全与延迟结构变更）、变更追踪、System、事件、关系、Observer 与快照 |
 | [10 SIMD](10_SIMD) | C# / C++ / AutoSIMD / ISPC 正确性与性能 |
 | [12 Native Lookup](12_EntityNativeLookup) | 实体定位、跨 Chunk 访问与 ECB 批量操作 |
 | [13 Enable Bitmap](13_EnableBitMapNative) | 组件启用位图与原生 Job |
@@ -40,6 +40,13 @@ dotnet build samples/EntJoySample/EntJoySample.csproj -c Release
 ```powershell
 dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-incremental -p:ENTJOY_STARTUP=EntJoySample.Relationship.Program -o artifacts/relationship-sample
 dotnet artifacts/relationship-sample/EntJoySample.dll
+```
+
+查询遍历安全示例可单独运行，验证遍历期间即时结构变更被拒绝、`BeginDeferred()` 延后回放，以及结构变化后旧查询结果失效：
+
+```powershell
+dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-incremental -p:ENTJOY_STARTUP=EntJoySample.ECS.QueryIterationSafetyProgram -o artifacts/query-iteration-safety-sample
+dotnet artifacts/query-iteration-safety-sample/EntJoySample.dll
 ```
 
 `IJobChunkMoveCompareTest` 还需 `-p:ENTJOY_SAMPLE_SET=movecompare`；工程默认编译 AutoSIMD 样例集，这两个集合互斥。

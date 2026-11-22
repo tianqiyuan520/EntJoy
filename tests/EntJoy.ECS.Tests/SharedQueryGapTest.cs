@@ -69,7 +69,7 @@ namespace EntJoy.ECS.Tests
 
             int count = 0;
             foreach (var r in world.Query<Position>().WithShared(new Material(2)))
-                count++;
+                count += r.Count;
             Assert.Equal(5, count);
         }
 
@@ -92,7 +92,7 @@ namespace EntJoy.ECS.Tests
 
             int count = 0;
             foreach (var r in world.Query<Position, Velocity>().WithShared(new Material(7)))
-                count++;
+                count += r.Count;
             Assert.Equal(4, count);
         }
 
@@ -129,7 +129,7 @@ namespace EntJoy.ECS.Tests
 
             int count = 0;
             foreach (var _ in world.Query<Position>().WithShared(new Material(2)))
-                count++;
+                count += _.Count;
             Assert.Equal(4, count);
 
             var query = world.GetOrCreateEntityQuery(

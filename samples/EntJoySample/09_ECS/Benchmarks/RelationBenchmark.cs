@@ -76,8 +76,8 @@ namespace EntJoySample.ECS
             {
                 var parent = parents[rep];
                 int count = 0;
-                foreach (var r in world.Query<Position>().WithRelationship<ChildOf>(parent))
-                    count++;
+                foreach (var chunk in world.Query<Position>().WithRelationship<ChildOf>(parent))
+                    count += chunk.Count;
                 total += count;
             }
             sw.Stop();

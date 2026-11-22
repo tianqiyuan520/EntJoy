@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.IO;
 using EntJoy.ECS;
@@ -16,10 +17,20 @@ namespace EntJoy.ECS.Tests
             var source = em.NewEntity(typeof(Position)); var target = em.NewEntity(typeof(Position));
             em.AddRelationship<ListLinks>(source, target);
             var enumerator = world.Query<Position>().WithRelationship<ListLinks>(target).GetEnumerator();
-            Assert.True(enumerator.MoveNext());
-            var result = enumerator.Current;
-            Assert.Throws<NotSupportedException>(() => { _ = result.ReadOnlyComp1.Target; });
-            Assert.False(enumerator.MoveNext());
+            try
+            {
+                Assert.True(enumerator.MoveNext());
+                var chunk = enumerator.Current;
+                bool rejected = false;
+                try { _ = chunk.ReadOnlySpan<ListLinks>(); }
+                catch (KeyNotFoundException) { rejected = true; }
+                Assert.True(rejected);
+                Assert.False(enumerator.MoveNext());
+            }
+            finally
+            {
+                enumerator.Dispose();
+            }
         }
 
         [Fact]

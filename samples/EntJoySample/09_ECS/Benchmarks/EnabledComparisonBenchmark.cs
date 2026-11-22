@@ -81,8 +81,8 @@ namespace EntJoySample.ECS
             // 预热
             for (int i = 0; i < warmupIterations; i++)
             {
-                foreach (var r in world.Query<Position, Velocity>()) { _ = r.Comp0.X; }
-                foreach (var r in world.Query<Position>().WithEnabled<ActiveComponent>()) { _ = r.Comp0.X; }
+                foreach (var chunk in world.Query<Position, Velocity>()) _ = chunk.ReadOnlySpan<Position>().Length;
+                foreach (var chunk in world.Query<Position>().WithEnabled<ActiveComponent>()) _ = chunk.ReadOnlySpan<Position>().Length;
             }
 
             // 无过滤（100K）
@@ -94,7 +94,8 @@ namespace EntJoySample.ECS
             for (int i = 0; i < testIterations; i++)
             {
                 qAll = 0;
-                foreach (var r in world.Query<Position, Velocity>()) qAll += (long)r.Comp0.X;
+                foreach (var chunk in world.Query<Position, Velocity>())
+                    foreach (ref readonly var position in chunk.ReadOnlySpan<Position>()) qAll += (long)position.X;
             }
             sw.Stop();
             double qAllMs = sw.Elapsed.TotalMilliseconds / testIterations;
@@ -122,7 +123,8 @@ namespace EntJoySample.ECS
             for (int i = 0; i < testIterations; i++)
             {
                 qEn = 0;
-                foreach (var r in world.Query<Position>().WithEnabled<ActiveComponent>()) qEn += (int)r.Comp0.X;
+                foreach (var chunk in world.Query<Position>().WithEnabled<ActiveComponent>())
+                    foreach (ref readonly var position in chunk.ReadOnlySpan<Position>()) qEn += (int)position.X;
             }
             sw.Stop();
             double qEnMs = sw.Elapsed.TotalMilliseconds / testIterations;
