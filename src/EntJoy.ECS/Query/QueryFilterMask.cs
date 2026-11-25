@@ -1,0 +1,64 @@
+using System;
+
+namespace EntJoy.ECS
+{
+    internal static unsafe class QueryFilterMask
+    {
+        /// <summary>Combines enabled bitmaps and relationship target matches for one Chunk.</summary>
+        internal static ChunkEnabledMask Compute(Chunk chunk, ComponentType[] enabledTypes,
+            QueryBuilder query, Span<ulong> scratch)
+        {
+            if ((enabledTypes == null || enabledTypes.Length == 0) && !query.HasRelationshipFilter) return default;
+
+            var archetype = chunk.Archetype;
+            int entityCount = chunk.EntityCount;
+            int wordCount = (entityCount + 63) / 64;
+            var combined = scratch.Slice(0, wordCount);
+            combined.Fill(ulong.MaxValue);
+
+            for (int i = 0; i < (enabledTypes?.Length ?? 0); i++)
+            {
+                int column = archetype.GetComponentTypeIndex(enabledTypes[i]);
+                if (column < 0) { combined.Clear(); break; }
+                ulong* bitmap = chunk.GetEnableBitMapPointer(column);
+                if (bitmap == null) continue;
+                for (int word = 0; word < wordCount; word++) combined[word] &= bitmap[word];
+            }
+
+            if (query.HasRelationshipFilter)
+            {
+                var manager = archetype.Owner;
+                manager.CheckDisposed();
+                archetype.CheckReadable();
+                if (!manager.IsRelationshipTargetAlive(query.RelationshipFilterTarget))
+                {
+                    combined.Clear();
+                }
+                else
+                {
+                    var relationType = query.RelationshipFilterType;
+                    bool listRelation = relationType.IsMultiRelation && relationType.MultiRelationMaxSlots == 0;
+                    nint relationBase = 0;
+                    if (!listRelation)
+                    {
+                        int relationColumn = archetype.GetComponentTypeIndex(relationType);
+                        if (relationColumn < 0) combined.Clear();
+                        else relationBase = chunk.MemoryBlock + archetype.GetChunkOffsetsNative()[relationColumn];
+                    }
+
+                    for (int word = 0; word < wordCount; word++)
+                    {
+                        int wordStart = word << 6;
+                        int validBits = Math.Min(64, entityCount - wordStart);
+                        combined[word] &= RelationshipMatchMask.Compute(manager, chunk, relationBase,
+                            wordStart, validBits, combined[word], relationType, query.RelationshipFilterTarget);
+                    }
+                }
+            }
+
+            if (wordCount > 0 && (entityCount & 63) != 0)
+                combined[wordCount - 1] &= (1UL << (entityCount & 63)) - 1;
+            return new ChunkEnabledMask(combined, entityCount);
+        }
+    }
+}

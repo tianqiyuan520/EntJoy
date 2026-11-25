@@ -985,6 +985,9 @@ namespace JobSystem
     // 收集点：主线程直接提交的 tile 路径 job（ParallelFor/ParallelForBatch/Chunk/Entity）。
     // 开关开启 → 挂 pending（持有 state 引用，防 C# 丢弃 handle 导致 state 被回收后悬垂）；
     // 否则保持现状直接提交。依赖未完成路径（continuation 内）不经过本函数，照常立即提交。
+    // pending 批数达到该值即自动 flush，保留与 worker 的重叠。
+    static constexpr size_t kImplicitFlushBatches = 32;
+
     void SubmitOrPending(BatchState* batch)
     {
         if (!batch) return;
@@ -1000,6 +1003,7 @@ namespace JobSystem
         auto* pendingState = batch->handle;
         AcquireState(pendingState);
         bool queued = false;
+        bool needFlush = false;
         try
         {
             std::lock_guard<std::mutex> lock(g_pendingBatchesMutex);
@@ -1007,6 +1011,8 @@ namespace JobSystem
             {
                 g_pendingBatches.push_back(batch);
                 queued = true;
+                // 阈值自动 flush：只等到 Complete 才提交会让 worker 空转、flush 时突发拥塞。
+                needFlush = g_pendingBatches.size() >= kImplicitFlushBatches;
             }
         }
         catch (...)
@@ -1021,7 +1027,9 @@ namespace JobSystem
         {
             ReleaseState(pendingState);
             SubmitBatch(batch);
+            return;
         }
+        if (needFlush) FlushPendingSubmits();
     }
 
     // force point：swap 出全部 pending → deferNotify 窗口内逐个 SubmitBatch →

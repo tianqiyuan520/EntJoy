@@ -24,6 +24,14 @@ public struct DispatchParallelJob : IJobParallelFor
 }
 
 [NativeTranspile]
+public unsafe struct DispatchRawParallelJob : IJobParallelFor
+{
+    public int* Proof;
+    public int JobIndex;
+    public void Execute(int index) { if (index == 0) Proof[JobIndex] += 1; }
+}
+
+[NativeTranspile]
 public struct DispatchStampJob : IJobParallelFor
 {
     public NativeArray<int> Stamp;
@@ -46,7 +54,7 @@ public unsafe struct DispatchVisitJob : IJobParallelFor
 // per-job counters and full-traversal checks are read outside the timed interval.
 public static class SchedulerDispatchProbe
 {
-    public static void Run(string path, int warmup = 20)
+    public static unsafe void Run(string path, int warmup = 20)
     {
         var csv = new StringBuilder("probe,arm,metric,value\n");
         var iterations = new StringBuilder("arm,rep,ms\n");
@@ -60,6 +68,9 @@ public static class SchedulerDispatchProbe
                 [MethodImpl(MethodImplOptions.AggressiveOptimization)] () => new DispatchSerialJob { Proof = proof }.Schedule().Complete());
             foreach (int jobs in new[] { 1, 100, 1000 })
                 Parallel($"empty_parallelfor_{jobs}", jobs, 1, 1);
+            Parallel("empty_parallelfor_1000_pointer", 1000, 1, 1, useRawPointer: true);
+            Parallel("empty_parallelfor_1000_pointer_batchscope", 1000, 1, 1,
+                useBatchScope: true, useRawPointer: true);
             foreach (int jobs in new[] { 1, 100, 1000 })
                 foreach (int batch in new[] { 1, 64, 1024 })
                     Parallel($"empty_parallelfor_jobs{jobs}_e1024_batch{batch}", jobs, 1024, batch);
@@ -71,20 +82,89 @@ public static class SchedulerDispatchProbe
         }
         finally { proof.Dispose(); stamp.Dispose(); }
 
-        void Parallel(string arm, int jobs, int elements, int batch)
+        void Parallel(string arm, int jobs, int elements, int batch,
+            bool useBatchScope = false, bool useRawPointer = false)
         {
             epoch++;
-            for (int j = 0; j < jobs; j++)
-                handles[j] = new DispatchStampJob { Stamp = stamp, JobIndex = j, Elements = elements, Epoch = epoch }.Schedule(elements, batch);
-            JobHandle.CombineDependencies(handles).Complete();
-            for (int i = 0; i < jobs * elements; i++)
-                if (stamp[i] != epoch) throw new InvalidOperationException($"Traversal proof failed: {arm} index={i}");
+            int[]? proofBefore = useRawPointer ? new int[jobs] : null;
+            if (proofBefore != null)
+                for (int j = 0; j < jobs; j++) proofBefore[j] = proof[j];
+            if (useRawPointer)
+            {
+                int* proofPtr = (int*)proof.GetUnsafePtr();
+                if (useBatchScope)
+                {
+                    using var scope = new BatchScope();
+                    for (int j = 0; j < jobs; j++)
+                    {
+                        var job = new DispatchRawParallelJob { Proof = proofPtr, JobIndex = j };
+                        scope.AddParallelFor(ref job, elements, batch);
+                    }
+                    JobHandle.CombineDependencies(scope.Submit()).Complete();
+                }
+                else
+                {
+                    for (int j = 0; j < jobs; j++)
+                        handles[j] = new DispatchRawParallelJob { Proof = proofPtr, JobIndex = j }.Schedule(elements, batch);
+                    JobHandle.CombineDependencies(handles).Complete();
+                }
+            }
+            else if (useBatchScope)
+            {
+                using var scope = new BatchScope();
+                for (int j = 0; j < jobs; j++)
+                {
+                    var job = new DispatchStampJob { Stamp = stamp, JobIndex = j, Elements = elements, Epoch = epoch };
+                    scope.AddParallelFor(ref job, elements, batch);
+                }
+                JobHandle.CombineDependencies(scope.Submit()).Complete();
+            }
+            else
+            {
+                for (int j = 0; j < jobs; j++)
+                    handles[j] = new DispatchStampJob { Stamp = stamp, JobIndex = j, Elements = elements, Epoch = epoch }.Schedule(elements, batch);
+                JobHandle.CombineDependencies(handles).Complete();
+            }
+            if (proofBefore != null)
+            {
+                for (int j = 0; j < jobs; j++)
+                    if (proof[j] != proofBefore[j] + 1)
+                        throw new InvalidOperationException($"Execution proof failed: {arm} index={j}");
+            }
+            else
+            {
+                for (int i = 0; i < jobs * elements; i++)
+                    if (stamp[i] != epoch) throw new InvalidOperationException($"Traversal proof failed: {arm} index={i}");
+            }
             // Match the ahead-of-time compiled Unity host: the submission loop
             // must use optimized code throughout the timed repetitions.
             Measure(arm, jobs, elements, batch, [MethodImpl(MethodImplOptions.AggressiveOptimization)] () => {
-                for (int j = 0; j < jobs; j++)
-                    handles[j] = new DispatchParallelJob { Proof = proof, JobIndex = j }.Schedule(elements, batch);
-                JobHandle.CombineDependencies(handles).Complete();
+                if (useRawPointer)
+                {
+                    int* proofPtr = (int*)proof.GetUnsafePtr();
+                    if (useBatchScope)
+                    {
+                        using var scope = new BatchScope();
+                        for (int j = 0; j < jobs; j++)
+                        {
+                            var job = new DispatchRawParallelJob { Proof = proofPtr, JobIndex = j };
+                            scope.AddParallelFor(ref job, elements, batch);
+                        }
+                        JobHandle.CombineDependencies(scope.Submit()).Complete();
+                    }
+                    else
+                    {
+                        for (int j = 0; j < jobs; j++)
+                            handles[j] = new DispatchRawParallelJob { Proof = proofPtr, JobIndex = j }.Schedule(elements, batch);
+                        JobHandle.CombineDependencies(handles).Complete();
+                    }
+                }
+                else
+                {
+                    for (int j = 0; j < jobs; j++)
+                        handles[j] = new DispatchParallelJob { Proof = proof, JobIndex = j }.Schedule(elements, batch);
+                    JobHandle.CombineDependencies(handles).Complete();
+                }
             });
         }
 

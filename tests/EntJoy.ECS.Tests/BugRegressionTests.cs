@@ -104,6 +104,38 @@ namespace EntJoy.ECS.Tests
             ecb.Dispose();
         }
 
+        // #4b：批量销毁记录与逐条销毁等价，且只写一条范围命令
+        [Fact]
+        public void ECB_DestroyEntitiesRange_MatchesPerEntity()
+        {
+            const int count = 500;
+            using var rangeWorld = new World("range");
+            var rangeManager = rangeWorld.EntityManager;
+            var rangeEntities = new Entity[count];
+            for (int i = 0; i < count; i++) rangeEntities[i] = rangeManager.NewEntity(typeof(Position));
+
+            var rangeEcb = new DeferredCommandBuffer();
+            rangeEcb.DestroyEntities(rangeEntities.AsSpan());
+            Assert.Equal(count, rangeEcb.DestroyedEntityCount);
+            Assert.Equal(1, rangeEcb.CommandCount);
+            rangeEcb.Playback(rangeManager);
+            Assert.Equal(0, rangeEcb.DestroyedEntityCount);
+            Assert.Equal(0, rangeManager.GetOrCreateEntityQuery(new QueryBuilder().WithAll<Position>()).CalculateEntityCount());
+            rangeEcb.Dispose();
+
+            using var loopWorld = new World("loop");
+            var loopManager = loopWorld.EntityManager;
+            var loopEntities = new Entity[count];
+            for (int i = 0; i < count; i++) loopEntities[i] = loopManager.NewEntity(typeof(Position));
+
+            var loopEcb = new DeferredCommandBuffer();
+            for (int i = 0; i < count; i++) loopEcb.DestroyEntity(loopEntities[i]);
+            Assert.Equal(count, loopEcb.DestroyedEntityCount);
+            loopEcb.Playback(loopManager);
+            Assert.Equal(0, loopManager.GetOrCreateEntityQuery(new QueryBuilder().WithAll<Position>()).CalculateEntityCount());
+            loopEcb.Dispose();
+        }
+
         // #5：合法传递顺序（First→Middle→Last）不应被误判循环
         [Fact]
         public void ScheduleGraph_TransitiveOrder_NoFalseCycle()

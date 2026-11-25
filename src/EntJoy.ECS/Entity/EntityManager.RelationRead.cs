@@ -32,6 +32,10 @@ namespace EntJoy.ECS
             return false;
         }
 
+        /// <summary>已校验目标与槽位后的托管列表关系读取，供持有查询迭代租约的游标使用。</summary>
+        internal bool MatchesRelationshipListTarget(Chunk chunk, int entityIndex, int typeId, RelationSlot target)
+            => _relationListStore.Has(typeId, chunk.GetEntity(entityIndex), target);
+
         private HashSet<Entity> GetRelationSources<TRel>(Entity target) where TRel : struct, IRelationComponent
         {
             CheckDisposed();

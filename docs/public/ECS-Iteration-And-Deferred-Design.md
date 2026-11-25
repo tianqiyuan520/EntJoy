@@ -26,7 +26,7 @@
 
 ## 过滤行为
 
-Shared 与 Changed 条件在 Chunk 级筛选。Enabled 条件按位图定位启用槽位，并输出连续区间。关系目标条件对候选槽位校验目标，再与 Enabled 条件合并为连续匹配区间。过滤组合的性能取决于 Chunk 数、匹配密度与过滤类型；本轮同形式基准只测无过滤的区间枚举和结构体回调，不据此推断过滤成本。
+Shared 与 Changed 条件在 Chunk 级筛选。Enabled 条件按位图定位启用槽位，并输出连续区间。关系目标条件读取快照中的关系列地址，为每 64 个槽生成目标匹配位图，再与 Enabled 位图合并为连续匹配区间。游标只校验一次目标有效性，并缓存当前关系字；单目标单槽关系在 AVX2 可用时批量比较，其他 CPU 使用标量路径，定长多槽和列表关系保留各自读取方式。`CalculateEntityCount`、`ToComponentDataArray` 与 JobSystem 的 Chunk mask 共用关系筛选位图。过滤性能数据与未覆盖场景见[跨框架 ECS 性能对比](../gridsearch/28-跨框架ECS性能对比.md)。
 
 ## Query 区间与借用租约
 
@@ -91,6 +91,8 @@ using (world.BeginDeferred())
 | `AddComponent<T>` | 进队列 |
 | `RemoveComponent<T>` | 进队列 |
 | `NewEntity` | 抛 `InvalidOperationException`，指向 `DeferredCommandBuffer.CreateEntity` |
+
+批量销毁用 `DestroyEntities(ReadOnlySpan<Entity>)` 记录：一次取锁、写一条范围命令，回放仍是一次 `EntityManager.DestroyEntities`。逐条 `DestroyEntity` 每条取一次锁，10 万条时记录阶段约 1 ms；两者的回放结果相同。Unity 的 `EntityCommandBuffer.DestroyEntity(NativeArray<Entity>)`、Flecs 的 `ecs_delete_with`、EnTT 的 `destroy(first, last)` 都是同一形态。
 
 延迟创建需要占位实体 ID 与回放期的 ID 重映射（Flecs 的 deferred entity ID）。`DeferredCommandBuffer` 的命令格式直接写入真实 `Entity` 值，没有重映射层，因此创建走独立入口：用 `CreateEntity` 记录，回放后从 `CreatedEntities` 取实际句柄。
 

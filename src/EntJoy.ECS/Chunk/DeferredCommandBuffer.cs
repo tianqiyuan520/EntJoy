@@ -348,7 +348,7 @@ namespace EntJoy.ECS
             offset += sizeof(Entity);
             int typeId = *(int*)(staging + offset);
             offset += sizeof(int);
-            entityManager.RemoveComponentRaw(entity, ComponentTypeManager.GetTypeByComponentType(typeId));
+            entityManager.RemoveComponentRaw(entity, ComponentTypeManager.GetComponentType(typeId));
             return offset;
         }
 

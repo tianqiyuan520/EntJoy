@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using EntJoy.Collections;
 
@@ -8,6 +9,19 @@ namespace EntJoy.ECS
 {
     public unsafe partial class DeferredCommandBuffer : IDisposable
     {
+        private static int GetComponentTypeId<T>() where T : struct
+        {
+            try
+            {
+                return ComponentTypeManager.GetComponentType<T>().Id;
+            }
+            catch (TypeInitializationException error) when (error.InnerException != null)
+            {
+                ExceptionDispatchInfo.Capture(error.InnerException).Throw();
+                throw;
+            }
+        }
+
         /// <summary>记录 CreateEntity 命令（单实体；等价于 <c>CreateEntitiesRange(1, types)</c>）。</summary>
         public void CreateEntity(params ComponentType[] componentTypes)
         {
@@ -142,10 +156,40 @@ namespace EntJoy.ECS
             }
         }
 
+        /// <summary>
+        /// 批量记录销毁：同一连续段只取一次锁、只写一条范围命令。
+        /// 回放仍走 <c>EntityManager.DestroyEntities</c>，与逐条销毁顺序等价。
+        /// </summary>
+        public void DestroyEntities(ReadOnlySpan<Entity> entities)
+        {
+            if (entities.IsEmpty) return;
+            lock (_sync)
+            {
+                EnsureDestroyCapacity(checked(_destroyEntityCount + entities.Length));
+                if (!_destroyRunOpen)
+                {
+                    EnsureCapacity(sizeof(int) * 3);
+                    WriteInt(OP_DESTROY_RANGE);
+                    _destroyRunStart = _destroyEntityCount;
+                    WriteInt(_destroyRunStart);
+                    _destroyCountFieldOffset = _stagingOffset;
+                    WriteInt(0);
+                    _destroyRunOpen = true;
+                    CommandCount++;
+                }
+                fixed (Entity* source = entities)
+                    Buffer.MemoryCopy(source, _destroyEntities + _destroyEntityCount,
+                        (long)(_destroyEntityCapacity - _destroyEntityCount) * sizeof(Entity),
+                        (long)entities.Length * sizeof(Entity));
+                _destroyEntityCount += entities.Length;
+                *(int*)(_staging + _destroyCountFieldOffset) = _destroyEntityCount - _destroyRunStart;
+            }
+        }
+
         /// <summary>记录 AddComponent 命令</summary>
         public void AddComponent<T>(Entity entity, T value) where T : struct
         {
-            int typeId = ComponentTypeManager.GetComponentType(typeof(T)).Id;
+            int typeId = GetComponentTypeId<T>();
             lock (_sync)
             {
                 CloseDestroyRun();
@@ -167,7 +211,7 @@ namespace EntJoy.ECS
         /// <summary>记录 RemoveComponent 命令</summary>
         public void RemoveComponent<T>(Entity entity) where T : struct
         {
-            int typeId = ComponentTypeManager.GetComponentType(typeof(T)).Id;
+            int typeId = GetComponentTypeId<T>();
             lock (_sync)
             {
                 CloseDestroyRun();

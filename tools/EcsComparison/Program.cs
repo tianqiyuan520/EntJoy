@@ -119,6 +119,17 @@ else if (args.Length > 0 && args[0] == "--struct")
     int rounds = args.Length > 2 ? int.Parse(args[2]) : 5;
     StructuralBench.Run(n, rounds);
 }
+else if (args.Length > 0 && args[0] == "--struct-ecb")
+{
+    int n = args.Length > 1 ? int.Parse(args[1]) : 100_000;
+    int rounds = args.Length > 2 ? int.Parse(args[2]) : 7;
+    EcbStructuralBench.Run(n, rounds);
+}
+else if (args.Length > 0 && args[0] == "--multi-archetype-filters")
+{
+    int n = args.Length > 1 ? int.Parse(args[1]) : 100_000;
+    MultiArchetypeFilterBench.Run(n);
+}
 else if (args.Length > 0 && args[0] == "--relation-churn")
 {
     // 关系结构变更的规模斜率：逐实体「移除 + 重建」，与普通组件同样操作配对。
@@ -184,6 +195,7 @@ else if (args.Length > 0 && args[0] == "--ab-pair")
                 ("query-shared", probe.EntJoyShared),
                 ("query-shared-base", probe.EntJoySharedBase),
                 ("query-rel", probe.EntJoyRelationship),
+                ("query-rel-manual", probe.EntJoyRelationshipManual),
                 ("query-rel-enabled", probe.EntJoyRelationshipEnabled),
                 ("query-rel-base", probe.EntJoyRelationshipBase),
                 ("query-enabled", probe.EntJoyEnabled),
@@ -1069,6 +1081,21 @@ public class SystemComparison
         int sum = 0;
         foreach (var chunk in relWorld.Query<A, B>())
             sum += SumTwoSpans(chunk.ReadOnlySpan<A>(), chunk.ReadOnlySpan<B>());
+        _abSink += sum;
+    }
+
+    // 手写谓词基线：同一个 relWorld，遍历含关系列的块并逐实体比对目标，用来标定逐实体过滤的成本下限。
+    public void EntJoyRelationshipManual()
+    {
+        int sum = 0;
+        foreach (var chunk in relWorld.Query<A, B, RelMark>())
+        {
+            var a = chunk.ReadOnlySpan<A>();
+            var b = chunk.ReadOnlySpan<B>();
+            var rel = chunk.ReadOnlySpan<RelMark>();
+            for (int i = 0; i < a.Length; i++)
+                if (rel[i].Target.Matches(relTarget)) sum += a[i].Value + b[i].Value;
+        }
         _abSink += sum;
     }
 

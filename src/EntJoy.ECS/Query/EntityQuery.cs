@@ -1,6 +1,7 @@
 using EntJoy.Collections;
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 
 namespace EntJoy.ECS
@@ -305,24 +306,19 @@ namespace EntJoy.ECS
 
         private bool NeedsEntityFilter => _builder.HasRelationshipFilter || (_builder.AllEnabled != null && _builder.AllEnabled.Length > 0);
 
-        private bool MatchesEntity(Chunk chunk, int slot)
-        {
-            if (!_entityManager.MatchesRelationshipFilter(_builder, chunk, slot)) return false;
-            if (_builder.AllEnabled != null)
-                foreach (var type in _builder.AllEnabled)
-                    if (!chunk.GetComponentEnabled(chunk.Archetype.GetComponentTypeIndex(type), slot)) return false;
-            return true;
-        }
-
         public int CalculateEntityCount()
         {
             EnsureUpToDate();
             int total = 0;
+            Span<ulong> stackScratch = stackalloc ulong[64];
             foreach (var chunk in _chunks)
             {
                 if (!NeedsEntityFilter) { total = checked(total + chunk.EntityCount); continue; }
-                for (int slot = 0; slot < chunk.EntityCount; slot++)
-                    if (MatchesEntity(chunk, slot)) total++;
+                int words = (chunk.EntityCount + 63) / 64;
+                var mask = QueryFilterMask.Compute(chunk, _builder.AllEnabled,
+                    _builder, words <= stackScratch.Length ? stackScratch[..words] : new ulong[words]);
+                if (mask.Length == 0) { total = checked(total + chunk.EntityCount); continue; }
+                foreach (ulong word in mask.Bits) total = checked(total + BitOperations.PopCount(word));
             }
             return total;
         }
@@ -332,12 +328,16 @@ namespace EntJoy.ECS
         {
             EnsureUpToDate();
             int total = 0;
+            Span<ulong> stackScratch = stackalloc ulong[64];
             foreach (var chunk in _chunks)
             {
                 if (!TryGetComponentTypeIndex<T>(chunk.Archetype, out _)) continue;
                 if (!NeedsEntityFilter) { total = checked(total + chunk.EntityCount); continue; }
-                for (int slot = 0; slot < chunk.EntityCount; slot++)
-                    if (MatchesEntity(chunk, slot)) total++;
+                int words = (chunk.EntityCount + 63) / 64;
+                var mask = QueryFilterMask.Compute(chunk, _builder.AllEnabled,
+                    _builder, words <= stackScratch.Length ? stackScratch[..words] : new ulong[words]);
+                if (mask.Length == 0) { total = checked(total + chunk.EntityCount); continue; }
+                foreach (ulong word in mask.Bits) total = checked(total + BitOperations.PopCount(word));
             }
             var result = new NativeArray<T>(total, allocator);
             int destination = 0;
@@ -353,11 +353,30 @@ namespace EntJoy.ECS
                     destination += chunk.EntityCount;
                     continue;
                 }
-                for (int slot = 0; slot < chunk.EntityCount; slot++)
+                int words = (chunk.EntityCount + 63) / 64;
+                var mask = QueryFilterMask.Compute(chunk, _builder.AllEnabled,
+                    _builder, words <= stackScratch.Length ? stackScratch[..words] : new ulong[words]);
+                if (mask.Length == 0)
                 {
-                    if (!MatchesEntity(chunk, slot)) continue;
-                    Unsafe.CopyBlock(target + (long)destination * size, source + (long)slot * size, (uint)size);
-                    destination++;
+                    Unsafe.CopyBlock(target + (long)destination * size, source, (uint)(chunk.EntityCount * size));
+                    destination += chunk.EntityCount;
+                    continue;
+                }
+                for (int word = 0; word < mask.UlongCount; word++)
+                {
+                    ulong candidates = mask.Bits[word];
+                    int wordStart = word << 6;
+                    while (candidates != 0)
+                    {
+                        // 连续命中段整段拷贝：全启用时每字一次，而不是逐实体一次。
+                        int slot = wordStart + BitOperations.TrailingZeroCount(candidates);
+                        int end = QueryEntityRange.End(candidates, slot, chunk.EntityCount);
+                        int runLength = end - slot;
+                        Unsafe.CopyBlock(target + (long)destination * size, source + (long)slot * size, (uint)(runLength * size));
+                        destination += runLength;
+                        int consumed = end - wordStart;
+                        candidates &= consumed >= 64 ? 0UL : ~((1UL << consumed) - 1);
+                    }
                 }
             }
             return result;

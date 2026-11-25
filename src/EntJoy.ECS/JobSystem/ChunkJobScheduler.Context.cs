@@ -256,29 +256,7 @@ namespace EntJoy.ECS.JobSystem
         /// 关系条件与 Enabled 位图取交集；default 仅表示无过滤，空结果保留实际长度。
         /// </summary>
         internal static unsafe ChunkEnabledMask ComputeChunkMask(Chunk chunk, ComponentType[] allEnabledTypes, QueryBuilder query, Span<ulong> scratch)
-        {
-            if ((allEnabledTypes == null || allEnabledTypes.Length == 0) && !query.HasRelationshipFilter) return default;
-            var archetype = chunk.Archetype;
-            int entityCount = chunk.EntityCount;
-            int ulongCount = (entityCount + 63) / 64;
-            var combined = scratch.Slice(0, ulongCount);
-            combined.Fill(ulong.MaxValue);
-            for (int i = 0; i < (allEnabledTypes?.Length ?? 0); i++)
-            {
-                int idx = archetype.GetComponentTypeIndex(allEnabledTypes[i]);
-                if (idx < 0) { combined.Clear(); break; }
-                ulong* bitmap = chunk.GetEnableBitMapPointer(idx);
-                if (bitmap == null) continue;
-                for (int b = 0; b < ulongCount; b++) combined[b] &= bitmap[b];
-            }
-            if (query.HasRelationshipFilter)
-                for (int i = 0; i < entityCount; i++)
-                    if (!archetype.Owner.MatchesRelationshipFilter(query, chunk, i))
-                        combined[i >> 6] &= ~(1UL << (i & 63));
-            if (ulongCount > 0 && (entityCount & 63) != 0)
-                combined[ulongCount - 1] &= (1UL << (entityCount & 63)) - 1;
-            return new ChunkEnabledMask(combined, entityCount);
-        }
+            => QueryFilterMask.Compute(chunk, allEnabledTypes, query, scratch);
 
         internal static unsafe ComponentType[] ResolveEnabledTypes(ChunkContextHeader* header, Chunk chunk)
         {

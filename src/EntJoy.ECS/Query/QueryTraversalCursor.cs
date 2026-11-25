@@ -21,21 +21,24 @@ namespace EntJoy.ECS
         internal sealed class TraversalSnapshot
         {
             internal static readonly TraversalSnapshot Empty = new(
-                Array.Empty<Chunk>(), Array.Empty<nint>(), Array.Empty<int[]>(), 0);
+                Array.Empty<Chunk>(), Array.Empty<nint>(), Array.Empty<int[]>(), Array.Empty<nint>(), 0);
 
             internal readonly Chunk[] Chunks;
             internal readonly nint[] ComponentBases;
             internal readonly int[][] EnabledColumns;
+            internal readonly nint[] RelationshipBases;
             // 本代数组按多少个块分配（只增不减，复用判据）
             internal readonly int Capacity;
             // 本次发布的有效块数；发布线程填完再发布
             internal int ChunkCount;
 
-            internal TraversalSnapshot(Chunk[] chunks, nint[] componentBases, int[][] enabledColumns, int capacity)
+            internal TraversalSnapshot(Chunk[] chunks, nint[] componentBases, int[][] enabledColumns,
+                nint[] relationshipBases, int capacity)
             {
                 Chunks = chunks;
                 ComponentBases = componentBases;
                 EnabledColumns = enabledColumns;
+                RelationshipBases = relationshipBases;
                 Capacity = capacity;
                 ChunkCount = 0;
             }
@@ -44,6 +47,7 @@ namespace EntJoy.ECS
         private readonly TraversalSnapshot[] _generations = new TraversalSnapshot[SnapshotGenerations];
         private int _generation;
         private TraversalSnapshot _snapshot = TraversalSnapshot.Empty;
+        internal readonly bool HasListRelationshipFilter;
         internal TraversalSnapshot Snapshot => Volatile.Read(ref _snapshot);
         internal int ColumnCount => _columns.Length;
 
@@ -52,6 +56,7 @@ namespace EntJoy.ECS
             internal readonly Archetype Archetype;
             internal readonly int[] Offsets;
             internal readonly int[] EnabledColumns;
+            internal readonly int RelationshipOffset;
             internal ArchetypeColumns(Archetype archetype, ComponentType[] columns, QueryBuilder filter)
             {
                 Archetype = archetype;
@@ -69,6 +74,9 @@ namespace EntJoy.ECS
                         ? -1 : archetype.GetComponentTypeIndex(columns[i]);
                     Offsets[i] = column < 0 || columns[i].IsShared ? -1 : archetype.GetChunkOffsetsNative()[column];
                 }
+                RelationshipOffset = filter.HasRelationshipFilter && !listRelation
+                    ? archetype.GetChunkOffsetsNative()[archetype.GetComponentTypeIndex(filter.RelationshipFilterType)]
+                    : -1;
             }
         }
 
@@ -78,6 +86,8 @@ namespace EntJoy.ECS
             Manager = manager;
             Filter = filter;
             _columns = columns;
+            HasListRelationshipFilter = filter.HasRelationshipFilter && filter.RelationshipFilterType.IsMultiRelation
+                && filter.RelationshipFilterType.MultiRelationMaxSlots == 0;
         }
 
         internal void Refresh()
@@ -126,6 +136,11 @@ namespace EntJoy.ECS
                         int offset = archetype.Offsets[column];
                         snapshot.ComponentBases[first + column] = offset < 0 ? 0 : chunk.MemoryBlock + offset;
                     }
+                    if (snapshot.RelationshipBases.Length != 0)
+                    {
+                        int relationOffset = archetype.RelationshipOffset;
+                        snapshot.RelationshipBases[count] = relationOffset < 0 ? 0 : chunk.MemoryBlock + relationOffset;
+                    }
                     snapshot.EnabledColumns[count] = archetype.EnabledColumns;
                     count++;
                 }
@@ -140,6 +155,7 @@ namespace EntJoy.ECS
                 new Chunk[capacity],
                 new nint[checked(capacity * ColumnCount)],
                 new int[capacity][],
+                Filter.HasRelationshipFilter && !HasListRelationshipFilter ? new nint[capacity] : Array.Empty<nint>(),
                 capacity);
             _generations[_generation] = fresh;
             return fresh;
@@ -154,6 +170,7 @@ namespace EntJoy.ECS
         private readonly object _sharedValue;
         private readonly RelationSlot _target;
         private readonly bool _requiresEntityFiltering;
+        private readonly bool _relationshipTargetAlive;
         private readonly bool _hasChunkFilter;
         private readonly bool _hasSharedFilter;
         private readonly bool _hasChangedFilter;
@@ -162,6 +179,9 @@ namespace EntJoy.ECS
         private int _slot;
         private int _count;
         private int _rangeEnd;
+        private int _cachedRelationshipChunk;
+        private int _cachedRelationshipWord;
+        private ulong _cachedRelationshipMask;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public QueryTraversalCursor(EntityManager manager, QueryBuilder builder, ComponentType[] columns)
@@ -171,6 +191,7 @@ namespace EntJoy.ECS
             _snapshot = _plan.Snapshot;
             _sharedValue = builder.SharedFilterValue;
             _target = builder.RelationshipFilterTarget;
+            _relationshipTargetAlive = !builder.HasRelationshipFilter || manager.IsRelationshipTargetAlive(_target);
             _requiresEntityFiltering = builder.HasRelationshipFilter || builder.AllEnabled is { Length: > 0 };
             _hasSharedFilter = builder.HasSharedFilter;
             _hasChangedFilter = builder.ChangedComponents != null && builder.ChangedComponents.Length > 0;
@@ -180,6 +201,9 @@ namespace EntJoy.ECS
             _slot = 0;
             _count = 0;
             _rangeEnd = 0;
+            _cachedRelationshipChunk = -1;
+            _cachedRelationshipWord = -1;
+            _cachedRelationshipMask = 0;
         }
 
         public readonly bool HasChunk
@@ -313,7 +337,7 @@ namespace EntJoy.ECS
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private readonly ulong ReadMatchingWord(Chunk chunk, int wordIndex)
+        private ulong ReadMatchingWord(Chunk chunk, int wordIndex)
         {
             ulong mask = QueryEntityRange.EnabledWord(chunk, _snapshot.EnabledColumns[_chunkIndex], wordIndex);
             int wordStart = wordIndex << 6;
@@ -322,14 +346,20 @@ namespace EntJoy.ECS
 
             if (_plan.Filter.HasRelationshipFilter)
             {
-                ulong candidates = mask;
-                while (candidates != 0)
-                {
-                    int bit = BitOperations.TrailingZeroCount(candidates);
-                    if (!_plan.Query.MatchesRelationshipTarget(chunk, wordStart + bit, _target))
-                        mask &= ~(1UL << bit);
-                    candidates &= candidates - 1;
-                }
+                if (!_relationshipTargetAlive) return 0;
+
+                if (_cachedRelationshipChunk == _chunkIndex && _cachedRelationshipWord == wordIndex)
+                    return mask & _cachedRelationshipMask;
+
+                ulong relationshipMask = RelationshipMatchMask.Compute(_plan.Manager, chunk,
+                    _plan.HasListRelationshipFilter ? 0 : _snapshot.RelationshipBases[_chunkIndex],
+                    wordStart, validBits, validBits == 64 ? ulong.MaxValue : (1UL << validBits) - 1,
+                    _plan.Filter.RelationshipFilterType, _target);
+
+                _cachedRelationshipChunk = _chunkIndex;
+                _cachedRelationshipWord = wordIndex;
+                _cachedRelationshipMask = relationshipMask;
+                mask &= relationshipMask;
             }
 
             return mask;
