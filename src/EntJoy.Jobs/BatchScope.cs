@@ -47,6 +47,8 @@ namespace EntJoy.JobSystem
         // 注意：Debug 构建下 EntJoy.Collections 容器保持 blittable（DisposeSentinel 用静态表 + int 句柄，
         // 不嵌入 struct 字段），故含容器的 unmanaged job 在 Debug 下同样满足约束。
 
+        private ContextSlab? _slab;
+
         public void Add<T>(ref T job, JobHandle dependsOn = default)
             where T : unmanaged, IJob
         {
@@ -59,7 +61,7 @@ namespace EntJoy.JobSystem
             }
             EnsureWritable();
             var cache = NativeJobCore.JobDelegateCacheFor<T>.Cache;
-            AddDesc(0, cache.FuncPtr, NativeJobCore.AllocContext(ref job), NativeJobCore.CleanupPtr, dependsOn);
+            AddDesc(0, cache.FuncPtr, SlabAlloc(ref job), ContextSlab.CleanupPtr, dependsOn);
         }
 
         public void AddFor<T>(ref T job, int length, JobHandle dependsOn = default)
@@ -74,7 +76,7 @@ namespace EntJoy.JobSystem
             }
             EnsureWritable();
             var cache = NativeJobCore.ForDelegateCacheFor<T>.Cache;
-            AddDesc(1, cache.FuncPtr, NativeJobCore.AllocContext(ref job), NativeJobCore.CleanupPtr,
+            AddDesc(1, cache.FuncPtr, SlabAlloc(ref job), ContextSlab.CleanupPtr,
                 dependsOn, length: length);
         }
 
@@ -90,8 +92,14 @@ namespace EntJoy.JobSystem
             }
             EnsureWritable();
             var cache = NativeJobCore.GetAutoParallelForCache<T>();
-            AddDesc(2, cache.FuncPtr, NativeJobCore.AllocContext(ref job), NativeJobCore.CleanupPtr,
+            AddDesc(2, cache.FuncPtr, SlabAlloc(ref job), ContextSlab.CleanupPtr,
                 dependsOn, length: length, batchSize: innerBatchCount);
+        }
+
+        private IntPtr SlabAlloc<T>(ref T job) where T : struct
+        {
+            _slab ??= new ContextSlab();
+            return _slab.Alloc(ref job);
         }
 
         private void AddDesc(byte kind, IntPtr func, IntPtr ctx, IntPtr cleanup,
