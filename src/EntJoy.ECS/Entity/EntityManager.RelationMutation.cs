@@ -12,22 +12,6 @@ namespace EntJoy.ECS
         private long _relationshipVersion;
         public long RelationshipVersion => _relationshipVersion;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void ValidateQueryReadState(int structuralVersion, long relationshipVersion)
-        {
-            if (_disposed || structuralVersion != StructuralVersion ||
-                (relationshipVersion >= 0 && relationshipVersion != _relationshipVersion))
-                throw InvalidatedQueryException(structuralVersion);
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private Exception InvalidatedQueryException(int structuralVersion)
-        {
-            if (_disposed) return new ObjectDisposedException(nameof(EntityManager));
-            return new InvalidOperationException(structuralVersion != StructuralVersion
-                ? "Structural change invalidated the query or read-only view."
-                : "Relationship change invalidated the query or read-only view.");
-        }
 
         private readonly struct RelationNotification
         {

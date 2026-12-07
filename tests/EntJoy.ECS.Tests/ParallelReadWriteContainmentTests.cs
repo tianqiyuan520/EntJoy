@@ -94,14 +94,26 @@ namespace EntJoy.ECS.Tests
         private const int N = 2048;
         private const int InnerBatch = 128;
 
-        // Span 路径：AsSpan() 只在取 Span 时做一次检查并登记读者（循环内零检查）
+        // Span 路径：AsReadOnlySpan() 只在取 Span 时做一次检查并登记读者（循环内零检查）
         private struct SpanReadJob : IJobParallelFor
         {
             public NativeArray<long> Data;
             public void Execute(int index)
             {
-                var span = Data.AsSpan();
+                var span = Data.AsReadOnlySpan();
                 _ = span[index];
+                HoldAfterFirstAccess();
+            }
+        }
+
+        // 可写 Span 路径：AsSpan() 登记写声明，主线程任何访问都必须被拦
+        private struct SpanWriteJob : IJobParallelFor
+        {
+            public NativeArray<long> Data;
+            public void Execute(int index)
+            {
+                var span = Data.AsSpan();
+                span[index] = index;
                 HoldAfterFirstAccess();
             }
         }
@@ -243,6 +255,28 @@ namespace EntJoy.ECS.Tests
             {
                 var h = new SpanReadJob { Data = data }.Schedule(N, InnerBatch);   // 不 Complete，保持活跃
                 AssertMainThreadAccessThrows(data, h, "being read by an active job");
+            }
+            finally
+            {
+                ReleaseHeldJob();
+                data.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 可写 Span 与索引器写入同等对待：job 通过 AsSpan() 写容器时，主线程访问被拦为"写入中"，
+        /// 且并行写冲突检测对同容器的另一个写 job 同样生效。
+        /// </summary>
+        [Fact]
+        public void MainThreadAccess_WhileSpanJobWrites_Throws()
+        {
+            var data = new NativeArray<long>(N, Allocator.Persistent);
+            System.Threading.Volatile.Write(ref s_claimReady, 0);
+            System.Threading.Volatile.Write(ref s_holdJob, 1);
+            try
+            {
+                var h = new SpanWriteJob { Data = data }.Schedule(N, InnerBatch);
+                AssertMainThreadAccessThrows(data, h, "being written by an active job");
             }
             finally
             {

@@ -4,13 +4,12 @@ using System.Runtime.CompilerServices;
 namespace EntJoy.ECS
 {
     /// <summary>
-    /// 一个数据块：持有指向非托管内存的指针与共享元数据，组件按 SoA 排布在其中。
-    /// 布局信息（列偏移、列大小、启用位图、变更位图、shared 区）都在 <see cref="ChunkMetadata"/> 里，同原型各块共享。
+    /// 一个数据块：持有指向非托管内存的指针与共享元数据，组件按 SoA 排布；布局信息（列偏移、列大小、启用位图、
+    /// 变更位图、shared 区）都在 <see cref="ChunkMetadata"/> 里，同原型各块共享。
     /// </summary>
     /// <remarks>
-    /// 值类型：经 <c>ChunkList[i]</c> 或 <c>foreach</c> 取到的是副本。改托管字段的成员（<see cref="AddEntity"/>、
-    /// <see cref="RemoveEntity"/>）是 internal，只能由 <see cref="Archetype"/> 经 <c>ref</c> 调用；
-    /// 位图与组件数据都在非托管内存里，副本指向同一块内存，读写都生效。
+    /// 值类型：经 <c>ChunkList[i]</c> 或 <c>foreach</c> 取到的是副本；<see cref="AddEntity"/>、<see cref="RemoveEntity"/>
+    /// 是 internal，只能由 <see cref="Archetype"/> 经 <c>ref</c> 调用；位图与组件数据都在非托管内存里，副本指向同一块内存，读写都生效。
     /// </remarks>
     public unsafe struct Chunk
     {
@@ -53,6 +52,8 @@ namespace EntJoy.ECS
             }
             if (meta.ChangedBitMaskOffset != -1 && meta.ChangedBitMaskSize > 0)
                 Unsafe.InitBlock((byte*)memoryBlock + meta.ChangedBitMaskOffset, 0, (uint)meta.ChangedBitMaskSize);
+            if (meta.ChangedColumnMaskOffset != -1 && meta.ChangedColumnMaskSize > 0)
+                Unsafe.InitBlock((byte*)memoryBlock + meta.ChangedColumnMaskOffset, 0, (uint)meta.ChangedColumnMaskSize);
         }
 
         // 未使用槽位不被读取，整块清一次即可；追加时只补清复用过的槽位。
@@ -170,6 +171,7 @@ namespace EntJoy.ECS
         {
             Entity* entities = (Entity*)((byte*)MemoryBlock + EntityArrayOffset);
             entities[to] = entities[from];
+            MoveChangedBit(from, to);
 
             for (int i = 0; i < Meta.ComponentCount; i++)
             {
@@ -187,6 +189,21 @@ namespace EntJoy.ECS
                 SetEnableBit(i, to, enabled);
                 SetEnableBit(i, from, false);
             }
+        }
+
+        /// <summary>
+        /// 把源槽的"实体已修改"位搬到目标槽并清掉源位。
+        /// 不搬会让搬进空洞的实体现"被删实体的变更状态"，而它自己的位留在越界槽上。
+        /// </summary>
+        private void MoveChangedBit(int from, int to)
+        {
+            ulong* bitMap = ChangedBitMask();
+            if (bitMap == null) return;
+            ulong fromBit = 1UL << (from & 63);
+            ulong toBit = 1UL << (to & 63);
+            if ((bitMap[from >> 6] & fromBit) != 0) bitMap[to >> 6] |= toBit;
+            else bitMap[to >> 6] &= ~toBit;
+            bitMap[from >> 6] &= ~fromBit;
         }
 
         private void ClearEnableBits(int slot)
@@ -327,6 +344,31 @@ namespace EntJoy.ECS
         private ulong* ChangedBitMask()
             => Meta.ChangedBitMaskOffset == -1 ? null : (ulong*)((byte*)MemoryBlock + Meta.ChangedBitMaskOffset);
 
+        /// <summary>列级变更掩码基址，供原生作业就地置位；未启用变更追踪时为 null。</summary>
+        public ulong* GetChangedColumnMaskPointer() => ChangedColumnMask();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ulong* ChangedColumnMask()
+            => Meta.ChangedColumnMaskOffset == -1 ? null : (ulong*)((byte*)MemoryBlock + Meta.ChangedColumnMaskOffset);
+
+        /// <summary>标记该列在本帧被写过（列索引同 Archetype.Types）。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void MarkColumnChanged(int componentIndex)
+        {
+            ulong* mask = ChangedColumnMask();
+            if (mask == null || (uint)componentIndex >= (uint)Meta.ComponentCount) return;
+            mask[componentIndex >> 6] |= 1UL << (componentIndex & 63);
+        }
+
+        /// <summary>该列在本帧是否被写过。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool HasColumnChanged(int componentIndex)
+        {
+            ulong* mask = ChangedColumnMask();
+            if (mask == null || (uint)componentIndex >= (uint)Meta.ComponentCount) return false;
+            return (mask[componentIndex >> 6] & (1UL << (componentIndex & 63))) != 0;
+        }
+
         /// <summary>检查指定实体是否在本帧被修改过。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool IsEntityChanged(int entityIndex)
@@ -350,8 +392,11 @@ namespace EntJoy.ECS
         public void ClearChangedBitMask()
         {
             ulong* bitMap = ChangedBitMask();
-            if (bitMap == null) return;
-            for (int i = 0; i < (Meta.EntityCapacity + 63) / 64; i++) bitMap[i] = 0;
+            if (bitMap != null)
+                for (int i = 0; i < (Meta.EntityCapacity + 63) / 64; i++) bitMap[i] = 0;
+            ulong* columnMask = ChangedColumnMask();
+            if (columnMask != null)
+                for (int i = 0; i < (Meta.ComponentCount + 63) / 64; i++) columnMask[i] = 0;
         }
 
         /// <summary>本块是否有任何实体被修改过。</summary>

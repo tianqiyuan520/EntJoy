@@ -69,18 +69,14 @@ namespace EntJoy.ECS.SourceGenerator
 
             bool isDisposable = typeSymbol.AllInterfaces.Any(i =>
                 i.Name == Config.IDisposable && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceSystem);
-            bool isCopyable = typeSymbol.AllInterfaces.Any(i =>
-                i.Name == Config.ICopyable && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+            bool isCopyable = typeSymbol.AllInterfaces.Any(i => i.ToDisplayString() == Config.ICopyableFullName);
 
             if (!isDisposable && !isCopyable)
                 return null;
 
             bool isEcsComponent =
-                typeSymbol.AllInterfaces.Any(i =>
-                    i.Name == Config.IComponentData && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS) ||
-                typeSymbol.GetAttributes().Any(a =>
-                    a.AttributeClass?.Name == Config.ECSComponentAttribute &&
-                    a.AttributeClass.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+                typeSymbol.AllInterfaces.Any(i => i.ToDisplayString() == Config.IComponentDataFullName) ||
+                typeSymbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == Config.ECSComponentAttributeFullName);
             if (!isEcsComponent)
                 return null;
 

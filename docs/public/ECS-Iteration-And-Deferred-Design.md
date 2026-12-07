@@ -1,28 +1,30 @@
 # 遍历与延迟结构变更设计
 
+> 三层入口的当前实测见 [性能基线（2026-12-01）](Performance-Baseline-20261201.md) 的 B3/B4/E 节（`--ab` 全臂、矩阵、入口开销拆分）。
+
 ## 遍历 API 分层
 
 三层入口。三者看到的是同一批原型与 Chunk，差别只在推进粒度与循环体由谁写：
 
 | 层 | 入口 | 逐实体开销 | 可用形态 |
 | --- | --- | --- | --- |
-| 按 Chunk | `world.QueryChunks<A,B>()`，或选择器侧的 `world.Query<A,B>().Chunks()` | 区间推进，循环体自己写 | 两组件手写，更多组件由生成器发射 |
+| 按 Chunk | `world.QueryChunks<A,B>()`，或选择器侧 `world.Query<A,B>()` 直接 foreach | 区间推进，循环体自己写 | 两组件手写，更多组件由生成器发射 |
 | Query 区间枚举 | `foreach (ref readonly var range in world.Query<A,B>())` | 每个连续匹配区间一次推进 | 一至四组件；三、四组件由源生成器发射 |
 | 回调 | `world.Query<A,B>().ForEach(ref body)`，或 `world.QueryChunks<A,B>().ForEach(ref body)` | 每实体一次结构体回调 | 实体查询覆盖一至四组件，Chunk 查询覆盖两组件及生成器支持的更多组件 |
 
-实体查询的 `ForEach` 接 `IEntityQueryForEach<T...>` 的结构体实现，Chunk 查询的 `ForEach` 接 `IEntityForEach<T...>`。回调通过 `Execute` 接收可写组件引用，不构造逐区间枚举结果。关系组件和 shared 组件不能作为可写回调列。遍历期间结构变更会被拒绝，可通过延迟命令在遍历后应用。
+`ForEach` 接结构体回调：一元、二元实体查询用 `IEntityQueryForEach<T...>`，三元及以上用 `IEntityForEach<T...>`（与 Chunk 查询同一套），块循环只有 `ChunkEnumerable` 一份。回调通过 `Execute` 接收可写组件引用，不构造逐区间枚举结果。关系组件和 shared 组件不能作为可写回调列。遍历期间结构变更会被拒绝，可通过延迟命令在遍历后应用。
 
-`Chunks()` 逐块给出 `QueryChunk`，`Span<T>()` 返回该块的可写组件列。`T` 可以是当前块中不在查询条件里的普通组件。关系数据可通过泛型 Chunk 查询的 `GetReadOnlySpanN()` 读取，关系写入走 `EntityManager` 或 `DeferredCommandBuffer`。
+块遍历逐块给出 `ChunkResult<T...>`，`Span<T>()` 返回该块的可写组件列。`T` 可以是当前块中不在查询条件里的普通组件。关系数据可通过泛型 Chunk 查询的 `GetReadOnlySpanN()` 读取，关系写入走 `EntityManager` 或 `DeferredCommandBuffer`。
 
-`Chunks()` 不带泛型参数，任何组件组合共用一个类型；`QuerySelection<T0>` 与 `QuerySelection<T0,T1>` 已提供，三/四组件形态用 `foreach`，或用对应 arity 的 `QueryChunks`。
+`QuerySelection<T...>` 对所有元数由生成器统一发射，直接 foreach 即为块视图；`QueryChunks<T...>()` 提供同一块视图的另一种入口。
 
 三种形态共用按连续匹配区间推进的游标。`Query<T...>` 的 `MoveNext` 返回一个 `ChunkResult` 区间，不是逐实体结果。无实体级过滤时直接返回整个 Chunk 区间。启用状态或关系目标过滤按匹配条件将一个 Chunk 切成连续区间；Shared 与 Changed 条件先在 Chunk 级筛选。回调在这些区间内逐实体执行结构体 `Execute`。当前同形态性能数据见[跨框架 ECS 性能对比](../gridsearch/28-跨框架ECS性能对比.md)。
 
 ## 变更过滤
 
-`WithChanged<T>()` 挂在选择器上，可与实体遍历组合：`world.Query<A,B>().WithChanged<A>()`。它是**块级**过滤，与 DOTS 的 `WithChangeFilter` 同义——整块里任意实体被改过，整块都进来；要精确到实体得再判 `EntityManager.HasChanged<T>(entity)`。
+变更过滤挂在选择器上，两种形式：`WithChanged()` 是**块级、任意组件**——整块里任意实体被改过就进来；`WithChanged<T>()` 是**块级、指定列**——只有 T 这一列在本帧被写过才进来（块内每列一位掩码）。两者都精确到块，要精确到实体得再判 `EntityManager.HasChanged<T>(entity)`。
 
-`WithChanged<T>()` 在匹配 Archetype 的 Chunk 上应用变更掩码；Chunk 内任一匹配实体变更时，该 Chunk 会进入遍历。要精确到实体时，再调用 `EntityManager.HasChanged<T>(entity)`。
+变更过滤在匹配 Archetype 的 Chunk 上应用掩码：`WithChanged()` 看实体位，`WithChanged<T>()` 看 T 所在列的那一位。Chunk 命中后整块进入遍历，精确到实体时再调用 `EntityManager.HasChanged<T>(entity)`。
 
 ## 过滤行为
 
@@ -114,8 +116,9 @@ C# 的 `ref struct` 没有确定性析构。任何依赖枚举器生命周期的
 ## 即时改结构与借用失效
 
 所有结构变更入口在活跃查询期间统一拒绝写入，因此遍历中的回调和其他线程都不能直接改动原型、Chunk 或实体位置。异常发生在结构写入前，调用方可捕获后继续遍历。`BeginDeferred()` 必须包住整个遍历，让最外层作用域在枚举器释放后回放命令。手动推进时应使用 `try/finally` 释放枚举器；释放后的枚举器副本也会被共享租约识别为已结束。
-
 借用版本仍用于检查遍历结束后保留的结果视图。已取出的 `ref`、`Span`、裸指针不能在取出后撤销，调用方只能在所属查询借用有效时使用它们。`threadSafe: false` 的 World 仍要求调用方禁止跨线程访问。
+
+`Chunk.ChunkSpan` 是同一线程内的顺序模型：快照期间主线程不得做结构变更（由上面的活跃查询闸门保证），跨线程访问 Chunk 只能在 Job 内通过生成的区间回调进行，主线程在 Job 未 `Complete()` 前访问会被安全句柄拦截。
 
 ## ECB 与 Job
 

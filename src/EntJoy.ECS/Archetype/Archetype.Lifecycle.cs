@@ -1,4 +1,3 @@
-using EntJoy.Debugger;
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -101,15 +100,5 @@ namespace EntJoy.ECS
             catch { }
         }
 
-        private IntPtr _cachedAddress;
-
-        public IntPtr GetAddress()
-        {
-            if (_cachedAddress == IntPtr.Zero)
-            {
-                _cachedAddress = MemoryAddress.GetAddress(this);
-            }
-            return _cachedAddress;
-        }
     }
 }

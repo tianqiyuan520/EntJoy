@@ -14,7 +14,7 @@ public class IspcEntryContractTests
  public int Counter; public NativeArray<int> Output;
  public void Execute() { Counter++; for(int k=0;k<4;k++) Counter+=k; Output[0]=Counter; }
 }");
-        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__OnceJob_Execute.ispc"));
+        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_OnceJob_Execute.ispc"));
         Assert.Contains("if (programIndex != 0) return;", source);
         Assert.Contains("(*Counter_ptr)++", source);
         Assert.Contains("for (uniform int k", source);
@@ -44,7 +44,7 @@ public static class EntryMethods {
   int value=seed; for(int k=0;k<4;k++) value=value*3+k; return value;
  }
 }");
-        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative__global_namespace__EntryMethods_Fold.ispc"));
+        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_g_EntryMethods_Fold.ispc"));
         Assert.Contains("if (programIndex != 0) return;", source);
         Assert.Contains("uniform int value", source);
         Assert.DoesNotContain("foreach", source);
@@ -61,7 +61,7 @@ public static class MultiMethods {
   for(int i=0;i<19;i++) { for(int k=0;k<3;k++) data[i]+=k; }
  }
 }");
-        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative__global_namespace__MultiMethods_Fill_mt.ispc"));
+        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_g_MultiMethods_Fill_mt.ispc"));
         Assert.Contains("for (uniform int k", source);
         Assert.Equal(2, source.Split('\n').Count(line => line.Trim() == "sync;"));
         Assert.Contains("launch[max(1, numTasks)]", source);
@@ -99,7 +99,7 @@ public static class MultiMethods {
  public void* Data; public long** Table;
  public void Execute() { int* local=(int*)Data; *local=1; }
 }");
-        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__PointerJob_Execute.ispc"));
+        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_PointerJob_Execute.ispc"));
         Assert.Contains("void * uniform Data_ptr", source);
         Assert.Contains("uniform int64 * uniform * uniform Table_ptr", source);
         Assert.DoesNotContain("uniform void", source);
@@ -179,8 +179,8 @@ public struct Value { public int Number; }
  public void Execute(int index) { Output[index]=Fold(index); }
  private static int Fold(int value) { for(int i=0;i<3;i++) value+=i; return value; }
 }");
-        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__MtJob_Execute_Batch_mt.ispc"));
-        Assert.Contains("#include \"SharpNative__global_namespace__MtJob_Fold_helper.ispc\"", source);
+        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_MtJob_Execute_Batch_mt.ispc"));
+        Assert.Contains("#include \"SharpNative_g_MtJob_Fold_helper.ispc\"", source);
         Assert.Contains("launch[max(1, numTasks)]", source);
     }
 
@@ -191,7 +191,7 @@ public struct Value { public int Number; }
 public static class Expressions {
  [NativeTranspile(Target=BackendTarget.Ispc)] public static int Value(int input)=>input*3+1;
 }");
-        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative__global_namespace__Expressions_Value.ispc"));
+        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_g_Expressions_Value.ispc"));
         Assert.Contains("*__result_ptr =", source);
         Assert.Contains("(*input_ptr)", source);
         Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", source);

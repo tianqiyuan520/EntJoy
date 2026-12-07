@@ -222,9 +222,6 @@ namespace NativeTranspiler.Analyzer
                         _clampedVars.Add(v.Identifier.Text);
         }
 
-        /// <summary>SIMD 路径原生支持（可向量化）的方法名——不属于这些名字且实参含 varying 的调用一律视为不可向量化。</summary>
-        private static HashSet<string> VectorizableCallNames => SimdVectorizability.VectorizableCallNames;
-
         // 带 return 的 varying 非归约循环沿用逐 lane 返回路径。
         private bool RequiresPerLaneLoopReturn(SyntaxNode body)
         {
@@ -280,7 +277,7 @@ namespace NativeTranspiler.Analyzer
         {
             var scalarTranslator = new CppBatchStatementTranslator(
                 _semanticModel, _jobStruct, _indexParamName, _indexParamName,
-                _useFastMath, false);
+                _useFastMath);
             string scalarBody = scalarTranslator.Translate(body);
 
             bool hasReturn = scalarBody.Contains("return;");
@@ -566,13 +563,5 @@ namespace NativeTranspiler.Analyzer
             _builder.AppendLine(text);
         }
 
-        // Helper for syntax factory methods
-        private static class SyntaxFactory
-        {
-            public static BlockSyntax Block(StatementSyntax stmt)
-            {
-                return Microsoft.CodeAnalysis.CSharp.SyntaxFactory.Block(stmt);
-            }
-        }
     }
 }

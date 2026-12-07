@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(MathUlpCheck CXX)
 
+# PROJECT_UTF8_APPLIED: 源文件为 UTF-8 无 BOM 且含中文注释；统一按 UTF-8 读，
+# 否则 MSVC 按本地代码页解释会让注释吃掉换行（C2059/C2143 级联错误）。
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
 # 量内联数学实现的误差。ENTJOY_MATH_ISA 选择目标指令集：avx2（默认）/ avx512 / neon。
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,7 +65,17 @@ function(entjoy_math_target name source precision)
     add_executable(${name} ${source})
     target_compile_definitions(${name} PRIVATE ${ENTJOY_SIMD_DEFS} SIMD_MATH_PRECISION=${precision} NDEBUG NOMINMAX)
     target_compile_options(${name} PRIVATE ${ENTJOY_BASE_FLAGS} ${ENTJOY_SIMD_FLAGS} ${ENTJOY_MATH_EXTRA_FLAGS_LIST})
-    target_include_directories(${name} PRIVATE "${ENTJOY_NATIVE_DLL_DIR}")
+    # 头文件按模块分散在子目录里，逐个子目录加入搜索路径。
+target_include_directories(${name} PRIVATE
+    "${ENTJOY_NATIVE_DLL_DIR}"
+    "${ENTJOY_NATIVE_DLL_DIR}/api"
+    "${ENTJOY_NATIVE_DLL_DIR}/debug"
+    "${ENTJOY_NATIVE_DLL_DIR}/ecs"
+    "${ENTJOY_NATIVE_DLL_DIR}/include"
+    "${ENTJOY_NATIVE_DLL_DIR}/jobsystem"
+    "${ENTJOY_NATIVE_DLL_DIR}/runtime"
+    "${ENTJOY_NATIVE_DLL_DIR}/scheduler"
+    "${ENTJOY_NATIVE_DLL_DIR}/simd")
     if(NOT MSVC)
         target_link_options(${name} PRIVATE -no-pie)
     endif()

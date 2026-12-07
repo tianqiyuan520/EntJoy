@@ -16,7 +16,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
  public void Execute(int index) { " + body + @" }
 }");
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-            return File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__AliasJob_Execute.cpp"));
+            return File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_AliasJob_Execute.cpp"));
         }
 
         [Theory]
@@ -29,8 +29,8 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
         public void StableHandles_CachePointers_WithoutAliasAssumptions(string body)
         {
             var cpp = Emit(body);
-            Assert.Contains("int* const A_ptr = *(int**)__job;", cpp);
-            Assert.Contains("int* const B_ptr = *(int**)((char*)__job + 16);", cpp);
+            Assert.Contains("int* const A_ptr = __ctx->A;", cpp);
+            Assert.Contains("int* const B_ptr = __ctx->B;", cpp);
             Assert.DoesNotContain("__restrict", cpp);
         }
 
@@ -38,8 +38,8 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
         public void ArrayLengths_RemainIndependent()
         {
             var cpp = Emit("if (index < A.Length && index < B.Length) B[index] = A[index];");
-            Assert.Contains("int& A_length = *(int*)((char*)__job + 8);", cpp);
-            Assert.Contains("int& B_length = *(int*)((char*)__job + 24);", cpp);
+            Assert.Contains("int& A_length = __ctx->A_length;", cpp);
+            Assert.Contains("int& B_length = __ctx->B_length;", cpp);
             Assert.Contains("int* const A_ptr", cpp);
         }
 
@@ -80,7 +80,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
  " + helper + @"
 }");
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-            var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__AliasJob_Execute.cpp"));
+            var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_AliasJob_Execute.cpp"));
             Assert.Contains("int*& B_ptr", cpp);
         }
 
@@ -100,7 +100,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
  }
 }");
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-            var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__AliasJob_Execute.cpp"));
+            var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_AliasJob_Execute.cpp"));
             Assert.Contains("template<bool __ejZeroMask>", cpp);
             foreach (var name in new[] { "A", "B", "C" }) Assert.Contains("int* const " + name + "_ptr", cpp);
         }

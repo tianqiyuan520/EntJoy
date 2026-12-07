@@ -6,23 +6,38 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using NativeTranspiler.Analyzer.Common;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer
 {
+    /// <summary>行级 min/max 归约的证明结果：向量函数、比较符、单位元、目标数组。</summary>
+    internal readonly struct RowReduction
+    {
+        internal readonly string Fn;
+        internal readonly string CmpOp;
+        internal readonly string InitVal;
+        internal readonly string Array;
+
+        internal RowReduction(string fn, string cmpOp, string initVal, string array)
+        {
+            Fn = fn;
+            CmpOp = cmpOp;
+            InitVal = initVal;
+            Array = array;
+        }
+    }
     public static class CppGenerator
     {
         // 不参与发射的类型见 NativeApiSurface.SkipsEmission。
 
         public static string GetCppFunctionName(IMethodSymbol method)
         {
-            var containingNamespace = method.ContainingNamespace?.ToDisplayString() ?? "";
-            var typePath = SymbolHelper.BuildFullTypePath(method.ContainingType);
-            var methodName = method.Name;
-            var safeNamespace = SymbolHelper.Sanitize(containingNamespace);
-            var safeTypePath = SymbolHelper.Sanitize(typePath);
-            var safeMethod = SymbolHelper.Sanitize(methodName);
+            var safeNamespace = SymbolHelper.NamespaceToken(method.ContainingNamespace);
+            var safeTypePath = SymbolHelper.Sanitize(SymbolHelper.BuildFullTypePath(method.ContainingType));
+            var safeMethod = SymbolHelper.Sanitize(method.Name);
             var suffix = method.IsGenericMethod || method.ContainingType.IsGenericType
                 ? SymbolHelper.GetSpecializationSuffix(method) : "";
-            return $"SharpNative_{safeNamespace}_{safeTypePath}_{safeMethod}{suffix}";
+            return SymbolHelper.CollapseUnderscores($"SharpNative_{safeNamespace}_{safeTypePath}_{safeMethod}{suffix}");
         }
 
         public static string GenerateHeader(IMethodSymbol method)
@@ -35,8 +50,8 @@ namespace NativeTranspiler.Analyzer
             sb.AppendLine("#include <cstddef>");
             // 签名中用到的用户自定义结构体（如 out/ref 参数、返回值）必须 include 其定义头，
             // 否则 unity build 的 include 顺序一旦变化就会报 use of undeclared identifier。
-            foreach (var t in CollectSignatureStructTypes(method))
-                sb.AppendLine($"#include \"{NativeTranspiler.GetStructHeaderFileName(t)}.h\"");
+            if (CollectSignatureStructTypes(method).Any())
+                sb.AppendLine($"#include \"{NativeTranspiler.GeneratedComponentsBaseName}.h\"");
             sb.AppendLine();
             sb.AppendLine("#include \"NativeGeneratedSupport.h\"");
             sb.AppendLine();
@@ -122,15 +137,9 @@ namespace NativeTranspiler.Analyzer
                 sb.AppendLine($"#include \"{depFuncName}.h\"");
             }
 
-            // 为用户自定义结构体添加 include
-            if (userStructs != null)
-            {
-                foreach (var us in userStructs)
-                {
-                    var headerName = NativeTranspiler.GetStructHeaderFileName(us);
-                    sb.AppendLine($"#include \"{headerName}.h\"");
-                }
-            }
+            // 用户自定义结构体都定义在合并头里，一次 include
+            if (userStructs != null && userStructs.Count > 0)
+                sb.AppendLine($"#include \"{NativeTranspiler.GeneratedComponentsBaseName}.h\"");
 
             sb.AppendLine("#include <algorithm>");
             sb.AppendLine("#include <cstdio>");
@@ -155,7 +164,7 @@ namespace NativeTranspiler.Analyzer
                 {
                     var elementType = NativeTranspiler.GetContainerElementType(param.Type);
                     var cppElementType = NativeTranspiler.MapCSharpTypeToCpp(elementType);
-                    sb.AppendLine($"    EntJoy::Collections::UnsafeList<{cppElementType}>& {param.Name} = *{param.Name}_listData;");
+                    AppendAt(sb, 1, $"EntJoy::Collections::UnsafeList<{cppElementType}>& {param.Name} = *{param.Name}_listData;");
                 }
                 // NativeArray: nothing to declare
             }
@@ -168,7 +177,7 @@ namespace NativeTranspiler.Analyzer
                 if (param.Type is IPointerTypeSymbol) continue;
                 if (param.RefKind != RefKind.Ref && param.RefKind != RefKind.Out) continue;
                 var cppType = NativeTranspiler.MapCSharpTypeToCpp(param.Type);
-                sb.AppendLine($"    {cppType}& {param.Name} = *{param.Name}_ptr;");
+                AppendAt(sb, 1, $"{cppType}& {param.Name} = *{param.Name}_ptr;");
             }
 
             if (methodSyntax?.Body != null)
@@ -206,7 +215,7 @@ namespace NativeTranspiler.Analyzer
             }
             else
             {
-                sb.AppendLine("    // (empty method body)");
+                AppendAt(sb, 1, "// (empty method body)");
             }
 
             sb.AppendLine("}");
@@ -353,9 +362,8 @@ namespace NativeTranspiler.Analyzer
                         //   argmin 写回…）被整段丢弃 ⇒ 静默错值。证明不了就老实退标量。
                         if (TryProveRowRawReduction(forStmt.Statement, innerFor, ibody, outerVar, iVar,
                                 innerLimitExpr.GetText().ToString().Trim(), nap,
-                                out string reduceFn, out string cmpOp, out string initVal, out string reductionArray))
-                            return GenerateVectorizedInnerLoop(forStmt, innerFor, nap,
-                                reduceFn, cmpOp, initVal, reductionArray);
+                                out RowReduction reduction))
+                            return GenerateVectorizedInnerLoop(forStmt, innerFor, nap, reduction);
                         return FallbackScalarTranslation(method, body, semanticModel, useFastMath);
                     }
                 }
@@ -381,14 +389,14 @@ namespace NativeTranspiler.Analyzer
                 simdMathPrecision: NativeTranspiler.SimdMathPrecision.Fastest,
                 nativeArrayParams: nap, batchLoopVar: "si");
             sb.AppendLine(string.Format("    int vec_count = (({0}) / NSIMD_WIDTH) * NSIMD_WIDTH;", lim));
-            sb.AppendLine("    simd_value<int> v_base = simd_value<int>::sequence(0);");
-            sb.AppendLine("    if (vec_count > 0) {");
-            sb.AppendLine("        for (int si = 0; si < vec_count; si += NSIMD_WIDTH) {");
-            sb.AppendLine("            simd_value<int> v_i = v_base + si;");
+            AppendAt(sb, 1, "simd_value<int> v_base = simd_value<int>::sequence(0);");
+            AppendAt(sb, 1, "if (vec_count > 0) {");
+            AppendAt(sb, 2, "for (int si = 0; si < vec_count; si += NSIMD_WIDTH) {");
+            AppendAt(sb, 3, "simd_value<int> v_i = v_base + si;");
             foreach (var line in sg.Generate(ib).Split('\n'))
                 if (!string.IsNullOrWhiteSpace(line))
-                    sb.AppendLine("            " + line.TrimEnd());
-            sb.AppendLine("        __simd_exit: ; } }");
+                    AppendAt(sb, 3, "" + line.TrimEnd());
+            AppendAt(sb, 2, "__simd_exit: ; } }");
             sb.AppendLine();
             // 余数（n % NSIMD_WIDTH）循环体必须走真正的指针转译器。
             //   若把 C# 源文本 `stmt.GetText()` 过一张 9 条手写替换表（数组名、MathF.*、float.MaxValue）
@@ -400,11 +408,11 @@ namespace NativeTranspiler.Analyzer
                 ? tailTranslator.Translate(tailBlock)
                 : tailTranslator.TranslateSingleStatement(forStmt.Statement);
             sb.AppendLine(string.Format("    for (int {0} = vec_count; {0} < {1}; {0}++)", idx, lim));
-            sb.AppendLine("    {");
+            AppendAt(sb, 1, "{");
             foreach (var line in tailCode.Split('\n'))
                 if (!string.IsNullOrWhiteSpace(line))
-                    sb.AppendLine("        " + line.TrimEnd());
-            sb.AppendLine("    }");
+                    AppendAt(sb, 2, "" + line.TrimEnd());
+            AppendAt(sb, 1, "}");
             return sb.ToString();
         }
 
@@ -429,9 +437,9 @@ namespace NativeTranspiler.Analyzer
         private static bool TryProveRowRawReduction(
             StatementSyntax outerBodyStmt, ForStatementSyntax innerFor, BlockSyntax ibody,
             string outerVar, string innerVar, string innerLimitText, Dictionary<string, string> nap,
-            out string reduceFn, out string cmpOp, out string initVal, out string reductionArray)
+            out RowReduction reduction)
         {
-            reduceFn = null; cmpOp = null; initVal = null; reductionArray = null;
+            reduction = default;
 
             // (1) 内层体：一条无 else 的 if
             if (ibody.Statements.Count != 1 || !(ibody.Statements[0] is IfStatementSyntax ifs) || ifs.Else != null)
@@ -465,9 +473,9 @@ namespace NativeTranspiler.Analyzer
             // 方向：`elem < acc` / `acc > elem` ⇒ min；`elem > acc` / `acc < elem` ⇒ max
             bool elemOnLeft = elemSide == cond.Left;
             bool isMin = opText == "<" ? elemOnLeft : !elemOnLeft;
-            reduceFn = isMin ? "n_min_ps" : "n_max_ps";
-            cmpOp = isMin ? "<" : ">";
-            initVal = isMin ? "3.402823466e+38f" : "-3.402823466e+38f";
+            string reduceFn = isMin ? "n_min_ps" : "n_max_ps";
+            string cmpOp = isMin ? "<" : ">";
+            string initVal = isMin ? "3.402823466e+38f" : "-3.402823466e+38f";
 
             // (4) then 分支：单条 `acc = <同一原始元素>`
             var thenStmts = ifs.Statement is BlockSyntax tb
@@ -513,7 +521,7 @@ namespace NativeTranspiler.Analyzer
             if (sIdx == null || sIdx.GetText().ToString().Trim() != outerVar) return false;
             if (!(store.Right is IdentifierNameSyntax rId) || rId.Identifier.Text != accVar) return false;
 
-            reductionArray = arr;
+            reduction = new RowReduction(reduceFn, cmpOp, initVal, arr);
             return true;
         }
 
@@ -535,20 +543,19 @@ namespace NativeTranspiler.Analyzer
 
         private static string GenerateVectorizedInnerLoop(ForStatementSyntax ofs,
             ForStatementSyntax ifs,
-            Dictionary<string, string> nap, string reduceFn, string cmpOp, string initVal,
-            string reductionArray)
+            Dictionary<string, string> nap, RowReduction reduction)
         {
             var sb = new StringBuilder();
             string ov = ofs.Declaration.Variables[0].Identifier.Text;
             string ol = ((BinaryExpressionSyntax)ofs.Condition).Right.GetText().ToString().Trim();
             string iv = ifs.Declaration.Variables[0].Identifier.Text;
             string il = ((BinaryExpressionSyntax)ifs.Condition).Right.GetText().ToString().Trim();
-            string arr = reductionArray;
+            string arr = reduction.Array;
             string elemType = nap.TryGetValue(arr, out var t) ? t : "float";
 
             // 归约方向/初值/目标数组已由 TryProveRowRawReduction 证明（不再扫描体内 if 猜）。
             sb.AppendLine(string.Format("    for (int {0} = 0; {0} < {1}; {0}++) {{", ov, ol));
-            sb.AppendLine(string.Format("        n_float v_best = n_set1_ps({0});", initVal));
+            sb.AppendLine(string.Format("        n_float v_best = n_set1_ps({0});", reduction.InitVal));
             sb.AppendLine(string.Format("        int base = {0} * {1};", ov, il));
             // Align the SIMD loop bound to NSIMD_WIDTH — otherwise the last
             //   n_load_ps reads past the row end (il is often not a multiple of
@@ -556,22 +563,22 @@ namespace NativeTranspiler.Analyzer
             sb.AppendLine(string.Format("        int __aligned = ({0} / NSIMD_WIDTH) * NSIMD_WIDTH;", il));
             sb.AppendLine(string.Format("        for (int {0} = 0; {0} < __aligned; {0} += NSIMD_WIDTH) {{", iv));
             if (elemType == "int")
-                sb.AppendLine(string.Format("            v_best = {0}(v_best, simd_value<float>{{ n_cvtepi32_ps(n_load_epi32({1}_ptr + base + {2})) }});", reduceFn, arr, iv));
+                sb.AppendLine(string.Format("            v_best = {0}(v_best, simd_value<float>{{ n_cvtepi32_ps(n_load_epi32({1}_ptr + base + {2})) }});", reduction.Fn, arr, iv));
             else
-                sb.AppendLine(string.Format("            v_best = {0}(v_best, n_load_ps({1}_ptr + base + {2}));", reduceFn, arr, iv));
-            sb.AppendLine("        }");
-            sb.AppendLine("        float lane[NSIMD_WIDTH]; n_store_ps(lane, v_best);");
-            sb.AppendLine("        float h = lane[0];");
-            sb.AppendLine("        for (int i = 1; i < NSIMD_WIDTH; i++)");
-            sb.AppendLine(string.Format("            if (lane[i] {0} h) h = lane[i];", cmpOp));
+                sb.AppendLine(string.Format("            v_best = {0}(v_best, n_load_ps({1}_ptr + base + {2}));", reduction.Fn, arr, iv));
+            AppendAt(sb, 2, "}");
+            AppendAt(sb, 2, "float lane[NSIMD_WIDTH]; n_store_ps(lane, v_best);");
+            AppendAt(sb, 2, "float h = lane[0];");
+            AppendAt(sb, 2, "for (int i = 1; i < NSIMD_WIDTH; i++)");
+            sb.AppendLine(string.Format("            if (lane[i] {0} h) h = lane[i];", reduction.CmpOp));
             // Tail: reduce the remaining [__aligned, il) elements scalar
             sb.AppendLine(string.Format("        for (int {0} = __aligned; {0} < {1}; {0}++) {{", iv, il));
             string cast = elemType == "int" ? "(float)" : "";
             sb.AppendLine(string.Format("            float __v_{0} = {1}_ptr[base + {2}];", arr, arr, iv));
-            sb.AppendLine(string.Format("            if ({0}__v_{1} {2} h) h = __v_{1};", cast, arr, cmpOp));
-            sb.AppendLine("        }");
+            sb.AppendLine(string.Format("            if ({0}__v_{1} {2} h) h = __v_{1};", cast, arr, reduction.CmpOp));
+            AppendAt(sb, 2, "}");
             sb.AppendLine(string.Format("        {0}_ptr[{1}] = h;", arr, ov));
-            sb.AppendLine("    }");
+            AppendAt(sb, 1, "}");
             return sb.ToString();
         }
 

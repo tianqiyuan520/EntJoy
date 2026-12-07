@@ -8,6 +8,7 @@ namespace EntJoy.ECS
         {
             CheckDisposed();
             if (!type.IsRelation || type.IsMultiRelation) throw new ArgumentException("A target-set command requires a single-target relationship.");
+            // 精确收尾：只等写本实体该关系列的 job，不必等全世界的 job（关系写是热路径）。
             using var mutation = BeginStructuralMutation();
             CompleteRelationWriteJobs(source, type);
             using var changes = BeginRelationChanges();
@@ -34,6 +35,7 @@ namespace EntJoy.ECS
         {
             CheckDisposed();
             if (!type.IsRelation || type.IsMultiRelation) throw new ArgumentException("An unlink command requires a single-target relationship.");
+            // 全局收尾（CompleteActiveJobs）：移除关系是多步结构性改动，这里不按单实体写范围收窄。
             using var mutation = BeginStructuralMutation();
             CompleteActiveJobs();
             using var changes = BeginRelationChanges();

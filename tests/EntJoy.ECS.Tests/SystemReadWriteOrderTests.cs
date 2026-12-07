@@ -112,6 +112,47 @@ namespace EntJoy.ECS.Tests
         public void OnUpdate() => new OrderProbeOverlapJob().Schedule(new QueryBuilder().WithAll<Position>());
     }
 
+    // ── 写写守卫图：两个 [Write(X)] 系统必须串行 ──
+    public struct WriteProbeSlowWriteJob : IJobChunk
+    {
+        public static int Started;
+        public static int Finished;
+
+        public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask enabledMask)
+        {
+            Interlocked.Increment(ref Started);
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 60) Thread.SpinWait(16);
+            var span = chunk.GetComponentDataSpan<Position>();
+            for (int i = 0; i < span.Length; i++) { span[i].X = 7f; span[i].Y = 7f; }
+            Interlocked.Increment(ref Finished);
+        }
+    }
+
+    public struct WriteProbeCheckJob : IJobChunk
+    {
+        public static int Violations;
+
+        public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask enabledMask)
+        {
+            // 前一个写 job 还没结束就开始跑 ⇒ 依赖断了，两个 job 会同时写同一列
+            if (Volatile.Read(ref WriteProbeSlowWriteJob.Finished) < Volatile.Read(ref WriteProbeSlowWriteJob.Started))
+                Interlocked.Increment(ref Violations);
+        }
+    }
+
+    [Write(typeof(Position))]
+    public struct WriteProbeSlowWriterSystem : ISystem
+    {
+        public void OnUpdate() => new WriteProbeSlowWriteJob().Schedule(new QueryBuilder().WithAll<Position>());
+    }
+
+    [Write(typeof(Position))]
+    public struct WriteProbeCheckerSystem : ISystem
+    {
+        public void OnUpdate() => new WriteProbeCheckJob().Schedule(new QueryBuilder().WithAll<Position>());
+    }
+
     public class SystemReadWriteOrderTests
     {
         static SystemReadWriteOrderTests()
@@ -149,6 +190,31 @@ namespace EntJoy.ECS.Tests
             world.Dispose();
         }
 
+        /// <summary>
+        /// 写→写：两个 [Write(X)] 系统必须串行。chunk 列视图不做运行期写冲突检测，
+        /// 这条依赖链就是唯一的正确性保证——它断了，两个 job 会同时写同一列。
+        /// </summary>
+        [Fact]
+        public void TwoWriterSystems_Serialize()
+        {
+            var world = new World("RWWriteWrite");
+            world.EntityManager.NewEntity(typeof(Position));
+
+            var runner = new SystemRunner(world);
+            runner.RegisterSystem<WriteProbeSlowWriterSystem>();
+            runner.RegisterSystem<WriteProbeCheckerSystem>();
+
+            WriteProbeSlowWriteJob.Started = 0;
+            WriteProbeSlowWriteJob.Finished = 0;
+            WriteProbeCheckJob.Violations = 0;
+
+            runner.Update();
+
+            Assert.Equal(0, WriteProbeCheckJob.Violations);
+            Assert.True(Volatile.Read(ref WriteProbeSlowWriteJob.Started) > 0, "慢写 job 应真的执行过");
+
+            world.Dispose();
+        }
         /// <summary>反向守卫：两个 [Read(X)] 系统**必须**并行（读表不得把读读也串行化）。</summary>
         [Fact]
         public void TwoReaderSystems_StayParallel()

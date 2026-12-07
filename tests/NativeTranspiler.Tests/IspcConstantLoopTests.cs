@@ -43,7 +43,7 @@ public struct HelperLoopJob : IJobParallelFor {
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
         var helper = File.ReadAllText(Path.Combine(result.OutputDir,
-            "SharpNative__global_namespace__HelperLoopJob_Sum_helper.ispc"));
+            "SharpNative_g_HelperLoopJob_Sum_helper.ispc"));
         Assert.Contains("k > 0", helper);
         Assert.DoesNotContain("#pragma unroll", helper);
         Assert.DoesNotContain("#pragma clang loop unroll", helper);

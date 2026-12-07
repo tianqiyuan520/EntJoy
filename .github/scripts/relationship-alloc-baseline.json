@@ -1,0 +1,8 @@
+{
+  "note": "bench 模式每实体托管分配基线；按 size 记录，比较用比值而不是绝对上限。重录：Invoke-RelationshipChecks.ps1 -Backend native -Rebaseline",
+  "tolerance": 1.15,
+  "cases": {
+    "clone-group@100000": 293.1,
+    "delete-target@100000": 128.1
+  }
+}

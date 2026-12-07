@@ -40,10 +40,9 @@ namespace EntJoy.ECS.JobSystem
                    SameTypes(_query.Any, other._query.Any) &&
                    SameTypes(_query.None, other._query.None) &&
                    SameTypes(_query.AllEnabled, other._query.AllEnabled) &&
-                   SameTypes(_query.ChangedComponents, other._query.ChangedComponents) &&
-                   _query.LimitCount == other._query.LimitCount &&
-                   _query.MinChangedVersion == other._query.MinChangedVersion &&
-                   _query.HasSharedFilter == other._query.HasSharedFilter &&
+                   _query.RequiresChanged == other._query.RequiresChanged &&
+                    SameTypes(_query.ChangedColumns, other._query.ChangedColumns) &&
+                         _query.HasSharedFilter == other._query.HasSharedFilter &&
                    (!_query.HasSharedFilter || (_query.SharedFilterType.Id == other._query.SharedFilterType.Id &&
                        object.Equals(_query.SharedFilterValue, other._query.SharedFilterValue))) &&
                    _query.HasRelationshipFilter == other._query.HasRelationshipFilter &&
@@ -71,7 +70,7 @@ namespace EntJoy.ECS.JobSystem
                 query.Any = Clone(query.Any);
                 query.None = Clone(query.None);
                 query.AllEnabled = Clone(query.AllEnabled);
-                query.ChangedComponents = Clone(query.ChangedComponents);
+                query.ChangedColumns = Clone(query.ChangedColumns);
                 return new RawChunkScheduleCacheKey(_entityManager, query, Clone(_requiredTypes), _mode);
             }
 
@@ -121,47 +120,50 @@ namespace EntJoy.ECS.JobSystem
 
             protected abstract string CacheName { get; }
 
+            // synchronous=true 时不返回租约对象：该路径在同一个栈帧内释放（调度方法的 finally），
+            // 而 false 路径的租约要跨原生回调交给 ChunkCleanup，必须装箱进 GCHandle 后才能延后释放。
+            // 因此租约只能是引用类型；把 CacheLease 改成值类型会在跨边界处重新装箱，反而多一次分配。
+            // 状态迁移全部在 _gate 内完成：领取租约与「退役后释放负载」互相排除，
+            // 否则会在两者之间出现"已释放负载但仍拿到租约"的窗口。
+            private readonly object _gate = new();
+
             public IDisposable RetainLease(bool synchronous = false)
             {
-                if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException(CacheName);
-
-                Interlocked.Increment(ref _leaseCount);
-                if (Volatile.Read(ref _disposed) != 0)
+                lock (_gate)
                 {
-                    ReleaseLease();
-                    throw new ObjectDisposedException(CacheName);
+                    if (_disposed != 0) throw new ObjectDisposedException(CacheName);
+                    _leaseCount++;
                 }
-
                 return synchronous ? null : new CacheLease(this);
             }
 
             public void Dispose()
             {
-                Interlocked.Exchange(ref _retired, 1);
+                _retired = 1;
                 GC.SuppressFinalize(this);
-                TryDisposeNow();
+                lock (_gate) TryDisposeNowLocked();
             }
 
             internal void ReleaseLease()
             {
-                if (Interlocked.Decrement(ref _leaseCount) == 0) TryDisposeNow();
+                lock (_gate)
+                {
+                    _leaseCount--;
+                    if (_leaseCount == 0) TryDisposeNowLocked();
+                }
             }
 
-            private void TryDisposeNow()
+            // 调用方必须持有 _gate。
+            private void TryDisposeNowLocked()
             {
                 if (!HasPayload())
                 {
-                    Interlocked.Exchange(ref _disposed, 1);
+                    _disposed = 1;
                     return;
                 }
 
-                if (Volatile.Read(ref _retired) == 0 ||
-                    Volatile.Read(ref _leaseCount) != 0 ||
-                    Interlocked.Exchange(ref _disposed, 1) != 0)
-                {
-                    return;
-                }
-
+                if (_retired == 0 || _leaseCount != 0 || _disposed != 0) return;
+                _disposed = 1;
                 ReleasePayload();
             }
 
@@ -249,7 +251,12 @@ namespace EntJoy.ECS.JobSystem
             {
                 if (_componentArraysBlock != null) Marshal.FreeHGlobal((IntPtr)_componentArraysBlock);
                 if (_enableBitMapsBlock != null) Marshal.FreeHGlobal((IntPtr)_enableBitMapsBlock);
-                for (int i = 0; i < BatchCount; i++) FreeNativeFilter(BatchesPtr[i].filter);
+                for (int i = 0; i < BatchCount; i++)
+                {
+                    FreeNativeFilter(BatchesPtr[i].filter);
+                    if (BatchesPtr[i].requiredColumnIndices != null)
+                        Marshal.FreeHGlobal((IntPtr)BatchesPtr[i].requiredColumnIndices);
+                }
                 Marshal.FreeHGlobal((IntPtr)BatchesPtr);
             }
         }

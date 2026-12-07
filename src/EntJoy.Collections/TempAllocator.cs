@@ -7,17 +7,15 @@ using System.Threading;
 namespace EntJoy.Collections
 {
     /// <summary>
-    /// 临时内存分配器：帧内 Temp 内存。大块（≥kPoolThreshold）走 free-list 分桶池，
-    /// 帧末 Reset 归还池而非直通 OS——避免每帧 new + 首次触摸缺页（GridSearch Query
-    /// 小块直通（碎块无收益）。对齐 PersistentAllocator 的 free-list 范式。
-    ///
-    /// 分配/释放快路径不再取全局锁——
-    /// 改为 per-thread pending 列表（每线程一把私有无争用 gate；帧末 Reset 依次收集）。
-    /// 全局 `_resetLock` 仅由 Reset 与跨线程 Free 慢路径获取。
+    /// 临时内存分配器：帧内 Temp 内存。大块（≥kPoolThreshold）走 free-list 分桶池，帧末 Reset 归还池而非直通 OS
+    /// （避免每帧 new + 首次触摸缺页）；小块直通，碎块池化无收益。分配/释放快路径走 per-thread pending 列表
+    /// （每线程一把私有无争用 gate，帧末 Reset 依次收集），全局 `_resetLock` 只由 Reset 与跨线程 Free 慢路径获取。
     /// </summary>
     public static class TempAllocator
     {
-        // 池化阈值：≥64KB 才进池（覆盖 NativeArray 大缓冲）；MaxPerClass 防无限增长。
+        // 池化阈值：≥64KB 才进池（覆盖 NativeArray 大缓冲）；MaxPerClass 防无限增长。与 PersistentAllocator 的池
+        // 刻意分开：这里只池化 ≥64KB、靠块头记录 size class（释放时读回）、存活登记按线程维护并在 Reset 整批回收；
+        // 对方全局复用、用 s_live 判归属、不写块头。合并要把「池化阈值 / 归属判定 / 块头 / 每类上限」四项都参数化。
         private const int kPoolThreshold = 64 * 1024;
         private const int HeaderSize = 16;
         private const int MaxClassIndex = 19;      // 2^19 = 512KB 上限；更大直通 OS
@@ -28,7 +26,7 @@ namespace EntJoy.Collections
         private static readonly ConcurrentStack<IntPtr>[] _classes = new ConcurrentStack<IntPtr>[MaxClassIndex + 2];
         private static int s_allocs, s_frees, s_hits, s_misses, s_toOS;
 
-        // 每线程存活登记（v3 Phase 1.1a）
+        // 每线程存活登记。
         // 每个托管线程（主线程 / 原生 worker 的托管入口）一条登记表：
         // owner 单线程访问 → gate 无争用，分配/释放快路径不触碰任何跨线程共享锁。
         private sealed class ThreadEntry
@@ -79,30 +77,18 @@ namespace EntJoy.Collections
             return e;
         }
 
-        private static int SizeToClass(int size)
-        {
-            if (size <= 1) return 0;
-            return (int)(System.Numerics.BitOperations.Log2((uint)(size - 1)) + 1);
-        }
-
-        private static ConcurrentStack<IntPtr> GetOrCreateClass(int idx)
-        {
-            var cls = _classes[idx];
-            if (cls != null) return cls;
-            var fresh = new ConcurrentStack<IntPtr>();
-            return Interlocked.CompareExchange(ref _classes[idx], fresh, null) ?? fresh;
-        }
-
         /// <summary>分配临时内存，并关联安全句柄索引。</summary>
         public static IntPtr Alloc(int size, int safetyHandleIndex)
         {
-            if (size <= 0) size = 1;
+            // 0 字节（空容器）仍给 1 字节以便返回非空指针；负数是调用方的尺寸计算溢出，必须立刻失败。
+            if (size < 0) throw new ArgumentOutOfRangeException(nameof(size), size, "Allocation size must not be negative.");
+            if (size == 0) size = 1;
             IntPtr payload;
             int idx;
             IntPtr basePtr;
             if (size >= kPoolThreshold && size <= (1 << MaxClassIndex))
             {
-                idx = SizeToClass(size);
+                idx = SizeClassPool.Index(size);
                 var cls = _classes[idx];
                 if (cls != null && cls.TryPop(out IntPtr ptr))
                 {
@@ -207,7 +193,7 @@ namespace EntJoy.Collections
                 Marshal.FreeHGlobal(basePtr);
                 return;
             }
-            var cls = GetOrCreateClass(idx);
+            var cls = SizeClassPool.GetOrCreate(_classes, idx);
             if (cls.Count < MaxPerClass)
                 cls.Push(basePtr);
             else
@@ -232,9 +218,7 @@ namespace EntJoy.Collections
         {
             // ① 先完成所有活跃异步 Job，确保没有 C++ Worker 线程还在读写 Temp 内存。
             //    若 job 抛异常也须继续——下面的内存释放不能跳过。
-            //
-            //    ⚠ F-04：这一步必须在拿 `_resetLock` 之前做。
-            //    跨线程 Free 的慢路径会拿同一把 `_resetLock`；若持锁等待 job，
+            //    这一步必须在拿 `_resetLock` 之前做：跨线程 Free 的慢路径会拿同一把锁，若持锁等 job，
             //    而某个 job 恰好正在做跨线程 Temp 释放，就形成「Reset 等 job、job 等锁」的死锁。
             Exception? pending = null;
             try
@@ -265,14 +249,26 @@ namespace EntJoy.Collections
                     {
                         if (p.Released != 0) continue; // 用户已手动 Free
                         SafetyHandleManager.MarkReleased(p.SafetyHandleIndex);
+#if DEBUG
+                        // 帧末回收也是"容器已释放"的一种：不注销会让 LeakedCount 把正常回收计入泄漏。
+                        DisposeSentinel.Unregister(p.SafetyHandleIndex);
+#endif
                         FreeImpl(p.Payload);
                     }
                 }
 
                 // ③ 最后抛异常（job 异常 + 帧内未归属异常）。
                 //    FlushRecordedExceptions 由 ECS 层通过 OnAfterReset 注册。
-                OnAfterReset?.Invoke();
+                //    回调自己抛异常时不能吞掉已捕获的作业异常：两个都要报出来，
+                //    否则该帧的作业失败会随回调异常一起消失。
+                Exception? afterReset = null;
+                try { OnAfterReset?.Invoke(); }
+                catch (Exception ex) { afterReset = ex; }
+
+                if (pending != null && afterReset != null)
+                    throw new AggregateException("Frame reset failed and job exceptions were pending.", pending, afterReset);
                 if (pending != null) throw pending;
+                if (afterReset != null) throw afterReset;
             }
         }
 

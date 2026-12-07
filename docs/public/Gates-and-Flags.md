@@ -15,6 +15,12 @@ Release Gate 包含必需的 relationship-test：Linux 显式 Managed、Windows 
 
 NativeTranspiler 回归另实际编译、运行 Debug/Release 的 Relationship C++/ISPC 样例。参数、复跑入口和预算见 [RelationshipValidation](../../tools/RelationshipValidation/README.md)。
 
+## 性能门控
+
+`tools/perf-guard/perf-guard.ps1` 是性能回归门控：固定 5 项负载（`ijob_ns_per_job`、`batch_single_ns_per_job`、`chunk_job_cpp_1024_us`、`query_foreach_100k_us`、`chunk_job_cpp_100k_us`），2 worker + 关分层编译，best-of-3 取最小，对 `baseline.json` 的比值超过 **1.5×** 退出码 1。它不在 CI 里，需手工跑（`powershell -NoProfile -File tools\perf-guard\perf-guard.ps1`）。
+
+最近一次读数与基线对照见 [性能基线（2026-12-01）](Performance-Baseline-20261201.md) 的 K 节：门控 PASS，三项 ECS 检查为基线的 1.29–1.47×。
+
 ## 约定
 
 - 解析时机：原生侧 `getenv` 一律在**首次调用时锁存**（函数内 `static`）⇒ 进程启动后改 env 无效。
@@ -36,7 +42,6 @@ NativeTranspiler 回归另实际编译、运行 Debug/Release 的 Relationship C
 | `ENTJOY_SPIN_NEEDS_WORK` | 开 | 大自旋窗只在"注入器里还有活"时给（否则退火 park，不抢 SMT） | worker 停靠 |
 | `ENTJOY_PHYSCAP_SMALLJOB` | 开 | 小 job 的 worker 上限退到**物理核数**（避免 SMT 兄弟互抢） | 调度入口 |
 | `ENTJOY_SYSTEM_READ_WRITE_ORDER` | 开 | ECS 读→写串行化（唯一被发现的静默竞态，已修 + 4 用例） | ECS 系统调度 |
-| `ENTJOY_NATIVE_SINGLE_JOB` | 开 | 单 job 走原生快路径（`=0` 回退托管） | 托管入口 |
 
 `TILES_UNIFORM` 和 `TILE_FASTPATH` 默认覆盖非 guided 的 General 等宽区间。
 `ENTJOY_TILES_UNIFORM_ALL=0` 将两者收窄到 `cs <= 16`，用于对照验证。

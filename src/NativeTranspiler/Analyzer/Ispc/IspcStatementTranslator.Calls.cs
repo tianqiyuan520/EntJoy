@@ -93,7 +93,7 @@ namespace NativeTranspiler.Analyzer
                     return;
                 }
                 // float.IsNaN / double.IsInfinity（ContainingType 是 Single/Double，不是 Math）
-                if ((methodSymbol.Name == "IsNaN" || methodSymbol.Name == "IsInfinity") &&
+                if ((methodSymbol.Name == Config.IsNaN || methodSymbol.Name == Config.IsInfinity) &&
                     (methodSymbol.ContainingType?.SpecialType == SpecialType.System_Single ||
                      methodSymbol.ContainingType?.SpecialType == SpecialType.System_Double))
                 {
@@ -372,6 +372,8 @@ namespace NativeTranspiler.Analyzer
                 "Cos" => "cos",
                 "Sqrt" => "sqrt",
                 "Exp" => "exp",
+                // C# Math.Round(double) 是银行家舍入；ISPC round() 是远离零舍入，rint() 才是取偶。
+                "Round" => "rint",
                 "Log" => "log",
                 "Abs" => "abs",
                 "Clamp" => "clamp",
@@ -415,15 +417,6 @@ namespace NativeTranspiler.Analyzer
                 base.TranslateInvocation(invocation);
                 return;
             }
-
-            // 是否需要补回增量（Add/Increment/Decrement 返回新值）
-            string? returnCompensation = method.Name switch
-            {
-                "Increment" => " + 1",
-                "Decrement" => " - 1",
-                Config.Add => null,  // 动态值，见下方
-                _ => null
-            };
 
             _builder.Append('(');
             _builder.Append(ispcFunc).Append('(');
@@ -506,7 +499,18 @@ namespace NativeTranspiler.Analyzer
             {
                 _builder.Append(", ");
                 addValueText = CaptureExpressionText(args[1].Expression);
-                _builder.Append(addValueText);
+                // 增量文本还要在"补回"处再出现一次：带副作用的实参（方法调用/自增/赋值）
+                // 会被求值两遍，而 C# 只求值一次。发标记让构建失败，而不是悄悄多算一次。
+                if (HasSideEffects(args[1].Expression))
+                {
+                    // 标记留在生成物里，构建期扫描会失败；同时清空补偿文本，避免再拼一遍副作用表达式。
+                    _builder.Append("/*" + UnsupportedMarkers.Expr + "InterlockedAddSideEffect*/0");
+                    addValueText = null;
+                }
+                else
+                {
+                    _builder.Append(addValueText);
+                }
             }
             else if (method.Name == Config.Exchange && args.Count >= 2)
             {
@@ -521,9 +525,9 @@ namespace NativeTranspiler.Analyzer
             _builder.Append(')');
 
             // 补回增量使返回值语义与 C# 一致（ISPC fetch-add 返回旧值，C# 返回新值）
-            if (method.Name == "Increment")
+            if (method.Name == Config.Increment)
                 _builder.Append(" + 1");
-            else if (method.Name == "Decrement")
+            else if (method.Name == Config.Decrement)
                 _builder.Append(" - 1");
             else if (method.Name == Config.Add && addValueText != null)
                 _builder.Append(" + ").Append(addValueText);

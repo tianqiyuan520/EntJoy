@@ -70,9 +70,17 @@ namespace EntJoy.ECS.JobSystem
         /// <summary>
         /// Drain EventBuffer → EventStream，然后释放非托管内存。
         /// </summary>
-        internal static void DrainAndFreeEventBuffers(IntPtr contextPtr, World world, Type jobType)
+        internal static void DrainAndFreeEventBuffers(IntPtr contextPtr, World world, Type jobType, long version)
         {
-            if (!LiveEventBuffers.TryRemove(contextPtr, out var headers)) return;
+            List<EventBufferHeader>? headers;
+            // context 指针来自上下文池、会复用：版本不匹配说明这块已被下一次 job 重新登记，
+            // 迟到的 drain 必须放弃，否则会释放新 job 正在写的缓冲。
+            lock (LiveEventGate)
+            {
+                if (!LiveEventVersions.TryGetValue(contextPtr, out var current) || current != version) return;
+                LiveEventVersions.TryRemove(contextPtr, out _);
+                if (!LiveEventBuffers.TryRemove(contextPtr, out headers)) return;
+            }
 
             // world/meta 不可用时仍必须释放缓冲，否则 World.Dispose 置 DefaultWorld=null 后会泄漏。
             bool canDrain = EventMetaCache.TryGetValue(jobType, out var meta);
@@ -117,15 +125,21 @@ namespace EntJoy.ECS.JobSystem
             world!.GetEventStream(meta.EventTypes[index])?.DrainFromBuffer((void*)hdr.dataPtr, count, hdr.elementSize);
         }
 
-        /// <summary>存储活跃 EventBuffer（调度后、Complete 前，供 drain 释放）。</summary>
-        internal static void StoreLiveEventBuffers(IntPtr contextPtr, List<EventBufferHeader>? headers, Type[]? eventTypes = null)
+        /// <summary>存储活跃 EventBuffer（调度后、Complete 前，供 drain 释放）。返回本次登记的版本号。</summary>
+        internal static long StoreLiveEventBuffers(IntPtr contextPtr, List<EventBufferHeader>? headers, Type[]? eventTypes = null)
         {
-            if (headers != null && headers.Count > 0)
+            if (headers == null || headers.Count == 0) return 0;
+            long version;
+            lock (LiveEventGate)
             {
                 LiveEventBuffers[contextPtr] = headers;
                 if (eventTypes != null) LiveEventBufferTypes[contextPtr] = eventTypes;
+                version = ++s_liveEventVersion;
+                LiveEventVersions[contextPtr] = version;
             }
+            return version;
         }
+
 
         /// <summary>
         /// ChunkCleanup 回调调用的自动 drain：C++ 执行完自动回读事件。
@@ -133,8 +147,14 @@ namespace EntJoy.ECS.JobSystem
         /// </summary>
         internal static void DrainEventBuffersFromCleanup(IntPtr contextPtr, World world)
         {
-            LiveEventBufferTypes.TryRemove(contextPtr, out var eventTypes);
-            if (!LiveEventBuffers.TryRemove(contextPtr, out var headers)) return;
+            List<EventBufferHeader>? headers;
+            Type[]? eventTypes;
+            lock (LiveEventGate)
+            {
+                LiveEventVersions.TryRemove(contextPtr, out _);
+                LiveEventBufferTypes.TryRemove(contextPtr, out eventTypes);
+                if (!LiveEventBuffers.TryRemove(contextPtr, out headers)) return;
+            }
 
             int typedCount = Math.Min(headers.Count, eventTypes?.Length ?? 0);
             for (int i = 0; i < typedCount; i++)

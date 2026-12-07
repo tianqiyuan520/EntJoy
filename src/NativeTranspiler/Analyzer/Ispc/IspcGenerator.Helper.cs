@@ -14,6 +14,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer.Common
 {
     public static partial class IspcGenerator
@@ -101,7 +103,7 @@ namespace NativeTranspiler.Analyzer.Common
             }
             else
             {
-                sb.AppendLine("    // (empty method body)");
+                AppendAt(sb, 1, "// (empty method body)");
             }
 
             sb.AppendLine("}");

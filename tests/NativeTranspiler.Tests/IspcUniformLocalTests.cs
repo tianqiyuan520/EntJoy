@@ -16,7 +16,7 @@ public class IspcUniformLocalTests
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
         return File.ReadAllText(Path.Combine(result.OutputDir,
-            "SharpNative_Job__global_namespace__UniformLocalJob_Execute_Batch.ispc"));
+            "SharpNative_Job_g_UniformLocalJob_Execute_Batch.ispc"));
     }
 
     [Fact]

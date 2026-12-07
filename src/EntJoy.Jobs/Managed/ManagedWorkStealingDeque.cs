@@ -5,19 +5,10 @@ using System.Threading;
 namespace EntJoy.JobSystem.Managed
 {
     /// <summary>
-    /// Chase-Lev 无锁双端队列 — 持久 per-worker 使用。
-    ///
-    /// 经典 Chase-Lev 协议（owner-only PushBottom/PopBottom）：
-    /// - Owner 从 bottom 端 PushBottom / PopBottom（无竞争，bottom_ 非原子）
-    /// - 容量固定（2 的幂），top/bottom 用 long 版本号，物理不可能回绕，免 ABA。
-    ///
-    /// 原子序（对齐 crossbeam-deque 的 stamp 校验）：
-    /// （对齐 C++ 的 atomic_thread_fence(seq_cst)，
-    /// 这是修复 Native 105 轮死锁的关键修复）
-    ///
-    /// 使用方式（crossbeam 标准模型）：
-    /// 跨线程提交经 Injector（MPMC 队列）→ worker 拉取到自己的 deque
-    /// （owner-only PushBottom）→ 标准 Chase-Lev 循环。deque 本身无跨线程 push。
+    /// Chase-Lev 无锁双端队列 —— 持久 per-worker 使用。Owner 从 bottom 端 PushBottom / PopBottom（无竞争，
+    /// bottom_ 非原子）；容量固定（2 的幂），top/bottom 用 long 版本号，物理不可能回绕，免 ABA。
+    /// 原子序对齐 crossbeam-deque 的 stamp 校验与 C++ 的 atomic_thread_fence(seq_cst)。跨线程提交经 Injector
+    /// （MPMC 队列）→ worker 拉取到自己的 deque（owner-only PushBottom）→ 标准 Chase-Lev 循环；deque 无跨线程 push。
     /// </summary>
     internal sealed class ManagedWorkStealingDeque
     {
@@ -61,12 +52,8 @@ namespace EntJoy.JobSystem.Managed
         // Owner（worker 线程，唯一调用者）
 
         /// <summary>
-        /// Owner 从底端推入一个任务（无竞争）。
-        /// 对齐 C++ SparseTileDeque::PushBottom。
-        ///
-        /// 顺序：
-        /// 1. 写 _buffer[b] = task
-        /// 3. _bottom = b+1 — 推进底端
+        /// Owner 从底端推入一个任务（无竞争），对齐 C++ SparseTileDeque::PushBottom。
+        /// 顺序：写 _buffer[b] = task → seq release store → _bottom = b+1。
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public void PushBottom(ManagedTileTask task)
@@ -80,17 +67,10 @@ namespace EntJoy.JobSystem.Managed
         }
 
         /// <summary>
-        /// Owner 从底端弹出一个任务（无竞争，但需处理与 Steal 的孤儿元素竞争）。
-        /// 对齐 C++ SparseTileDeque::PopBottom。
-        ///
-        /// 【关键】x86 允许 store→load 重排：`_bottom = b` 是普通 store，
-        /// 会滞留在 store buffer；紧随的 `_top` 读取可能提前执行、
-        /// 读到陈旧的 _top —— owner 据此把 b 判为"非最后元素"直接取走，
-        /// 而一个已读过旧 _bottom 的 thief 同时 CAS 认领同一槽位 → 双执行。
-        /// 缺少此 fence 是 C++ 实现依赖链 105 轮偶发死锁（~11/30）的根因。
-        ///
-        /// crossbeam 在 back store 与 front load 之间插入 SeqCst fence 阻断该重排。
-        /// C# 等价：Thread.MemoryBarrier()（full fence，对齐 atomic_thread_fence(seq_cst)）。
+        /// Owner 从底端弹出一个任务（无竞争，但需处理与 Steal 的孤儿元素竞争），对齐 C++ SparseTileDeque::PopBottom。
+        /// x86 允许 store→load 重排：`_bottom = b` 是普通 store，会滞留在 store buffer，紧随的 `_top` 读取可能提前
+        /// 执行读到陈旧值 ⇒ owner 把 b 判为"非最后元素"直接取走，而已读过旧 _bottom 的 thief 同时 CAS 认领同一槽位
+        /// → 双执行。crossbeam 在 back store 与 front load 之间插入 SeqCst fence 阻断该重排，C# 等价为 Thread.MemoryBarrier()。
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public bool PopBottom(out ManagedTileTask task)
@@ -143,12 +123,9 @@ namespace EntJoy.JobSystem.Managed
         // Thief（其他 worker / 主线程）
 
         /// <summary>
-        /// Thief 从顶端窃取一个任务（CAS 竞争，低频）。
-        /// 对齐 C++ SparseTileDeque::StealTop。
-        ///
-        /// CAS 前 acquire 校验数据已完整发布（PushBottom 顺序是 data → seq(release)，
-        /// CAS 成功后才发现未发布则任务已丢失）；CAS 失败（其他 thief 抢先）
-        /// 重试有限次数，提高高并发窃取成功率。
+        /// Thief 从顶端窃取一个任务（CAS 竞争，低频），对齐 C++ SparseTileDeque::StealTop。
+        /// 必须在 CAS 之前校验 seq 发布（PushBottom 顺序是 data → seq(release)）：CAS 成功后再发现未发布，任务已丢失。
+        /// CAS 失败（其他 thief 抢先）重试有限次数，提高高并发窃取成功率。
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public bool StealTop(out ManagedTileTask task)

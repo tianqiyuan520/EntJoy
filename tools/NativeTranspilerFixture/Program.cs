@@ -52,6 +52,16 @@ if (args.Length > 0 && args[0] == "copy")
     finally { NativeJobScheduler.Shutdown(); }
     return 0;
 }
+if (args.Length > 0 && args[0] == "ispc")
+{
+#if ENTJOY_FIXTURE_ISPC
+    try { IspcBackendFixture.Run(); }
+    finally { NativeJobScheduler.Shutdown(); }
+    return 0;
+#else
+    throw new InvalidOperationException("Build with -p:FixtureIspc=true to run the ISPC fixture.");
+#endif
+}
 if (args.Length > 0 && args[0] == "jobs")
 {
     try { SchedulerDispatchProbe.Run(args.Length > 1 ? args[1] : "jobsystem.csv", args.Length > 2 ? int.Parse(args[2]) : 20); }

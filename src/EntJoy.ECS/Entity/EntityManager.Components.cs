@@ -54,6 +54,73 @@ namespace EntJoy.ECS
             AddComponentRaw(entity, ComponentTypeManager.GetComponentType(componentTypeId), value, elemSize);
         }
 
+        /// <summary>批量添加同一组件：一次结构作用域、一次元数据解析，逐实体搬移。<paramref name="applied"/> 逐实体推进，供调用方报告失败位置。</summary>
+        internal unsafe void AddComponentRawBatch(Entity* entities, byte* values, int componentTypeId, int count, int compSize,
+            ref int applied)
+        {
+            var metadata = ComponentTypeManager.GetComponentType(componentTypeId);
+            if (count <= 0) return;
+            if (metadata.IsRelation)
+            {
+                // 关系组件要走完整入口：关系写作业的完成与关系变更作用域都在那条路径上。
+                for (int i = 0; i < count; i++)
+                {
+                    AddComponentRaw(entities[i], metadata, values + (nint)i * compSize, compSize);
+                    applied++;
+                }
+                return;
+            }
+            CheckDisposed();
+            using var mutation = BeginStructuralMutation();
+            using (EnterStructural())
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    Entity entity = entities[i];
+                    Archetype? targetArch = ResolveAddTarget(entity, metadata);
+                    if (!JobBookkeepingIdle()) CompleteEntityJobs(entity, targetArch);
+                    AddComponentRawCore(entity, metadata, null, values + (nint)i * compSize, compSize, knownTarget: targetArch);
+                    applied++;
+                }
+            }
+        }
+
+        /// <summary>批量移除同一组件：一次结构作用域，逐实体解析迁移目标后搬移。<paramref name="applied"/> 逐实体推进，供调用方报告失败位置。</summary>
+        internal unsafe void RemoveComponentRawBatch(Entity* entities, int componentTypeId, int count, ref int applied)
+        {
+            var metadata = ComponentTypeManager.GetComponentType(componentTypeId);
+            if (count <= 0) return;
+            if (metadata.IsRelation)
+            {
+                // 关系组件要走完整入口：解除关系要连带更新反向索引与关系版本。
+                for (int i = 0; i < count; i++)
+                {
+                    RemoveComponentRaw(entities[i], metadata);
+                    applied++;
+                }
+                return;
+            }
+            CheckDisposed();
+            using var mutation = BeginStructuralMutation();
+            using (EnterStructural())
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    Entity entity = entities[i];
+                    Archetype? targetArch = null;
+                    if ((uint)entity.Id < (uint)this.entities.Length)
+                    {
+                        ref var info = ref GetEntityInfoRef(entity.Id);
+                        if (info.Archetype != null && info.Archetype.HasComponent(metadata))
+                            targetArch = info.Archetype.GetRemoveEdge(metadata);
+                    }
+                    if (!JobBookkeepingIdle()) CompleteEntityJobs(entity, targetArch);
+                    RemoveComponentRawCore(entity, metadata, knownTarget: targetArch);
+                    applied++;
+                }
+            }
+        }
+
         /// <summary>按已解析的组件元数据添加：泛型入口不必再查类型字典。</summary>
         public unsafe void AddComponentRaw(Entity entity, ComponentType metadata, byte* value, int elemSize)
         {

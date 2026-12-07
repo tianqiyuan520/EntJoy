@@ -11,3 +11,5 @@ EJ2003 | EntJoy.ECS.SourceGenerator | Error | [ECSComponent] cannot be applied t
 EJ2011 | EntJoy.ECS.SourceGenerator | Error | [Reactive] handler must define a static Execute method
 EJ2012 | EntJoy.ECS.SourceGenerator | Error | [Reactive] Execute must have the signature (in ReadOnlySpan<Entity>, in ReadOnlySpan<TComponent>)
 EJ2021 | EntJoy.ECS.SourceGenerator | Error | Relationship parameters must be passed by value or in
+EJ2022 | EntJoy.ECS.SourceGenerator | Error | Read-only parameters must not be written inside Execute
+EJ2023 | EntJoy.ECS.SourceGenerator | Error | IJobEntity must not be generic

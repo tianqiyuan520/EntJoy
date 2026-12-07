@@ -21,27 +21,21 @@ namespace EntJoy.ECS.SourceGenerator
     {
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
-            var queryArityProvider = context.SyntaxProvider
-                .CreateSyntaxProvider(
-                    predicate: static (node, _) => TupleQuerySyntax.IsCandidate(node, Config.QueryMethod),
-                    transform: static (ctx, ct) => TupleQuerySyntax.GetArity(ctx, ct, Config.WorldFullName))
-                .Where(static n => n > 0);
+            var queryArityProvider = ArityScan.For(context, Config.QueryMethod, Config.WorldFullName);
 
-            var chunkArityProvider = context.SyntaxProvider
-                .CreateSyntaxProvider(
-                    predicate: static (node, _) => TupleQuerySyntax.IsCandidate(node, Config.QueryChunksMethod),
-                    transform: static (ctx, ct) => TupleQuerySyntax.GetArity(ctx, ct, Config.WorldFullName))
-                .Where(static n => n > 0);
+            var chunkArityProvider = ArityScan.For(context, Config.QueryChunksMethod, Config.WorldFullName);
 
-            var collected = queryArityProvider.Collect().Combine(chunkArityProvider.Collect());
+            var collected = queryArityProvider.Combine(chunkArityProvider);
 
             context.RegisterSourceOutput(collected, static (spc, arities) =>
             {
+                // 一元/二元由库内手写实现，生成器只负责三元及以上；否则消费方程序集里会生成同名
+                // 类型，遮蔽库里的定义（CS0436），两套实现随代码演进逐渐分叉。
                 var unique = new SortedSet<int>();
                 foreach (var n in arities.Left)
-                    if (n > 0) unique.Add(n);
+                    if (n > 2) unique.Add(n);
                 foreach (var n in arities.Right)
-                    if (n > 0) unique.Add(n);
+                    if (n > 2) unique.Add(n);
 
                 foreach (var n in unique)
                 {
@@ -67,21 +61,26 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine();
 
             // ChunkEnumerable<T0..Tn>
-            sb.AppendLine($"public unsafe ref struct ChunkEnumerable<{genList}>");
+            sb.AppendLine("namespace EntJoy.ECS");
+            sb.AppendLine("{");
+            sb.AppendLine($"internal unsafe ref struct ChunkEnumerable<{genList}>");
             sb.AppendLine($"    {whereClause}");
             sb.AppendLine("{");
-            sb.AppendLine("    private readonly EntityManager _entityManager;");
+            sb.AppendLine("    private readonly EntityQuery _query;");
             sb.AppendLine("    private readonly QueryBuilder _builder;");
             sb.AppendLine();
             sb.AppendLine("    internal ChunkEnumerable(EntityManager em, QueryBuilder builder)");
+            sb.AppendLine("        : this(em.GetArchetypeQuery(builder), builder) { }");
+            sb.AppendLine();
+            sb.AppendLine("    internal ChunkEnumerable(EntityQuery query, QueryBuilder builder)");
             sb.AppendLine("    {");
-            sb.AppendLine("        _entityManager = em;");
+            sb.AppendLine("        _query = query;");
             sb.AppendLine("        _builder = builder;");
             sb.AppendLine("    }");
             sb.AppendLine();
             sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine($"    public ChunkEnumerator<{genList}> GetEnumerator()");
-            sb.AppendLine($"        => new ChunkEnumerator<{genList}>(_entityManager, _builder);");
+            sb.AppendLine($"        => new ChunkEnumerator<{genList}>(_query, _builder);");
             sb.AppendLine();
             sb.AppendLine("    /// <summary>按块推进、逐实体回调：不构造查询结果，循环体在块循环里展开。</summary>");
             sb.AppendLine($"    public void ForEach<TIter>(ref TIter body) where TIter : struct, IEntityForEach<{genList}>");
@@ -108,41 +107,36 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine("}");
             sb.AppendLine();
             // 接口与手写的两组件版本同处 EntJoy.ECS，调用方只需要一个命名空间。
-            sb.AppendLine("namespace EntJoy.ECS");
-            sb.AppendLine("{");
-            sb.AppendLine($"    public interface IEntityForEach<{genList}>");
+            sb.AppendLine($"    internal interface IEntityForEach<{genList}>");
             sb.AppendLine($"        {whereClause}");
             sb.AppendLine("    {");
             sb.Append("        void Execute(");
             sb.Append(string.Join(", ", genParams.Select((g, i) => $"ref {g} c{i}")));
             sb.AppendLine(");");
             sb.AppendLine("    }");
-            sb.AppendLine("}");
             sb.AppendLine();
             // ChunkEnumerator<T0..Tn>
-            sb.AppendLine($"public unsafe ref struct ChunkEnumerator<{genList}>");
+            sb.AppendLine($"internal unsafe ref struct ChunkEnumerator<{genList}>");
             sb.AppendLine($"    {whereClause}");
             sb.AppendLine("{");
             sb.AppendLine($"    private static readonly ComponentType[] Columns = {{ {typeOfArgs} }};");
-            sb.AppendLine("    private QueryTraversalCursor _cursor;");
+            sb.AppendLine("    private ChunkIterationState _state;");
             sb.AppendLine("    private readonly QueryReadState _readState;");
-            sb.AppendLine("    private readonly EntityManager.QueryIterationLease _iterationLease;");
             sb.AppendLine($"    private ChunkResult<{genList}> _current;");
-            sb.AppendLine("    private bool _hasCurrent;");
-            sb.AppendLine("    private bool _completed;");
             sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine($"    internal ChunkEnumerator(EntityManager manager, QueryBuilder builder)");
+            sb.AppendLine("        : this(manager.GetArchetypeQuery(builder), builder) { }");
+            sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
+            sb.AppendLine($"    internal ChunkEnumerator(EntityQuery query, QueryBuilder builder)");
             sb.AppendLine("    {");
+            sb.AppendLine("        var manager = query.EntityManager;");
             sb.AppendLine("        var lease = manager.EnterQueryIteration();");
             sb.AppendLine("        try");
             sb.AppendLine("        {");
-            sb.AppendLine("            _cursor = new QueryTraversalCursor(manager, builder, Columns);");
+            sb.AppendLine("            _state = new ChunkIterationState(new QueryTraversalCursor(query, builder, Columns), lease);");
             string relationTypes = string.Join(" || ", genParams.Select(g => $"ComponentTypeManager.IsRelationType<{g}>()"));
             sb.AppendLine($"            _readState = new QueryReadState(manager, builder.HasRelationshipFilter || {relationTypes});");
-            sb.AppendLine("            _iterationLease = lease;");
             sb.AppendLine("            _current = default;");
-            sb.AppendLine("            _hasCurrent = false;");
-            sb.AppendLine("            _completed = false;");
             sb.AppendLine("        }");
             sb.AppendLine("        catch");
             sb.AppendLine("        {");
@@ -151,35 +145,21 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine("        }");
             sb.AppendLine("    }");
             sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
-            sb.AppendLine("    public bool MoveNext()");
-            sb.AppendLine("    {");
-            sb.AppendLine("        if (_completed) return false;");
-            sb.AppendLine("        _iterationLease.Validate();");
-            sb.AppendLine("        QueryTraversalCursor.Next(ref _cursor);");
-            sb.AppendLine("        if (_cursor.HasChunk)");
-            sb.AppendLine("        {");
-            sb.AppendLine("            _hasCurrent = true;");
-            sb.AppendLine("            return true;");
-            sb.AppendLine("        }");
-            sb.AppendLine("        Dispose();");
-            sb.AppendLine("        return false;");
-            sb.AppendLine("    }");
-            sb.AppendLine("    public void Dispose()");
-            sb.AppendLine("    {");
-            sb.AppendLine("        _completed = true;");
-            sb.AppendLine("        _hasCurrent = false;");
-            sb.AppendLine("        _iterationLease.Dispose();");
-            sb.AppendLine("    }");
+            sb.AppendLine("    public bool MoveNext() => _state.TryMoveNext();");
+            sb.AppendLine("    public void Dispose() => _state.Dispose();");
             sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine("    private void SetCurrent()");
-            sb.AppendLine($"        => _current = new ChunkResult<{genList}>(in _cursor.ChunkReference, {string.Join(", ", Enumerable.Range(0, n).Select(i => $"_cursor.ComponentBase({i})"))}, _cursor.Slot, _cursor.RangeEnd - _cursor.Slot, _readState);");
+            sb.AppendLine("    {");
+            sb.AppendLine("        var cursor = _state.Cursor;");
+            sb.AppendLine($"        _current = new ChunkResult<{genList}>(in cursor.ChunkReference, {string.Join(", ", Enumerable.Range(0, n).Select(i => $"cursor.ComponentBase({i})"))}, cursor.Slot, cursor.RangeEnd - cursor.Slot, _readState);");
+            sb.AppendLine("    }");
             sb.AppendLine($"    public ref readonly ChunkResult<{genList}> Current");
             sb.AppendLine("    {");
             sb.AppendLine("        [MethodImpl(MethodImplOptions.AggressiveInlining)]");
             sb.AppendLine("        get");
             sb.AppendLine("        {");
-            sb.AppendLine("            if (!_hasCurrent) throw new InvalidOperationException(\"The enumerator is not positioned on a chunk.\");");
-            sb.AppendLine("            _iterationLease.Validate();");
+            sb.AppendLine("            if (!_state.HasCurrent) throw new InvalidOperationException(\"The enumerator is not positioned on a chunk.\");");
+            sb.AppendLine("            _state.Validate();");
             sb.AppendLine("            SetCurrent();");
             sb.AppendLine("            return ref _current;");
             sb.AppendLine("        }");
@@ -187,7 +167,7 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine("}");
             sb.AppendLine();
             // ChunkResult<T0..Tn>
-            sb.AppendLine($"public unsafe readonly ref struct ChunkResult<{genList}>");
+            sb.AppendLine($"internal unsafe readonly ref struct ChunkResult<{genList}>");
             sb.AppendLine($"    {whereClause}");
             sb.AppendLine("{");
             sb.AppendLine("    private readonly ref readonly Chunk _chunk;");
@@ -286,7 +266,7 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine();
 
             // World.QueryChunks<T0..Tn>（扩展方法：partial 跨程序集不合并，须用 this World）
-            sb.AppendLine($"public static class ChunkQueryTupleWorldExtensions{n}");
+            sb.AppendLine($"internal static class ChunkQueryTupleWorldExtensions{n}");
             sb.AppendLine("{");
             sb.AppendLine($"    private static class ComponentTypes<{genList}> {whereClause}");
             sb.AppendLine("    {");
@@ -299,9 +279,18 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine($"        builder.All = ComponentTypes<{genList}>.All;");
             sb.AppendLine($"        return new ChunkEnumerable<{genList}>(world._entityManager, builder);");
             sb.AppendLine("    }");
+            sb.AppendLine($"    /// <summary>复用已解析查询的 Chunk 级遍历：每帧少付一次查询解析。</summary>");
+            sb.AppendLine($"    public static ChunkEnumerable<{genList}> QueryChunks<{genList}>(this World world, EntityQuery query)");
+            sb.AppendLine($"        {whereClause}");
+            sb.AppendLine("    {");
+            sb.AppendLine("        var builder = new QueryBuilder();");
+            sb.AppendLine($"        builder.All = ComponentTypes<{genList}>.All;");
+            sb.AppendLine($"        return new ChunkEnumerable<{genList}>(query, builder);");
+            sb.AppendLine("    }");
             sb.AppendLine("}");
             sb.AppendLine();
 
+            sb.AppendLine("}");
             return sb.ToString();
         }
     }

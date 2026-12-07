@@ -77,6 +77,8 @@ namespace EntJoy.ECS
         }
 
         // 快路径的单实体退役：清位置、清反向索引条目、id 回池。Version 自增避免悬垂引用。
+        // 不走 DestroyEntityCore：NeedsLifecyclePass 已保证本原型无关系列/可析构列、无观察者、
+        // 关系索引为空，观察者通知与查询失效由整块清空统一处理，逐行做会重复且没有对应语义。
         private bool RetireEntityRow(Entity e)
         {
             if ((uint)e.Id >= (uint)entities.Length) return false;

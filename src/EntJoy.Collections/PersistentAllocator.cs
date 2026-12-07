@@ -17,6 +17,9 @@ namespace EntJoy.Collections
         // payload 始终从块基址偏移 HeaderSize 开始：这段前缀保留给分配器内部使用，
         // 记账改由 s_live 承担，因此不得缩小偏移——缩小会让既有调用方的 payload 落点整体前移。
         private const int HeaderSize = 16;
+        // 与 TempAllocator 的池刻意分开：这里全局复用、用 s_live 判归属、不写块头，超过 MaxClassIndex 直通 OS；
+        // TempAllocator 只池化 ≥64KB、靠块头记录 size class、存活登记按线程维护并在 Reset 时整批回收。
+        // 合并要把「池化阈值 / 归属判定 / 块头 / 每类上限」四项都参数化，抽象成本高于这两份实现。
         private const int MaxClassIndex = 30;      // 2^30 = 1GB；超过直通 OS
         private const int MaxPerClass = 64;        // 每类保留块数上限，防内存无限增长
 
@@ -33,9 +36,11 @@ namespace EntJoy.Collections
 
         public static void* Alloc(int size)
         {
-            if (size <= 0) size = 1;
+            // 0 字节（空容器）仍给 1 字节以便返回非空指针；负数是调用方的尺寸计算溢出，必须立刻失败。
+            if (size < 0) throw new ArgumentOutOfRangeException(nameof(size), size, "Allocation size must not be negative.");
+            if (size == 0) size = 1;
 
-            int idx = SizeToClass(size);
+            int idx = SizeClassPool.Index(size);
             if (idx < 0 || idx > MaxClassIndex)
             {
                 // 超大块直通 OS
@@ -83,7 +88,7 @@ namespace EntJoy.Collections
                 return;
             }
 
-            var cls = GetOrCreateClass(idx);
+            var cls = SizeClassPool.GetOrCreate(_classes, idx);
             if (cls.Count < MaxPerClass)
             {
                 cls.Push(basePtr);
@@ -93,22 +98,6 @@ namespace EntJoy.Collections
                 Marshal.FreeHGlobal(basePtr);
                 Interlocked.Increment(ref s_toOS);
             }
-        }
-
-        /// <summary>ceil(log2(size)) → 2 的幂 size-class 索引。</summary>
-        private static int SizeToClass(int size)
-        {
-            if (size <= 1) return 0;
-            return (int)BitOperations.Log2((uint)(size - 1)) + 1;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static ConcurrentStack<IntPtr> GetOrCreateClass(int idx)
-        {
-            var cls = _classes[idx];
-            if (cls != null) return cls;
-            var fresh = new ConcurrentStack<IntPtr>();
-            return Interlocked.CompareExchange(ref _classes[idx], fresh, null) ?? fresh;
         }
 
         public struct Stats

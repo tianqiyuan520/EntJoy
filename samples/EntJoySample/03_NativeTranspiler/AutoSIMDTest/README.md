@@ -17,7 +17,6 @@ dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-incrementa
 
 ## 注意事项
 
-- `ENTJOY_SAMPLE_SET=movecompare` 会排除此目录；使用默认样例集构建。
 - AutoSIMD 的属性组合与 Job 形态受生成器校验，向量化请求不保证生成 SIMD；以诊断和机器码为准。
 - [gen_llvm_ir.bat](gen_llvm_ir.bat) 用于生成前五组 ISPC 的文本 IR，运行前将脚本内 ISPC 路径改为本机位置。
 

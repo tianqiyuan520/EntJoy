@@ -79,5 +79,9 @@ namespace NativeTranspiler.Analyzer.Common
         /// <summary>字段地址表达式：偏移 0 直接用 job 指针，其余按字节偏移。</summary>
         public static string JobAddress(string jobPointer, int offset)
             => offset == 0 ? jobPointer : $"(char*){jobPointer} + {offset}";
+
+        /// <summary>偏移用常量表达式表示（生成代码里的具名布局常量）。</summary>
+        public static string JobAddress(string jobPointer, string offsetExpr)
+            => $"(char*){jobPointer} + {offsetExpr}";
     }
 }

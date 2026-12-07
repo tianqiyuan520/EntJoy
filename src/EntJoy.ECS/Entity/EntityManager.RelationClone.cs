@@ -143,20 +143,19 @@ namespace EntJoy.ECS
                     }
                 }
                 if (template == null) layout.Layout.Width = AlignCloneOffset(layout.Width, layout.Alignment);
-                if (_relationListStore.HasRelationshipsForSource(entity))
-                    foreach (var entry in _relationListStore.ForSource(entity))
+                foreach (var entry in _relationListStore.ForSource(entity))
+                {
+                    var type = ComponentTypeManager.GetComponentType(entry.TypeId);
+                    var targets = entry.Targets.ToArray();
+                    edgeCount = checked(edgeCount + checked(targets.Length * copies));
+                    foreach (var target in targets)
                     {
-                        var type = ComponentTypeManager.GetComponentType(entry.TypeId);
-                        var targets = entry.Targets.ToArray();
-                        edgeCount = checked(edgeCount + checked(targets.Length * copies));
-                        foreach (var target in targets)
-                        {
-                            ValidateRelationshipEntity(target.ToEntity(), type, "target");
-                            if (type.IsExclusiveTarget && !sourceIndices.ContainsKey(target.ToEntity()))
-                                throw new InvalidOperationException("Cloning an occupied external exclusive target would displace its existing owner.");
-                        }
-                        (layout.Managed ??= new()).Add((type, targets));
+                        ValidateRelationshipEntity(target.ToEntity(), type, "target");
+                        if (type.IsExclusiveTarget && !sourceIndices.ContainsKey(target.ToEntity()))
+                            throw new InvalidOperationException("Cloning an occupied external exclusive target would displace its existing owner.");
                     }
+                    (layout.Managed ??= new()).Add((type, targets));
+                }
                 if (reusable && template == null) layoutTemplates.Add(arch, layout.Layout);
                 layout.SharedKey = HasSharedColumns(arch) ? chunk.MemoryBlock : 0;
                 layout.SnapshotOffset = AlignCloneOffset(bytes, layout.Alignment);

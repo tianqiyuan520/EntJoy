@@ -66,140 +66,6 @@ namespace NativeTranspiler.Analyzer
             base.TranslateForStatement(forStmt);
         }
 
-        /// <summary>
-        /// 分量摊平：`T local = X[i]; …local 更新…; X[i] = local;` 且组件是单字段包装的
-        /// float2/3/4 时，直接按标量槽展开，避免"一 lane 一结构体"的 gather。
-        /// 不满足条件返回 false，调用方保持原来的 foreach_tiled。
-        /// </summary>
-        private bool TryEmitFlattenedSlotLoop(ForStatementSyntax forStmt,
-            string startName, string endName)
-        {
-            // 形状：首句把 X[i] 读进局部，末句写回同一元素，中间的语句更新这个局部。
-            // 中间语句条数不限，只要它们都是对同一元素的更新。
-            if (forStmt.Statement is not BlockSyntax block || block.Statements.Count < 3) return false;
-            if (block.Statements[0] is not LocalDeclarationStatementSyntax { Declaration.Variables.Count: 1 } declaration)
-                return false;
-            var variable = declaration.Declaration.Variables[0];
-            if (variable.Initializer?.Value is not ElementAccessExpressionSyntax load
-                || load.Expression is not IdentifierNameSyntax loadArray
-                || load.ArgumentList.Arguments.Count != 1) return false;
-            if (block.Statements[block.Statements.Count - 1] is not ExpressionStatementSyntax { Expression: AssignmentExpressionSyntax store }
-                || !store.IsKind(SyntaxKind.SimpleAssignmentExpression)
-                || store.Left is not ElementAccessExpressionSyntax storeTarget
-                || storeTarget.Expression is not IdentifierNameSyntax storeArray
-                || storeArray.Identifier.Text != loadArray.Identifier.Text
-                || store.Right is not IdentifierNameSyntax storeValue
-                || storeValue.Identifier.Text != variable.Identifier.Text) return false;
-
-            string localName = variable.Identifier.Text;
-            string arrayName = loadArray.Identifier.Text;
-
-            // 首句读、末句写都必须是同一个循环下标：`T t = X[0]; …; X[i] = t;` 摊平后槽位对不上。
-            var counter = _semanticModel.GetDeclaredSymbol(forStmt.Declaration.Variables[0]);
-            bool IsCounter(ExpressionSyntax expression)
-                => SymbolEqualityComparer.Default.Equals(_semanticModel.GetSymbolInfo(expression).Symbol, counter);
-            if (!IsCounter(load.ArgumentList.Arguments[0].Expression)
-                || !IsCounter(storeTarget.ArgumentList.Arguments[0].Expression)) return false;
-
-            if (_semanticModel.GetTypeInfo(loadArray).Type is not INamedTypeSymbol arrayType
-                || arrayType.TypeArguments.Length != 1
-                || arrayType.TypeArguments[0] is not INamedTypeSymbol element) return false;
-            var fields = element.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic).ToList();
-            if (fields.Count != 1) return false;
-            string typeName = fields[0].Type.Name;
-            char arity = typeName.Length > 1 ? typeName[typeName.Length - 1] : '\0';
-            string prefix = typeName.Length > 1 ? typeName.Substring(0, typeName.Length - 1) : typeName;
-            int slots = arity is '2' or '3' or '4' ? arity - '0' : 0;
-            if (slots == 0) return false;
-            string scalarType = prefix == "float" ? "float"
-                : prefix == "uint" ? "unsigned int"
-                : prefix == "int" ? "int" : null;
-            if (scalarType == null) return false;
-            string fieldName = fields[0].Name;
-
-            var middleStatements = block.Statements.Skip(1).Take(block.Statements.Count - 2).ToList();
-            // 摊平后一个 slot 是标量：组件字段必须整体使用，写成 `position.Value.x` 这种再取分量就没法摊平。
-            foreach (var access in middleStatements.SelectMany(s => s.DescendantNodes()).OfType<MemberAccessExpressionSyntax>())
-                if (access.Name.Identifier.Text == fieldName && access.Parent is MemberAccessExpressionSyntax)
-                    return false;
-
-            // 本列必须就地下标访问；另一列允许 `[i + k]` 的常量偏移 stencil 读。
-            // 别名判定只认「组件类型不同 ⇒ 必然不是同一列」，同类型跨列一律不摊（宁可退回 gather）。
-            var stencilOffsets = new Dictionary<string, int>(System.StringComparer.Ordinal);
-            foreach (var access in middleStatements.SelectMany(s => s.DescendantNodes()).OfType<ElementAccessExpressionSyntax>())
-            {
-                if (access.Expression is not IdentifierNameSyntax receiver) return false;
-                if (access.ArgumentList.Arguments.Count != 1) return false;
-                if (!TryGetCounterOffset(access.ArgumentList.Arguments[0].Expression, IsCounter, out int offset)) return false;
-                if (_semanticModel.GetTypeInfo(receiver).Type is not INamedTypeSymbol arrayLike
-                    || arrayLike.TypeArguments.Length != 1) return false;
-                if (receiver.Identifier.Text == arrayName)
-                {
-                    if (offset != 0) return false;
-                    continue;
-                }
-                if (offset == 0) continue;
-                // 负偏移在零基循环里等价于读列首元素之前的内存：源程序本来就越界，不进快路径。
-                if (offset < 0) return false;
-                // 同类型跨列无法证明不是同一块内存（自引用 stencil 会跨 lane 竞争），一律不摊。
-                if (SymbolEqualityComparer.Default.Equals(arrayLike.TypeArguments[0], element)) return false;
-                if (stencilOffsets.TryGetValue(receiver.Identifier.Text, out int existing))
-                {
-                    if (existing != offset) return false;
-                }
-                else stencilOffsets[receiver.Identifier.Text] = offset;
-            }
-            foreach (var identifier in middleStatements.SelectMany(s => s.DescendantNodes()).OfType<IdentifierNameSyntax>())
-            {
-                string name = identifier.Identifier.Text;
-                if (name == localName) continue;
-                if (SymbolEqualityComparer.Default.Equals(_semanticModel.GetSymbolInfo(identifier).Symbol, counter)) continue;
-                if (_semanticModel.GetTypeInfo(identifier).Type is not INamedTypeSymbol otherType
-                    || otherType.TypeArguments.Length != 1
-                    || otherType.TypeArguments[0] is not INamedTypeSymbol otherElement) continue;
-                var otherFields = otherElement.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic).ToList();
-                if (otherFields.Count != 1 || otherFields[0].Type.Name != typeName) return false;
-            }
-
-            int startLength = _builder.Length;
-            foreach (var statement in middleStatements) TranslateStatement(statement);
-            string middleCode = _builder.ToString(startLength, _builder.Length - startLength);
-            _builder.Length = startLength;
-            if (middleCode.Contains(UnsupportedMarkers.Stmt)) return false;
-
-            var ptrPattern = new System.Text.RegularExpressions.Regex(
-                @"([A-Za-z_]\w*)_ptr\[[^\]]*\]\." + fieldName);
-            middleCode = ptrPattern.Replace(middleCode, m =>
-            {
-                string receiver = m.Groups[1].Value;
-                int offset = stencilOffsets.TryGetValue(receiver + "_ptr", out int raw)
-                    ? raw
-                    : stencilOffsets.TryGetValue(receiver, out raw) ? raw : 0;
-                string index = offset == 0 ? "__flat" : $"__flat + {offset * slots}";
-                return $"(({scalarType}*){receiver}_ptr)[{index}]";
-            });
-            middleCode = System.Text.RegularExpressions.Regex.Replace(middleCode,
-                @"\b" + System.Text.RegularExpressions.Regex.Escape(localName) + @"\s*\.\s*" + fieldName + @"\b",
-                $"(({scalarType}*){arrayName}_ptr)[__flat]");
-            if (!middleCode.Contains("__flat")) return false;
-
-            _builder.Append("foreach_tiled (__flat = (").Append(startName).Append(") * ").Append(slots)
-                .Append(" ... (").Append(endName).Append(") * ").Append(slots).AppendLine(")");
-            AppendIndent();
-            _builder.AppendLine("{");
-            _indentLevel++;
-            foreach (var line in middleCode.Split(new[] { "\r\n", "\n" }, System.StringSplitOptions.None))
-            {
-                if (line.Length == 0) continue;
-                AppendIndent();
-                _builder.AppendLine(line);
-            }
-            _indentLevel--;
-            AppendIndent();
-            _builder.AppendLine("}");
-            return true;
-        }
-
         /// <summary>把下标表达式解析成「循环变量 + 常量偏移」。不是该形态返回 false。</summary>
         private bool TryGetCounterOffset(ExpressionSyntax expression, System.Func<ExpressionSyntax, bool> isCounter, out int offset)
         {
@@ -249,7 +115,7 @@ namespace NativeTranspiler.Analyzer
         protected override void TranslateInvocation(InvocationExpressionSyntax invocation)
         {
             if (_semanticModel.GetSymbolInfo(invocation).Symbol is IMethodSymbol maskMethod
-                && maskMethod.ContainingType.ToDisplayString() == Config.TypeChunkEnabledMask && maskMethod.Name == "IsEnabled")
+                && maskMethod.ContainingType.ToDisplayString() == Config.TypeChunkEnabledMask && maskMethod.Name == Config.IsEnabled)
             {
                 string index = CaptureExpressionText(invocation.ArgumentList.Arguments[0].Expression);
                 _builder.Append("((__query_bits[(").Append(index).Append(") >> 6] & ((uint64)1 << ((")
@@ -275,12 +141,12 @@ namespace NativeTranspiler.Analyzer
             if (SymbolHelper.GetBoundSymbol(_semanticModel, memberAccess) is IPropertySymbol maskProperty
                 && maskProperty.ContainingType.ToDisplayString() == Config.TypeChunkEnabledMask)
             {
-                _builder.Append(maskProperty.Name == "Length" ? "__query_length"
-                    : maskProperty.Name == "UlongCount" ? "((__query_length + 63) / 64)" : "__query_bits");
+                _builder.Append(maskProperty.Name == Config.Length ? "__query_length"
+                    : maskProperty.Name == Config.UlongCount ? "((__query_length + 63) / 64)" : "__query_bits");
                 return;
             }
             if (SymbolHelper.GetBoundSymbol(_semanticModel, memberAccess) is IPropertySymbol property
-                && property.Name == "Count" && property.ContainingType.ToDisplayString() == Config.TypeArchetypeChunk)
+                && property.Name == Config.Count && property.ContainingType.ToDisplayString() == Config.TypeArchetypeChunk)
             {
                 _builder.Append("__entity_count");
                 return;
@@ -353,7 +219,6 @@ namespace NativeTranspiler.Analyzer
             // ISPC atomic_add_global 是 fetch-add，对 uniform 地址 + varying 值每个 active lane 独立原子，
             // 返回各自唯一旧值 → SIMD 下 per-lane 槽位分配正确（实测 PASS），无需退化为标量。
             AppendIndent();
-            if (TryEmitFlattenedSlotLoop(forStmt, startName2, endName2)) return true;
             _builder.Append("foreach_tiled (").Append(indexName).Append(" = ").Append(startName2).Append(" ... ").Append(endName2).Append(") ");
             var savedForeach = _insideForeach;
             var savedBatch = _insideBatchIndexLoop;
@@ -487,7 +352,7 @@ namespace NativeTranspiler.Analyzer
             arrayName = string.Empty;
             if (expression is MemberAccessExpressionSyntax countAccess
                 && SymbolHelper.GetBoundSymbol(_semanticModel, countAccess) is IPropertySymbol count
-                && count.Name == "Count" && count.ContainingType.ToDisplayString() == Config.TypeArchetypeChunk)
+                && count.Name == Config.Count && count.ContainingType.ToDisplayString() == Config.TypeArchetypeChunk)
                 return true;
             if (expression is MemberAccessExpressionSyntax memberAccess &&
                 memberAccess.Name.Identifier.Text == "Length" &&

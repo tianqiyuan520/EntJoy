@@ -1,6 +1,7 @@
 param(
     [ValidateSet('managed', 'native')][string]$Backend = 'managed',
     [switch]$Extended,
+    [switch]$Rebaseline,
     [string]$ReportDirectory = 'ci-reports/relationships'
 )
 $ErrorActionPreference = 'Stop'
@@ -25,13 +26,18 @@ try {
             '--degree', '8', '--layout', 'both', '--out', $resultPath)
         $exitCode = Invoke-TestProcess -FilePath (Get-Command dotnet).Source -Arguments $arguments -LogPath $logPath -TimeoutSeconds 900
         if ($exitCode -ne 0) { throw "Relationship $($case.mode)/$Backend failed with exit $exitCode" }
-        $records = @(Test-RelationshipResult -Path $resultPath -Mode $case.mode -Backend $Backend -Size $case.size -Steps $case.steps)
+        $records = @(Test-RelationshipResult -Path $resultPath -Mode $case.mode -Backend $Backend -Size $case.size -Steps $case.steps -UpdateAllocationBaseline:$Rebaseline)
         $summary += "| $($case.mode) | $Backend | $($case.size) | $($case.steps) | PASS |"
         $records | Where-Object { $_.kind -eq 'multi-cost' -or $_.kind -eq 'cost' -or $_.kind -eq 'multi-steady-complete' } |
             Export-Csv -LiteralPath (Join-Path $ReportDirectory "$($case.mode)-$Backend.csv") -NoTypeInformation -Encoding utf8
     }
+    if ($Rebaseline) {
+        $baselinePath = Join-Path $PSScriptRoot 'relationship-alloc-baseline.json'
+        $script:allocationBaseline | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $baselinePath -Encoding utf8
+        Write-Host "REBASELINED: $baselinePath"
+    }
     $summary | Set-Content -LiteralPath (Join-Path $ReportDirectory 'summary.md') -Encoding utf8
     if ($env:GITHUB_STEP_SUMMARY) { $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
-    Write-Host 'PASS: relationship scale, steady and batch-allocation gates.'
+    if (-not $Rebaseline) { Write-Host 'PASS: relationship scale, steady and batch-allocation gates.' }
 }
 finally { Pop-Location }

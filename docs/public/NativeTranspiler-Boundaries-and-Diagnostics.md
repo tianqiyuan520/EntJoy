@@ -376,7 +376,7 @@ Roslyn 的 `CoreCompile` 内容哈希门控会让"只改生成器、不改 C# �
 | 设想的事实 | 复核结果 |
 |---|---|
 | **无别名**（给分量指针加 `__restrict`） | 铺开后 15 内核合计仅 **−2.1% 指令**（`mov` −6.7%，但 `lea/movsxd` **+2.0% 反升**），且 `snap_autosimd_chunk` **回归 +56.5%**；别名判定本身也不完整（同一 `NativeArray` 二次绑定、带副作用索引时都不该加）⇒ 已把 `RESTRICT` 宏定义为空（见 `src/NativeDll/NativeGeneratedSupport.h`，保留宏名便于后续逐处收窄再启用） |
-| **对齐**（`__assume(ptr % 64 == 0)`） | **不成立**：分量指针来自 `componentArrays[]`，框架**没有** 64B 对齐保证 ⇒ 该 `__assume` 是 UB 提示（编译期可据此丢弃边界处理）。已退化为无副作用表达式 `(void)(...)`；`/O2` 下它不产生指令，即"补对齐事实"这条**目前无安全可用的事实可补** |
+| **对齐**（`__assume(ptr % 64 == 0)`） | **不成立**：分量指针来自 `componentArrays[]`，框架**没有** 64B 对齐保证 ⇒ 该 `__assume` 是 UB 提示（编译期可据此丢弃边界处理）。没有可安全补的对齐事实，生成器不发射任何对齐提示 |
 | **非负**（`__assume(idx >= 0)`） | 同样无契约保证（调用方可传负 `__startIndex/__count`）⇒ 不可加 |
 | **减少整数搬移**（值绑定 / 别名声明作用域收窄） | §9.2 已实测为负（1.0287 / 1.0402） |
 
@@ -481,3 +481,554 @@ D1 原目的未削弱（用伪造的 `.ispc` + 同名头验证过：两个都被
 另：交付档的 UNITY 批大小保持 `0`（单 TU）。曾为此加过一个 `EntJoyNativeUnityBatch` 开关，
 同日撤销 —— 拆批实测反而更慢（同一处改动：单 TU 2.70 s / 18 个小批 4.89 s），
 见 [Gates-and-Flags.md](Gates-and-Flags.md) E 节与 §9.1 的内联结论。
+
+## 11. 产物发布的契约：一次事务、原子落盘、发布前自检
+
+生成期间的全部写入与删除都只入账（`CodeGenIo.BeginTransaction` → `CommitTransaction`），
+生成中途抛异常或被取消时 `AbortTransaction` 丢弃全部入账内容，磁盘保持生成前的状态。
+因此不会出现"一部分 job 文件是新的、一部分还是旧的、`CMakeLists.txt` 没更新"的半套产物；
+这类故障与具体哪个 job 无关，只能由整份产物的判据兜住。
+
+不变量：
+
+- **单文件原子**：写同目录 `<name>.nt-tmp` 再 `File.Replace`/`Move`。进程在写入中途被杀时，目标文件只会是旧内容或新内容，不会是半截。
+- **内容未变不写**：与磁盘一致的文件跳过（时间戳不更新 ⇒ 不触发无关重编）。
+- **发布前自检**：CMake 会消费的每个生成单元（`cppFiles` + `ispcFiles`）必须存在且非空，否则整体放弃，缺失/空文件列进 NT026 消息。
+- **事务内读回自己的产物**：必须走 `CodeGenIo.TryReadGeneratedText`（入账内容优先于磁盘）。当前唯一的这类读点是 `CmakeGenerator.GetIspcDependencies` 解析 ISPC include 图；新增读点若直接 `File.ReadAllText`，读到的是上一轮的旧文件，表现为 CMake `DEPENDS` 静默缺项。
+- **发射顺序确定**：静态方法按生成名排序后发射，`HashSet` 迭代顺序不进入产物。同一输入重复生成，原生源逐字节相同。
+- **取消**：`SourceProductionContext.CancellationToken` 在方法与 job 循环入口检查，`OperationCanceledException` 原样抛出，不折算成 NT026。
+- **并发**：事务是锁保护的 `GenerationScope`（入账表 + 产物登记），Job 翻译在 `Parallel.For` 里跑，worker 通过 `CodeGenIo.AttachScope` 挂到同一个 scope。`Parallel.For` 会用调用线程执行迭代，所以每次迭代必须**恢复**进入前的 scope —— 无条件置空会把父线程的事务一起抹掉，后续自检与提交就看不见已入账内容（表现为 NT026 报「产物缺失」）。
+
+回归防线在 `tests/NativeTranspiler.Tests/EmitPublishContractTests.cs`：清单完整性、无 `.nt-tmp` 残留、重复生成逐字节一致。
+
+## 12. 用户结构体合并成单文件
+
+全部用户结构体定义合并在 `EntJoyGeneratedComponents.h` 与 `EntJoyGeneratedComponents.ispc`，
+不再每个结构体一对文件。定义顺序由 `NativeTranspiler.OrderStructsForDefinition` 给出：
+被字段引用的类型排在前面（合并后没有 per-file include 兜底），同层按结构体基名排序以保证发射确定。
+C++ 侧每个结构体仍带 `static_assert(sizeof(...) == <C# 计算大小>)`，布局错了在编译期失败。
+
+生成器把生成目录顶层里、带本生成器结构体标记（C++ 侧 `Size mismatch for`、ISPC 侧 `__ENTJOY_ISPC_` 守卫）、
+且不在本次期望集合里的 `.h`/`.ispc` 一并删除，因此布局变更或样例集切换遗留的旧文件不会堆积。
+`*_ispc.h` 归 ispc.exe 所有，去留只看对应 `.ispc` 在不在。
+
+## 13. 生成耗时分布，以及"按 struct 增量输出"为什么不作为方向
+
+`EntJoySample` 全量重生成（117 个 job、247 个产物文件）的生成器回调实测 **3.4 s**：
+
+| 段 | ms | 内容 |
+|---|---|---|
+| 校验 + 依赖收集 + 合并组件头 + ISPC helper | 1010 | `ValidateJobStruct` / `CollectMethodDependencies` / 结构体定义 |
+| 静态方法发射 | 104 | |
+| Job 发射 | 1637 | C++ 与 ISPC 的 117 个翻译单元 |
+| CMake / bat / stamp | 10 | |
+| 收尾 | 664 | 发布前自检 + 提交 247 个文件 + bindings |
+
+端到端同一台机器：`dotnet build` 空跑 2.45 s；改动一个 C# 文件（生成器强制重跑）8.4–9.2 s。
+
+"按 struct 增量输出"不作为优化方向：§12 已把结构体文件合并到 2 个，输出层没有 struct 粒度；
+48% 的时间在 Job 翻译，而翻译必须算出文本才能判断内容变没变；
+Roslyn 的 per-item 缓存又被 `CompilationProvider` 整体失效（任何 `.cs` 改动都产生新的 Compilation），
+按内容哈希跨轮缓存则在"被调用的静态 helper 体变化 / 组件布局变化"时给出陈旧产物。
+
+**Job 翻译与校验都已并行**（16 逻辑核，产物逐字节不变）。上表是并行前的分相数据。
+
+当前一次完整回调的分相（插桩，16 逻辑核）：依赖收集 **6–25 ms**（原 85–170 ms）、校验 **55 ms**（串行时 385 ms）、
+用户结构体收集 **65 ms**（原 206 ms）、结构体与 ISPC helper 发射 5–20 ms、静态方法约 100 ms、
+Job 翻译 270–470 ms（已并行）、bindings **130 ms**（原 616 ms）。
+合计 **0.55–1.0 s**，区间来自机器负载差异；同一份数据跨轮不可相减，只能看量级。
+
+依赖收集的并行只加锁去重集合与诊断列表这两个共享结构，递归本身按根并发；
+每个方法仍然只分析一次，诊断集合与串行时相同（顺序可能不同）。
+
+三处并行都按**索引顺序**合并结果，诊断顺序与发射顺序与串行时逐项一致。
+
+Job 翻译的 CPU 分布（117 个 job，累加）：实现体 1565 ms、adapter 663 ms、ISPC 源 224 ms、wrapper 46 ms，
+合计约 2.5 s CPU；16 逻辑核上墙钟 270–470 ms，≈8× 并行效率（SMT 与字符串分配所致）。
+再往下压要合并三套 translator 的公共分析，属于明确不做的范围。
+
+收尾的开销不在 I/O 也不在 Roslyn 解析，而在**生成 bindings 文本本身**。
+`__NativeExportSlot` 把这套"按代次刷新的函数指针缓存"从每个入口 14 行收到 2 行，
+产物从 875 KB / 11013 行降到 728 KB / 7991 行（−17%），生成段 659 → 616 ms。
+要再往下压，得看 `BindingsGenerator` 里逐 job 的符号分析，而不是继续删文本。
+
+`GenerateBindingsClass` 里三段与 job 无关的输出（静态委托字段、静态构造函数、Schedule/DllImport/字段写入器）
+都按 job 并行发射到各自缓冲，再按索引顺序拼接，产物与串行版**逐字节相同**（728 KB，sha256 一致）。
+117 个 job 下：616 ms → **130 ms**（静态委托字段 122→38、静态构造函数 179→39、其余 305→53）。
+
+用户结构体的收集（`CollectUserStructTypes`，要遍历每个方法的语法树取局部变量类型）也按根并行：
+每个方法/Job 各自展开闭包后并集，**206 ms → 65 ms**。并集顺序不影响产物 ——
+`OrderStructsForDefinition` 按拓扑排序 + 序号 tiebreak 决定最终顺序。
+
+给 `ComputeJobFieldMarshal` 加缓存**无效且不安全**：单次生成内每个 job 只被问到 4 次，不构成热点；
+而用 `[System.ThreadStatic]` 缓存以 `INamedTypeSymbol` 为键，会在同线程的下一次编译里命中陈旧结果
+（`SymbolEqualityComparer` 把不同编译中的等价符号判为相等），实测直接让 57 个测试失败。
+要在这一层做记忆化，缓存必须绑定到单次生成、并在所有退出路径上清空。
+
+## 14. Job 翻译路径的成本构成（重构前置调查）
+
+117 个 job 的翻译 CPU 合计约 **2197 ms**（累加，插桩 `Interlocked`）：实现体 1565、adapter 663、ISPC 源 224、wrapper 46。
+单 job 墙钟分布极不均：**最大 115 ms、中位 7 ms、p90 35 ms**。墙钟 270–470 ms ≈ CPU / 8，
+即已压在物理核数量上（16 逻辑核 = 8 物理核 + SMT）——**调度的余量已经用尽，只能减 CPU**。
+
+三个候选热点逐一量过，结论与直觉相反：
+
+| 候选 | 实测 | 判读 |
+|---|---|---|
+| adapter 内联同一 Execute 体 ⇒ 重复翻译 | 只发生在 **15 个**非 AutoSIMD chunk job，合计 **49 ms CPU** | 占 job CPU 的 2%，**不值得动** |
+| 三套 translator 的体翻译是大头 | `StatementTranslator.Translate` 的全部调用合计 **434 ms**（含静态方法发射），约占 job CPU 的 18% | 翻译本身不是瓶颈 |
+| 每 job 的 include / 依赖收集 | `CollectJobStructIncludes` + `CollectAllCalledStaticMethods` 合计 **342 ms CPU** | 不到三成 |
+
+⇒ 余下约 **1.2 s 摊在"包住体的那层发射代码"**：形参列表、局部变量声明、掩码与字段绑定、包装函数。
+下一步是把函数级发射（`GenerateBatchFunction` / `GenerateChunkFunctionStandard` / `GenerateSingleFunctionStandard`）
+按段打点，而不是重写 translator —— 在拿不到单点大头之前，重写只会换一种方式分摊同样的成本。
+
+**函数级发射的分摊**（同一轮的累计 CPU，两种机器负载下占比一致）：
+
+| 发射器 | 占 impl CPU |
+|---|---|
+| `GenerateBatchFunction`（含 bool 变体） | **最大**，约为 chunk 两条路径之和 |
+| `GenerateChunkFunctionSIMD` / `GenerateChunkFunctionStandard` | 次之 |
+| `GenerateSingleFunctionStandard` / `GenerateEntityChunkFunctionStandard` | 各约一成 |
+
+再往下拆 `GenerateBatchFunction`：**`SimdControlFlowGenerator.Generate(scalarBody)` 占它的 72–73%**，
+体翻译只占 7–8%。也就是说 AutoSIMD 的**文本级向量化**才是 Job 翻译里最大的单点，
+bool 变体现在只跑一遍：每个 job 发一份 `template<bool __b_<Field>…>` 实现体，各组合是实例化包装（不再按 2^n 份重复发射）。
+
+⇒ 优化目标改为 `SimdControlFlowGenerator`，不是 translator。
+
+再拆一层（`OuterSimdGenerator.Generate` 内部，CPU ms）：
+
+| 子步骤 | ms | 占该函数 |
+|---|---|---|
+| `SimdVariableAnalyzer.Analyze` | 9 | 2% |
+| **`SimdControlFlowGenerator.Generate`** | **309** | **85%** |
+| `EmitOverlapTail`（重叠尾块） | 44 | 12% |
+| `RemainderLoop` / `GeneratePerLane` | 0（样本里 0 次回退） | — |
+
+变量分析只要 9 ms，说明"分析一次缓存给所有 bool 变体"没有价值；
+成本落在**向量代码生成**本身（`SimdControlFlowGenerator` + `SimdExpressionTranslator` 系列）。
+
+跨切面的公共助手也量过：`MapCSharpTypeToCpp` 在整次生成里被调用 **3792 次、合计 18 ms**，
+缓存没有价值。到此为止，Job 翻译的 CPU 分布可以完整列出（同一轮、单位 ms CPU）：
+
+| 组成 | ms | 占 2197 |
+|---|---|---|
+| batch 发射 459（其中 OuterSimd 362 → SIMD 控制流 309） | 459 | 21% |
+| chunk 发射 430（SIMD 250 + 标准 180） | 430 | 20% |
+| include / 依赖收集 | 342 | 16% |
+| ISPC 源 | 224 | 10% |
+| 静态方法体翻译 + 其余小发射器 | ~740 | 33% |
+
+**结论**：最大单点占 21%，前四项合计 67%，没有任何一处能一次拿掉三成以上。
+把 translator 合并或重写，最乐观也只能碰到其中 434 ms（体翻译），而那是功能实现而非重复结构。
+因此本方向不再继续做结构性重构；要再降生成耗时，只能逐个发射器做局部微优化，收益按个位数百分点计。
+
+bool 字段按 2^N 生成变体已改为“一份模板体 + 每组合一个包装”，导出名与数量不变，生成文本量随组合数膨胀的问题已消除（`ClosestPoint.cpp` 1287 → 669 行）。
+
+## 15. 整体结构与审查清单（审查阶段 1）
+
+`src/NativeTranspiler` 共 **81 个文件 / 22392 行**：
+
+| 目录 | 行数 | 文件 | 职责 |
+|---|---|---|---|
+| `Ast` | 1460 | 1 | 语句/表达式翻译基类 `StatementTranslator` |
+| `Common` | 4212 | 21 | 类型映射、校验、绑定生成、文件事务、循环与形状分析等横切件 |
+| `Cpp` | 5642 | 20 | C++ 后端：发射器 + 指针层翻译器 + 作业适配器 |
+| `Simd` | 5050 | 16 | AutoSIMD 向量化（在 C++ 文本之上做） |
+| `Ispc` | 4488 | 15 | ISPC 后端 |
+
+依赖方向：`Common` ← 所有；`Ast` ← `Cpp`；`Cpp` ← `Ispc`；`Simd` 只被 `Cpp` 的批量路径调用。
+注意 **ISPC 翻译器继承 C++ 指针层**（`IspcStatementTranslator : CppPointerStatementTranslator`），
+所以两个后端的语句翻译是继承耦合，不是并列的两套。
+
+审查阶段 1 发现的结构问题（都带证据，尚未改动）：
+
+| # | 问题 | 证据 |
+|---|---|---|
+| 1 | 文件名与类身份不符 | `Simd/SimdExpressionTranslator*.cs` 六个文件（约 2177 行）声明的是 `partial class SimdControlFlowGenerator` |
+| 2 | 巨型静态类 | `Cpp/CppJobGenerator*.cs` 13 个 partial、**81 个静态方法**、约 3250 行；划分轴混着"入口形态/字段/适配器/掩码"，没有单一原则 |
+| 3 | 继承链两端失衡 | `StatementTranslator` 1460 行 → `CppPointerStatementTranslator` 664 → 叶子 `CppBatchStatementTranslator` **44 行**、`CppEntityStatementTranslator` **23 行** |
+| 4 | 管线与编排混在一个文件 | `Analyzer/NativeTranspilerGenerator.cs`：20–50 行是 Roslyn 管线，135–570 行是产物路径、CMake、bat、stamp 的编排 |
+| 5 | 单类无划分 | `Common/BindingsGenerator.cs` 1327 行单类，与它产出的 bindings 的五个区段（委托字段/静态构造/注册/Schedule/互操作）没有对应关系 |
+
+下一步按"改动面从小到大"处理：先做 1（纯机械改名，零语义风险），再做 4（把编排抽出、管线留原处），
+2/3/5 需要设计判断，先出提案再动。
+
+**已完成**：
+
+- **#1 已改**：`SimdExpressionTranslator*.cs` 六个文件改名为 `SimdControlFlowGenerator.{Expressions,Calls,Indices,Memory,Operators,Stores}.cs`，与它们声明的类型一致。436 测试全过、产物逐字节不变。
+- **#4 已改**：编排里的两块从管线文件抽出到 `NativeTranspilerGenerator.NativeBuild.cs` ——
+  `EmitClangBuildScript`（run_clangcl.bat）与 `EmitCmakeLists`（CMakeLists.txt），
+  `NativeTranspilerGenerator.cs` 从 631 行降到 **506 行**，只剩管线与发射顺序。
+  两处的 bin 目录解析规则**保持各自独立**：CMakeLists 在"已配置/预编译"分支取项目目录上两级，
+  bat 一律取仓库根；合并会改变产物（已在方法注释里写明）。
+
+**待做**：#2（`CppJobGenerator` 81 个静态方法的重新切分）、#3。
+
+**#5 已改**：`Common/BindingsGenerator.cs` 1327 行单类按它产出的区段拆成 5 个 partial：
+主文件 254 行（只剩 `GenerateBindingsClass` 的编排）+ `Delegates` 211 + `Fields` 188 + `Interop` 301 + `Schedule` 499。
+拆分用脚本按"8 空格缩进的方法声明 + 8 空格收尾花括号"切块，再用**行多重集比对**证明没有丢行或改行
+（差异只有新文件各自的 4 个类起始花括号）。437 测试全过、产物逐字节不变。
+
+**分模块的形态差异**：`Ispc/` 15 个文件已按主题切分（Calls / ControlFlow / Events / Expressions / Uniformity），
+是同目录里最整齐的；`Cpp/` 则切分过碎且轴不统一。三种形态并存是当前最直观的结构债。
+
+**`Ast/StatementTranslator.cs` 已拆**：1583 行单类 → 主文件 207 行（字段、构造、`Translate`/`TranslateBlock`/
+`AppendIndent` 等核心入口）+ `Statements` 292 + `Expressions` 514 + `Math` 351 + `Simd` 279。
+同样用行多重集比对验证：改动前后非空行数均为 1267、**差异为 0**。437 测试全过、产物逐字节不变。
+
+到这里四个"整块"文件里已处理三个（`NativeTranspilerGenerator`、`BindingsGenerator`、`StatementTranslator`），
+只剩 `Cpp/CppJobGenerator` 的 13 个 partial 需要按"入口形态"重新归并。
+
+**`Cpp/CppJobGenerator` 已归并**：13 → 10 个 partial。三个零散文件并入了各自的归属
+（`ArrayPointers` 45 行与 `FieldLayout` 71 行 → `Fields`，`AdapterFields` 46 行 → `Adapters`）。
+行多重集比对 2699 = 2699、差异 0。437 测试全过、产物逐字节不变。
+
+## 16. 三后端翻译器的耦合关系（阶段 3 提案）
+
+**问题**：ISPC 后端不是并列的第二套，而是继承 C++ 的指针层
+（`IspcStatementTranslator : CppPointerStatementTranslator`）。要不要拆成并列？
+
+**数据**：
+
+| 项 | 数值 |
+|---|---|
+| `CppPointerStatementTranslator` 覆写的基类方法 | 11 |
+| `IspcStatementTranslator` 族（5 文件 1341 行）覆写 | 20 |
+| 该族调用 `base.` 的次数 | 22 |
+| `IspcChunkStatementTranslator`（553 行）覆写 / `base.` | 9 / 9 |
+
+**判读**：31 处 `base.` 调用说明这是**模板方法式的真实复用**，不是图省事的继承。
+ISPC 语法属 C 家族，指针语义（`_ptr`/`_length` 绑定、元素访问、成员访问）可以照搬，
+差异集中在 uniform/varying 标注与 foreach 分配。
+
+**提案**：不拆。拆成并列基类需要把 11 个覆写的语义抽成独立层，再让两后端各自继承，
+31 处 `base.` 调用与 20 处覆写都要重新落位；收益只是"能独立演进"，而现有 ISPC 测试覆盖的是行为、
+覆盖不了这种搬迁的回归风险。
+
+**替代措施（已做）**：在 `CppPointerStatementTranslator` 的类注释里写明"ISPC 后端继承本类，
+改这里会同时影响两个后端，必须两个后端的产物一起看"。这条比拆类更廉价，且直接对治真正的风险
+——有人只跑 C++ 用例就改了指针层。
+
+**重新评估的触发条件**：ISPC 需要偏离 C++ 指针语义的覆写超过 3 处时，再回来做拆分。
+
+## 17. 剩余大文件的判据：看"单方法占比"，不看文件行数
+
+对 ≥450 行的文件逐个统计方法数与最大方法占比（8 空格缩进方法 + 8 空格收尾花括号）：
+
+| 文件 | 行数 | 方法数 | 最大方法 | 占比 |
+|---|---|---|---|---|
+| `NativeTranspilerGenerator.cs` | 565 | 1 | 544 | **96%** |
+| `CppJobGenerator.ChunkAdapters.cs` | 497 | 5 | 401 | **81%** |
+| `CmakeGenerator.cs` | 488 | 4 | 396 | **81%** |
+| `BindingsGenerator.Schedule.cs` | 499 | 5 | 327 | **66%** |
+| `SimdControlFlowGenerator.Memory.cs` | 459 | 14 | 217 | 47% |
+| `SimdControlFlowGenerator.Stores.cs` | 479 | 5 | 217 | 45% |
+| `CppChunkStatementTranslator.cs` | 973 | **33** | 60 | 6% |
+| `SimdVariableAnalyzer.cs` | 640 | 21 | 59 | 9% |
+
+（上表为拆分前的测量值。拆分后：`NativeTranspilerGenerator.cs` 52 行、`CmakeGenerator.Generate` 317 行、
+`GenerateJobScheduleMethod` 219 行、`EmitAll` 479 行、`AppendChunkAdapters` 仍 401 行。）
+
+**判读**：文件行数不是判据，**单方法占比**才是。
+`CppChunkStatementTranslator` 973 行但 33 个方法、最大方法只占 6%——它是"多而短"，按职责切文件有效但收益中等。
+反过来 `NativeTranspilerGenerator.cs` 565 行里 **96% 是同一个方法**（`Initialize` 内联了整个发射序列），
+文件本身不长，但**一个 544 行的方法**没有任何可读性边界——这才是最该拆的。
+
+**排序（按可拆分价值）**：
+
+1. `NativeTranspilerGenerator.Initialize` 的 544 行单方法 —— 收益最大，风险也最大（闭包里的局部状态）；
+2. `ChunkAdapters` / `CmakeGenerator` / `BindingsGenerator.Schedule` 三个 300–400 行单方法 —— 收益中等，风险低（局部变量少）；
+3. 多方法大文件（`CppChunkStatementTranslator` 等）—— 收益低，暂不动。
+
+**第 1 项已做一半**：把 `RegisterSourceOutput` 的 lambda 体整体搬成 `EmitAll(spc, ctx)`
+（`NativeTranspilerGenerator.Orchestration.cs`），主文件 **565 → 52 行**，只剩 provider 链 + 一次注册。
+这解决的是"管线与发射序列混在一个文件"，**没有**拆散那个 ~500 行的发射方法本身 ——
+它的局部变量（`cppFiles`/`ispcFiles`/`userStructs`/`methodsToGenerate` 等）在阶段间共享，
+拆成具名步骤要么把它们提成一个上下文对象、要么层层传参，属于真正的重写，风险与收益不匹配。
+437 测试全过、产物逐字节不变。
+
+前两类都需要"方法级提取"（把一段逻辑搬到具名方法），不是文件切分，因此不能再用行多重集验证，
+只能靠 437 测试 + 产物逐字节一致兜底。
+
+## 18. 未解决项：测试套件的偶发失败
+
+**现象**：本会话中两次观察到全量测试出现失败（一次 1 个、一次 20 个），随后立即重跑全绿。
+两次都发生在刚重建生成器程序集之后。
+
+**已做的排除**（均未复现）：
+
+- 空载连跑 3 次全绿；
+- 带并发构建负载连跑 8 次全绿；
+- 人为触发"重建生成器 → 立刻跑测试"3 次全绿。
+
+合计约 25 次干净通过 / 2 次异常，**无法复现，也未能抓到失败用例名**。
+
+**下次再出现时的取数方式**：用 `dotnet test --logger "trx;LogFileName=run.trx"`，
+trx 会把失败用例名与消息落盘，不必依赖控制台输出（前两次正是因为只看了控制台、失败名没截住）。
+
+**判断口径**：在拿到失败用例名之前，不把它归因为"环境噪声"，也不据此改动任何代码。
+
+## 19. 共享局部变量数决定"能不能拆"
+
+对剩下的长方法逐个统计候选接缝两侧的共享局部变量数（接缝切开后，被抽出的那段要用到多少外层局部）：
+
+| 方法 | 候选接缝 | 行数 | 共享局部 |
+|---|---|---|---|
+| `BindingsGenerator.GenerateJobScheduleMethod` | chunk 调度入口 | 109 | **2** |
+| `CppJobGenerator.AppendChunkAdapters` | header+func | 30 | 5 |
+| 同上 | inline range | 75 | 10 |
+| 同上 | body if/else | 130 | **11** |
+| 同上 | entity batch | 42 | **12** |
+| `NativeTranspilerGenerator.EmitAll` | job 校验 | 40 | **4** |
+| 同上 | 尾部（bindings/marker） | 124 | 12 |
+| 同上 | CMake/bat 段 | 71 | 12 |
+| 同上 | 结构体与 ISPC helper | 47 | 13 |
+
+**判据**：≤4 能干净拆成带参数的方法；≥5 拆出来就是长参数表，**先做共享状态收敛再拆**，否则签名噪音盖过收益。
+
+已按此判据完成：`CmakeGenerator.Generate` 拆三段（396→317）、`GenerateJobScheduleMethod` 拆 chunk 调度入口（327→219）、
+`EmitAll` 拆 job 校验（535→479），并修掉 `EmitAll` 方法体首行与注释粘连的格式问题。
+
+`AppendChunkAdapters` 与 `EmitAll` 的其余接缝都在 10 以上共享局部，按上述判据暂不拆。
+
+**为什么不用"状态对象"统一收敛**：把 20 个局部搬进一个可变状态类，会让一个线性流程变成
+"一个可被 8 个方法改写的共享状态"，可读性收益未必为正——线性流程加阶段注释本身是可读的。
+只有当某段的边界能被**纯函数**表达（输入明确、无副作用）时才值得抽，例如本轮抽出的
+`ValidateJobStructsAndReport`（输入 4 项、输出 1 个集合 + 1 个计数）。
+
+### 19.1 缩进记账：`GenerateSIMD_AosDist` 净增一级
+
+抽公共循环开头时发现三条 SIMD 归约路径的 `_indentLevel` 增减**不对称**：
+
+| 方法 | 自身 `++` | 自身 `--` | 共享开头贡献 | 净变化 |
+|---|---|---|---|---|
+| `GenerateSIMD_AosDist` | 1 | 2 | +2 | **+1** |
+| `GenerateSIMD_Sum` | 1 | 3 | +2 | 0 |
+| `GenerateSIMD_Reduction` | 1 | 3 | +2 | 0 |
+
+调用点（`StatementTranslator.Simd.cs:126-146`）自己 `++` 一次、分支返回后 `--` 一次，
+默认被调方法净变化为 0；AosDist 净 +1 意味着它的**调用方也补不回来**，此后同一函数体内
+发射的每一行都多缩进一级，它的两个收尾 `}` 也落在同一缩进。
+
+**影响面**：仅空白。`AppendIndent` 只发射空格（`StatementTranslator.cs`），生成的 C++ 忽略缩进。
+
+**已修**：在第二层收尾前补一次 `_indentLevel--`，使该方法净变化归零（与调用点的 `++`/`--` 对称）。
+
+**实测影响**：补上之后 437 测试全过、248 个生成物**逐字节不变**。
+
+### 19.2 这条路径实际不可达：`StatementTranslator.Simd.cs` 整份是遗留实现
+
+追查"为什么产物里从不出现它"时发现：`TryGenerateSIMDForLoop` 的唯一调用点是
+`StatementTranslator.Statements.cs:68` 的 `if (_enableAutoSIMD && TryGenerateSIMDForLoop(forStmt))`，
+而 `_enableAutoSIMD` 来自构造函数参数 `bool enableAutoSIMD = false`。
+
+**全仓 25 处 `new Cpp*StatementTranslator(...)` / `new Ispc*StatementTranslator(...)` 构造点，
+没有一处传 `true`**（逐处核对：多出的位置参数停在 `useFastMath` 或 `useUniformVars`，到不了该参数）。
+因此 `_enableAutoSIMD` 恒为 false，`TryGenerateSIMDForLoop` 及其下面的
+`GenerateSIMD_AosDist` / `GenerateSIMD_Sum` / `GenerateSIMD_Reduction` 在当前管线里**从未执行**。
+
+当前的 SIMD 生成走 `OuterSimdGenerator` → `SimdControlFlowGenerator`（AST 级），
+这一份是语句级的早期实现。
+
+**处理**：不删。`enableAutoSIMD` 是 `public` 构造函数参数，删除会改变公开 API 面；
+且"改动前就有的死代码留给原状"是本仓的既定约束。删与不删需要单独决策。
+
+**代价说明**：19.1 的缩进修复动的是这份不可达代码——修复本身成立（净变化归零），
+但它对任何现有产物都不产生影响，属于"修好了也不会被执行"的一类。
+
+### 19.3 怎么判断一段发射代码是否可达
+
+按"引用数"判断会漏：`TryGenerateSIMDForLoop` 有调用点、有空判、语法完整，只有沿布尔门追到全部构造点才看得出它永不进入。
+可复用的三步：
+
+1. **找布尔门**：`Get-ChildItem src\NativeTranspiler -Recurse -Filter *.cs | Select-String 'bool\s+(\w+)\s*=\s*false'`；
+2. **列全部构造点**，逐处看多出来的位置参数停在哪——参数顺序靠后的门常常没人传；
+3. **看方法组引用**：`RegisterSourceOutput(combined, EmitAll)`、`AppendPerJob(..., GenerateStaticDelegateFields, ...)`
+   这类写法没有 `(`，按 `名字(` 匹配会被误判成死代码。
+
+按此核查的结果：
+
+| 门 | 结论 |
+|---|---|
+| `enableAutoSIMD` | **恒 false**（25 处构造点无一传 true）→ 语句级 SIMD 整份不可达 |
+| `useUniformVars` | 活（`IspcGenerator.Jobs.cs:442`、`IspcGenerator.Method.cs:64` 传 true） |
+| `EmitLoopUnrollHints` | 活（基类 true，ISPC 覆写 false） |
+
+方法级死代码全仓扫描（`private`/`internal` 且全仓只出现一次声明）共 3 处，
+全部是方法组引用（`EmitAll`、`GenerateStaticDelegateFields`、`GenerateStaticConstructorInitialization`），**不是死代码**。
+即：除了 19.2 那份，没有第二处不可达的发射实现。
+
+## 20. 生成内容的可读性
+
+先量后改。对 243 个自有生成文件（排除 CMake 自带的 `CMakeCXXCompilerId.cpp`）统计：
+
+| 指标 | 数值 |
+|---|---|
+| 代码行 | 22896 |
+| 缩进非 4 的倍数 | **10 行**（0.04%） |
+| 连续空行 ≥3 的行段 | 34 处 |
+
+那 10 行全部来自同一处：`CppChunkStatementTranslator.cs` 里事件写入用了 **7 个空格**（同文件另一条路径用 8 个），
+后续表达式翻译在此基础上继续 +4，于是同一段代码出现 7/11/15 的错位缩进。改成 8 之后：
+
+- 影响 2 个生成文件、10 行；
+- 逐行核对：**前导空白之外 0 处差异**；
+- 437 测试全过、样例重建 0 错误。
+
+这是本 goal 里唯一一处**故意改变生成物字节**的改动，判据是"逐行证明只动前导空白"。
+
+**待办**：34 处连续空行由各发射器各自追加空行叠加而成，收敛需要给写入器加"空行去重"，
+会改变生成物且涉及面广，未做。
+
+## 21. 带缩进跟踪的写入器
+
+`Common/CodeWriter.cs`：包一个已有的 `StringBuilder`，`Line()` 按层级补空格，`Open(header)` / `Close()` 表达块结构。
+不改变拼接顺序，所以用它改写发射点**产物逐字节不变**——这把"改可读性"和"改行为"彻底解耦。
+
+```csharp
+var w = new CodeWriter(sb, 1);          // 函数体内一级 = 4 空格
+w.Open("if (simd_end_ > __startIndex)"); // 写 if 行、写 {、进入下一层
+w.Line("simd_value<int> v_i = v_base + si;");
+w.Close();                               // 退层并写 }
+```
+
+已迁移：`CppJobGenerator.AppendChunkAdapterFields`（8 处去掉字符串里的 4 空格前缀）。
+
+**迁移前必须先数清层级起点**：每个函数当前的缩进级别隐含在字符串里，数错就是静默的产物漂移。
+
+**一个必须小心的坑**：`Open`/`Close` 要求大括号严格配对。`OuterSimdGenerator.GenerateFullSIMDFromAST`
+里 `__simd_exit: ;` 这个标签在原文里位于循环体的缩进层级（8 空格）却排在 `}` 之前，
+按 `Open`/`Close` 机械改写会改变标签相对大括号的位置——一次改写让 43 个生成文件变化，已回退。
+这类"层级与括号不吻合"的段落，用 `LineAt`/`AppendAt` 显式指定层级即可，不要套 `Open`/`Close`。
+
+### 21.1 迁移结果与边界
+
+已迁移 **668 处**发射点、20 个文件，每处都验证过 248 个生成物逐字节一致。
+
+| 写法 | 用途 | 适用条件 |
+|---|---|---|
+| `AppendAt(sb, level, "…")`（静态，`using static`） | 平铺输出 | 缩进是常量 |
+| `new CodeWriter(sb, n)` + `Open`/`Close` | 有块结构、需要层级状态 | 大括号严格配对 |
+
+**不改的三种**（都有明确理由）：
+
+1. `AppendIndent(); _builder.AppendLine(…)`（56 处）——缩进来自运行时 `_indentLevel`，
+   且全部位于 19.2 的死代码里；
+2. `if (x) sb.AppendLine("…")`（约 40 处）——改成 `AppendAt` 必须把 `if` 展开成两行，
+   **行数变多**，与精简目标相反；
+3. 单处零散且字符面与实际缩进不一致的行（如带 2 空格的嵌套续行）——改动收益低于审查成本。
+
+**判据**：迁移只有在"行数不增、缩进不再藏在字符串里"时才算改进；为此变长就不做。
+
+## 22. 三个具名位置：事实、名字、写法
+
+生成器里"同一件事在多处各算一遍"有三个来源，各有一个归口。
+
+### 22.1 事实：`Common/JobFacts.cs`
+
+`JobFacts.For(job, compilation, attrSymbol)` 给出一个 job 的全部派生事实：
+形态（`IsChunk` / `IsEntity` / `IsRange` / `IsFor`）、后端（`IsIspc`）、调度归属（`UsesIspcMT`）、
+shared 组件（`HasShared` / `SharedTypes`）。签名里没有 `Compilation` 的发射器用 `JobFacts.ForShape(job)`。
+
+**边界**：同一方法要用到 ≥2 个事实才值得取；只用一个布尔就直接调那个判断本身
+（`JobFacts` 会顺带采集 shared 组件，单事实场景是净亏）。
+
+### 22.2 名字：`Common/BindingsNames.cs`
+
+生成代码里以 `s_<job>_…` / `Get_<job>_…` 形式出现的成员名集中在这里。
+适配器 getter 的名与原生入口名成对，用 `AdapterKind` 枚举表达配对关系：
+
+```csharp
+BindingsNames.AdapterGetter(jobStruct, AdapterKind.Chunk)   // Get_<job>_ChunkAdapterPtr
+```
+
+**边界**：名字在"声明方"与"使用方"都出现时才收；只出现一次的名字原样写更直白。
+
+### 22.3 写法：`Common/CodeWriter.cs`
+
+`AppendAt(sb, level, "…")` 平铺写一行；`new CodeWriter(sb, n)` + `Open`/`Close` 表达块结构，
+`LineAt` 用于层级与括号不吻合处（如标签排在右括号之前）。
+
+**边界**：只适用于缩进是常量的场合；`AppendIndent(); _builder.AppendLine(…)` 这类缩进来自运行时状态的，
+和 `if (x) sb.AppendLine(…)` 这类改成 `AppendAt` 会让行数变多的，都不改。
+
+### 22.4 已清掉的典型重复
+
+| 重复 | 归口 |
+|---|---|
+| 6 处手写"是否 ISPC 后端"判断 | `AttributeHelper.IsIspcBackend` |
+| 同一 job 的 shared 组件采集两次 | `JobFacts.SharedTypes` |
+| 42 处 `s_<job>_…` 字面量、8 处 `Get_<job>_…` 字面量 | `BindingsNames` |
+| 3 处手拼 `<base>_Adapter` | 已有的 `GetAdapterFunctionName` |
+| 668 处字符串内缩进 | `AppendAt` / `LineAt` |
+
+### 22.5 判据是代价，不是次数
+
+扫描"同一 helper 被重复求值"会得到大量命中，绝大多数不该改：
+
+| 重复形态 | 处理 |
+|---|---|
+| 字符串拼接（`BindingsNames.X(job)`）在不同分支各算一次 | 不改：廉价，提出去反而多一个变量 |
+| 元数据查找（`GetAttributeSymbol(compilation)`）在同一方法内两次 | 改：复用方法级局部 |
+| 纯接口判断（`IsEntityJob`）在一个方法里 3–4 次 | 不改：都是廉价读，提成局部会使行数净增 |
+
+**判据**：只改"每次求值都有真实代价"的重复；只为减少调用次数而加的局部变量会让行数变多，不做。
+
+## 23. 长方法与长参数：能被拆的是什么
+
+生成器里 ≥200 行的方法剩 10 个。逐个量过，只有两类能拆：
+
+| 形态 | 例子 | 拆法 |
+|---|---|---|
+| 段落各自为政 | `CmakeGenerator.Generate` 317→223、`GenerateBindingsClass` 237→126 | 段落只依赖 `sb` 与 1–2 个局部 ⇒ 直接抽 |
+| 块内自带失败返回 | `TryBuildFlattenedSlotBody` 238→195 | 块里的 `return false` 直接成为新方法的返回值，不用传状态 |
+
+拆不动的是**多形态共享状态**的调度器：`EmitAll`（479）、`AppendChunkAdapters`（355）、`ValidateJobStruct`（256）、四个 `SimdControlFlowGenerator.*` 方法（200–223）。它们的分支各自引用 8–14 个外层局部，抽出来只会把 8 个变量变成 8 个参数。
+
+**判据仍是接缝处的共享局部数 ≤4**；量不出来就不要拆。
+
+参数侧同一原则：只收"总是同时出现"的概念。
+
+| 收成的类型 | 收掉的形态 | 效果 |
+|---|---|---|
+| `RowReduction` | 4 个 `out string` | 12→9、8→5 |
+| `DataParallelBody` | 3 个 `out string` | 9→7 |
+| `NumericSettings` | fast-math / AutoSIMD / 精度三件套 | 9→7 |
+| `BoolVariant` | 字段列表 + 取值列表两个平行列表 | 8→7、10→9，配对循环 3 份→1 份 |
+
+统计这类指标时要先抽样本确认：按行首正则数"≥8 参数的方法"会命中 9 个
+`DiagnosticDescriptor(...)` 字段初始化，真实方法只有 3 个。
+
+**`Tasks/NativeCompileTask.cs` 已拆**：903 行单类 → 主文件 350 行（MSBuild 属性 + `Execute`/`ExecuteLocked` 编排）
++ `Hash` 178 + `Toolchain` 212 + `Diagnostics` 132 + `Process` 91。行多重集比对差异为 0。
+注意该文件里还有一个**同级类型** `CommandLineQuoting`（4 空格缩进，与 `NativeCompileTask` 平级而非嵌套），
+切块时按"成员必须止步于同级类型声明"设边界——否则会把它的方法搬走而留下空壳类。
+
+### 15.1 Cpp 后端的重复块（4 行窗口扫描）
+
+去掉 `using`/命名空间/类声明等样板后，`Cpp/` 目录内仍有 28 处"同样四行出现在两处以上"。
+其中成体系的三组：
+
+| 重复 | 站点 | 处理 |
+|---|---|---|
+| `Get_<adapter>Ptr()` 导出函数 | `ChunkAdapters`、`RangeAdapters`×2 | 已抽成 `AppendAdapterPtrExport` |
+| chunk 体翻译器的构造（含必需列/shared 列收集） | `ChunkAdapters`、`Entries` | `Entries` 改走既有的 `CreateChunkTranslator`；该助手的注释本就写着"四处构造点必须保持一致"，实际有第五处绕过了它 |
+| chunk 函数前导（`GENERATED_API` 行 + 局部声明 + 查询掩码 + 空块早退） | `ChunkSimd`×1、`Entries`×3 | 未提取：四处形参来源不同（entity 版少一个类型表），提取需要先统一签名 |
+
+`CppJobGenerator` 的跨文件引用很稀（最多 10 次），说明 13 个 partial 之间耦合不高，
+真正的问题是**命名没有统一轴**（入口形态 / 字段 / 适配器 / 掩码混在一起），不是耦合过密。
+
+### 15.2 绑定入口名与原生导出的一致性回归
+
+bindings 用**字符串名**调 `GetNativeExportPtr`，名字写错在编译期和生成期都看不出来，只有调度到该 job 时抛异常。
+新增 `EmitPublishContractTests.EveryBindingEntryPointHasAMatchingNativeExport`：把 bindings 里
+`GetNativeExportPtr("…")` 的名字集合与生成物中 `GENERATED_API` 的符号集合求差，非空即失败。
+样本规模：bindings 引用 253 个名字，生成物导出 658 个符号，差集为 0。
+
+负向自证：把某个入口名加后缀后该用例立即变红（已实测），说明它确实在验证这条不变量，而不是恒真。
+
+死代码扫描（Common 目录，方法级）：9 个方法在声明文件之外零引用，其中 7 个在同文件内有调用；
+`ReturnStatementRewriter.IsInsideLoop` 全仓只出现一次（声明本身）。
+

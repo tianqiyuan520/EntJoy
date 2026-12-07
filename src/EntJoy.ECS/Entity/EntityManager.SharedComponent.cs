@@ -287,6 +287,13 @@ namespace EntJoy.ECS
         }
 
         /// <summary>
+        /// chunk 级匹配的唯一入口：非空 + shared 过滤 + 变更过滤。
+        /// EntityQuery、ChunkJobCollector、ChunkJobScheduler 三处扫描共用，避免谓词各自漂移。
+        /// </summary>
+        public bool MatchesChunk(QueryBuilder query, Chunk chunk)
+            => chunk.EntityCount > 0 && MatchesSharedFilter(query, chunk) && MatchesChangedFilter(query, chunk);
+
+        /// <summary>
         /// SharedComponent chunk 级过滤（单一真值来源）：
         /// 无过滤器恒 true；有则 chunk 的 shared 值与过滤值相等才通过。
         /// EntityQuery（托管查询）与 ChunkJobCollector（Job 收集）共用。
@@ -308,13 +315,23 @@ namespace EntJoy.ECS
         }
 
         /// <summary>
-        /// Change Tracking chunk 级过滤（单一真值来源）：
-        /// 无 ChangedComponents 恒 true；有则 chunk 内任何实体被标记即通过。
-        /// EntityQuery（托管查询）与 ChunkJobCollector（Job 收集）共用。
+        /// Change Tracking chunk 级过滤（单一真值来源）：未要求变更过滤时恒 true；按实体过滤时 chunk 内任何实体被标记即通过；
+        /// 按列过滤时看列级掩码。EntityQuery（托管查询）与 ChunkJobCollector（Job 收集）共用。
         /// </summary>
         public bool MatchesChangedFilter(QueryBuilder query, Chunk chunk)
         {
-            if (query.ChangedComponents == null || query.ChangedComponents.Length == 0) return true;
+            var columns = query.ChangedColumns;
+            if (columns is { Length: > 0 })
+            {
+                var archetype = chunk.Archetype;
+                for (int i = 0; i < columns.Length; i++)
+                {
+                    if (archetype.TryGetComponentTypeIndex(columns[i], out int column) && chunk.HasColumnChanged(column))
+                        return true;
+                }
+                return false;
+            }
+            if (!query.RequiresChanged) return true;
             return chunk.HasAnyEntityChanged();
         }
 

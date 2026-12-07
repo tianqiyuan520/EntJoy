@@ -12,6 +12,10 @@ using NativeTranspiler;
 using ArchWorld = Arch.Core.World;
 using EntWorld = EntJoy.ECS.World;
 
+// 分层编译与动态 PGO 会把热循环重编译成向量化版本，同一段代码在两档之间可差数倍；
+// 读数必须带上档位才能比较，未设置时按运行时默认档记录。
+Console.WriteLine($"[MEASURE] tiered={Environment.GetEnvironmentVariable("DOTNET_TieredCompilation") ?? "default"} tiered_pgo={Environment.GetEnvironmentVariable("DOTNET_TieredPGO") ?? "default"} quickjit_loops={Environment.GetEnvironmentVariable("DOTNET_TC_QuickJitForLoops") ?? "default"}");
+
 if (args.Length > 0 && args[0] == "--matched-unity")
 {
     foreach (int components in new[] { 2, 3 })
@@ -21,7 +25,7 @@ if (args.Length > 0 && args[0] == "--matched-unity")
         {
             probe.Setup();
             double[] times = ComparisonTiming.Measure(probe.EntJoyJobCpp);
-            probe.VerifyEnt(4 + ComparisonTiming.Warmup + ComparisonTiming.Samples * ComparisonTiming.Repetitions);
+            probe.VerifyEnt(4 + ComparisonTiming.LastTotalRuns);
             Console.WriteLine($"ENTJOY_MATCHED components={components} chunks={probe.ChunkCount()} {ComparisonTiming.Describe(times)}");
         }
         finally { probe.Cleanup(); }
@@ -72,6 +76,8 @@ else if (args.Length > 0 && args[0] == "--job-overhead")
                 ("job-cpp", probe.EntJoyJobCpp),
                 ("job-empty-cpp", probe.EntJoyEmptyJobCpp),
                 ("chunk-job-cpp", probe.EntJoyChunkJobCpp),
+                ("chunk-job-ispc", probe.EntJoyChunkJobIspc),
+                ("chunk-job-cpp-rmw", probe.EntJoyChunkJobCppRmw),
             };
             foreach (var entry in entries)
             {
@@ -119,6 +125,12 @@ else if (args.Length > 0 && args[0] == "--struct")
     int rounds = args.Length > 2 ? int.Parse(args[2]) : 5;
     StructuralBench.Run(n, rounds);
 }
+else if (args.Length > 0 && args[0] == "--enum-setup")
+{
+    int enumEntities = args.Length > 1 ? int.Parse(args[1]) : 1024;
+    int enumIterations = args.Length > 2 ? int.Parse(args[2]) : 200000;
+    EnumerateSetupBench.Run(enumEntities, enumIterations);
+}
 else if (args.Length > 0 && args[0] == "--struct-ecb")
 {
     int n = args.Length > 1 ? int.Parse(args[1]) : 100_000;
@@ -128,13 +140,28 @@ else if (args.Length > 0 && args[0] == "--struct-ecb")
 else if (args.Length > 0 && args[0] == "--multi-archetype-filters")
 {
     int n = args.Length > 1 ? int.Parse(args[1]) : 100_000;
-    MultiArchetypeFilterBench.Run(n);
+    // 第三个参数是关系筛选的命中率千分比，默认 500（与其余过滤一致）。
+    int permille = args.Length > 2 ? int.Parse(args[2]) : 500;
+    MultiArchetypeFilterBench.Run(n, permille);
 }
 else if (args.Length > 0 && args[0] == "--relation-churn")
 {
     // 关系结构变更的规模斜率：逐实体「移除 + 重建」，与普通组件同样操作配对。
     int crounds = args.Length > 1 ? int.Parse(args[1]) : 5;
-    RelationChurnBench.Run(crounds);
+    int touched = args.Length > 2 ? int.Parse(args[2]) : 0;
+    RelationChurnBench.Run(crounds, touched);
+}
+else if (args.Length > 0 && args[0] == "--field-stride-arch")
+{
+    int archStrideEntities = args.Length > 1 ? int.Parse(args[1]) : 2_000_000;
+    int archStrideRounds = args.Length > 2 ? int.Parse(args[2]) : 9;
+    FieldStrideBench.RunArch(archStrideEntities, archStrideRounds);
+}else if (args.Length > 0 && args[0] == "--field-stride")
+{
+    // 宽组件只读几个字段时的块内步长成本：32 B / 64 B 结构体与 4 B 单字段组件在相同实体数下对照。
+    int strideEntities = args.Length > 1 ? int.Parse(args[1]) : 2_000_000;
+    int strideRounds = args.Length > 2 ? int.Parse(args[2]) : 9;
+    FieldStrideBench.Run(strideEntities, strideRounds);
 }
 else if (args.Length > 0 && args[0] == "--query-snapshot")
 {
@@ -190,6 +217,8 @@ else if (args.Length > 0 && args[0] == "--ab-pair")
                 ("chunk-job", probe.EntJoyChunkJobCSharp),
                 ("job-cpp", probe.EntJoyJobCpp),
                 ("chunk-job-cpp", probe.EntJoyChunkJobCpp),
+                ("chunk-job-ispc", probe.EntJoyChunkJobIspc),
+                ("chunk-job-cpp-rmw", probe.EntJoyChunkJobCppRmw),
                 ("query-movenext", probe.EntJoyMoveNextOnly),
                 ("query-read1", probe.EntJoyRead1Only),
                 ("query-shared", probe.EntJoyShared),
@@ -262,11 +291,13 @@ else if (args.Length > 0 && args[0] == "--ab-pair")
             var ratios = new List<double>();
             // 最小值是可复现的统计量：同一构建内偶发慢轮会把中位抬到 20% 以外，最小值两次重复相差不到 1%。
             double minA = double.MaxValue, minB = double.MaxValue;
+            // 两条臂各自累计实际执行次数：墙钟预热之下 A/B 的预热次数会不同，不能共用一个计数。
+            int runsA = verifiedCalls, runsB = verifiedCalls;
             for (int round = 0; round < pairRounds; round++)
             {
                 double a, b;
-                if (round % 2 == 0) { a = MeasureArm(runA); b = MeasureArm(runB); }
-                else { b = MeasureArm(runB); a = MeasureArm(runA); }
+                if (round % 2 == 0) { a = MeasureArm(runA); runsA += ComparisonTiming.LastTotalRuns; b = MeasureArm(runB); runsB += ComparisonTiming.LastTotalRuns; }
+                else { b = MeasureArm(runB); runsB += ComparisonTiming.LastTotalRuns; a = MeasureArm(runA); runsA += ComparisonTiming.LastTotalRuns; }
                 if (a < minA) minA = a;
                 if (b < minB) minB = b;
                 ratios.Add(a / b);
@@ -274,9 +305,8 @@ else if (args.Length > 0 && args[0] == "--ab-pair")
             }
             if (verifyMatchedTraversal)
             {
-                verifiedCalls += pairRounds * (TraversalProtocol.Warmup + ComparisonTiming.Samples * TraversalProtocol.Repetitions);
-                probe.VerifyEnt(verifiedCalls);
-                probe.VerifyArch(verifiedCalls);
+                if (pairA.StartsWith("query-", StringComparison.Ordinal)) { probe.VerifyEnt(runsA); probe.VerifyArch(runsB); }
+                else { probe.VerifyArch(runsA); probe.VerifyEnt(runsB); }
                 probe.VerifyInputs(true);
                 probe.VerifyInputs(false);
             }
@@ -343,6 +373,26 @@ else if (args.Length > 0 && args[0] == "--ab")
     }
     }
     finally { EntJoy.ECS.Archetype.ChunkCapacityOverride = 0; }
+}
+else if (args.Length > 0 && args[0] == "--chunk-parallel")
+{
+    // 并行伸缩：块容量是进程级静态，一个进程只测一个容量；worker 数在进程内逐档限制。
+    int plEntities = args.Length > 1 ? int.Parse(args[1]) : 100_000;
+    int plWorkers = args.Length > 2 ? int.Parse(args[2]) : 8;
+    if (args.Length > 3) EntJoy.ECS.Archetype.ChunkCapacityOverride = int.Parse(args[3]);
+    ChunkParallelBench.Run(plEntities, plWorkers);
+}
+else if (args.Length > 0 && args[0] == "--chunk-heavy")
+{
+    int plEntities = args.Length > 1 ? int.Parse(args[1]) : 100_000;
+    int plWorkers = args.Length > 2 ? int.Parse(args[2]) : 8;
+    if (args.Length > 3) EntJoy.ECS.Archetype.ChunkCapacityOverride = int.Parse(args[3]);
+    ChunkParallelBench.RunHeavy(plEntities, plWorkers);
+}
+else if (args.Length > 0 && args[0] == "--arity-scan")
+{
+    // 组件数扫描：同一份工作体在 2..6 组件下对比 EntJoy 实体级 ForEach 与 Arch InlineQuery。
+    ArityScan.Run(args.Length > 1 ? int.Parse(args[1]) : 100_000);
 }
 else if (args.Length > 0 && args[0] == "--allocation-probe")
 {
@@ -521,7 +571,7 @@ internal static class RelationChurnBench
 
     // ns/op 随实体数上升即为超线性；第 0 轮是预热轮（带首次 JIT 与全新块），不计入最小值。
     // 小规模的读数落在 tiered JIT 的未优化代码里，跨规模比较须以 DOTNET_TieredCompilation=0 运行。
-    public static void Run(int rounds)
+    public static void Run(int rounds, int touched)
     {
         foreach (int n in Sizes)
         {
@@ -534,34 +584,39 @@ internal static class RelationChurnBench
                 related[i] = manager.NewEntity(typeof(A), typeof(B), typeof(RelMark));
                 manager.AddRelationship<RelMark>(related[i], target);
             }
+            int work = touched > 0 ? Math.Min(touched, n) : n;
             var plain = new EntJoy.ECS.Entity[n];
             for (int i = 0; i < n; i++) plain[i] = manager.NewEntity(typeof(A), typeof(B), typeof(C));
 
-            double relationMin = double.MaxValue, plainMin = double.MaxValue;
+            var altTarget = manager.NewEntity(typeof(A));
+            double relationMin = double.MaxValue, plainMin = double.MaxValue, retargetMin = double.MaxValue;
             var sw = new System.Diagnostics.Stopwatch();
             for (int round = 0; round <= rounds; round++)
             {
                 if (round % 2 == 1)
                 {
-                    plainMin = Math.Min(plainMin, Plain(manager, plain, sw));
-                    relationMin = Math.Min(relationMin, Relation(manager, related, target, sw));
+                    plainMin = Math.Min(plainMin, Plain(manager, plain, sw, work));
+                    relationMin = Math.Min(relationMin, Relation(manager, related, target, sw, work));
+                    retargetMin = Math.Min(retargetMin, Retarget(manager, related, target, altTarget, sw, work));
                 }
                 else
                 {
-                    relationMin = Math.Min(relationMin, Relation(manager, related, target, sw));
-                    plainMin = Math.Min(plainMin, Plain(manager, plain, sw));
+                    retargetMin = Math.Min(retargetMin, Retarget(manager, related, target, altTarget, sw, work));
+                    relationMin = Math.Min(relationMin, Relation(manager, related, target, sw, work));
+                    plainMin = Math.Min(plainMin, Plain(manager, plain, sw, work));
                 }
             }
-            Console.WriteLine($"RCHURN_SUM entities={n} rel_us={relationMin:F1} plain_us={plainMin:F1} " +
-                $"ratio={relationMin / plainMin:F4} rel_ns={relationMin * 1000.0 / n:F2} plain_ns={plainMin * 1000.0 / n:F2}");
+            Console.WriteLine($"RCHURN_SUM entities={n} work={work} rel_us={relationMin:F1} plain_us={plainMin:F1} " +
+                $"ratio={relationMin / plainMin:F4} rel_ns={relationMin * 1000.0 / work:F2} plain_ns={plainMin * 1000.0 / work:F2} " +
+                $"retarget_us={retargetMin:F1} retarget_ns={retargetMin * 1000.0 / work:F2}");
         }
     }
 
     private static double Relation(EntityManager manager, EntJoy.ECS.Entity[] entities,
-        EntJoy.ECS.Entity target, System.Diagnostics.Stopwatch sw)
+        EntJoy.ECS.Entity target, System.Diagnostics.Stopwatch sw, int count)
     {
         sw.Restart();
-        for (int i = 0; i < entities.Length; i++)
+        for (int i = 0; i < count; i++)
         {
             manager.RemoveRelationship<RelMark>(entities[i]);
             manager.AddRelationship<RelMark>(entities[i], target);
@@ -570,10 +625,21 @@ internal static class RelationChurnBench
         return sw.Elapsed.TotalMicroseconds;
     }
 
-    private static double Plain(EntityManager manager, EntJoy.ECS.Entity[] entities, System.Diagnostics.Stopwatch sw)
+    // 原地改 target：列已存在时不发生结构变更，只更新槽位与反向索引。
+    private static double Retarget(EntityManager manager, EntJoy.ECS.Entity[] entities,
+        EntJoy.ECS.Entity a, EntJoy.ECS.Entity b, System.Diagnostics.Stopwatch sw, int count)
     {
         sw.Restart();
-        for (int i = 0; i < entities.Length; i++)
+        for (int i = 0; i < count; i++)
+            manager.AddRelationship<RelMark>(entities[i], ((i & 1) == 0) ? a : b);
+        sw.Stop();
+        return sw.Elapsed.TotalMicroseconds;
+    }
+
+    private static double Plain(EntityManager manager, EntJoy.ECS.Entity[] entities, System.Diagnostics.Stopwatch sw, int count)
+    {
+        sw.Restart();
+        for (int i = 0; i < count; i++)
         {
             manager.RemoveComponent<C>(entities[i]);
             manager.AddComponent<C>(entities[i], default);
@@ -652,6 +718,9 @@ public class SystemComparison
     [Params(2, 3)] public int Components { get; set; }
     public int EntityCount { get; set; } = 100_000;
     private EntWorld ent;
+    // 并行伸缩基准要拿同一份世界与查询，只读暴露。
+    public QueryBuilder Query => entQuery;
+    public EntWorld World => ent;
     private ArchWorld arch;
     private QueryDescription query;
     private QueryBuilder entQuery;
@@ -827,8 +896,8 @@ public class SystemComparison
     private bool TryPrepareNativeJobs()
     {
         var entry = Components == 2
-            ? "Get_SharpNative_Job__global_namespace__EntUpdateTwoCpp_Execute_AdapterPtr"
-            : "Get_SharpNative_Job__global_namespace__EntUpdateThreeCpp_Execute_AdapterPtr";
+            ? "Get_SharpNative_Job_g_EntUpdateTwoCpp_Execute_AdapterPtr"
+            : "Get_SharpNative_Job_g_EntUpdateThreeCpp_Execute_AdapterPtr";
         try
         {
             return NativeJobScheduler.GetNativeExportPtr(entry) != IntPtr.Zero;
@@ -916,6 +985,18 @@ public class SystemComparison
     {
         if (Components == 2) new EntChunkTwoCpp().Run(entQuery, ent);
         else new EntChunkThreeCpp().Run(entQuery, ent);
+    }
+
+    public void EntJoyChunkJobIspc()
+    {
+        if (Components == 2) new EntChunkTwoIspc().Run(entQuery, ent);
+        else new EntChunkThreeIspc().Run(entQuery, ent);
+    }
+
+    public void EntJoyChunkJobCppRmw()
+    {
+        if (Components == 2) new EntChunkTwoCppRmw().Run(entQuery, ent);
+        else new EntChunkTwoCppRmw().Run(entQuery, ent);
     }
 
     public void VerifyCacheRebuild()
@@ -1139,7 +1220,7 @@ public class SystemComparison
     public void EntJoyChanged()
     {
         int sum = 0;
-        foreach (var chunk in changedWorld.Query<A, B>().WithChanged<A>())
+        foreach (var chunk in changedWorld.Query<A, B>().WithChanged())
             sum += SumTwoSpans(chunk.ReadOnlySpan<A>(), chunk.ReadOnlySpan<B>());
         _abSink += sum;
     }
@@ -1148,7 +1229,7 @@ public class SystemComparison
     public void EntJoyChangedNone()
     {
         int sum = 0;
-        foreach (var chunk in cleanWorld.Query<A, B>().WithChanged<A>())
+        foreach (var chunk in cleanWorld.Query<A, B>().WithChanged())
             sum += SumTwoSpans(chunk.ReadOnlySpan<A>(), chunk.ReadOnlySpan<B>());
         _abSink += sum;
     }
@@ -1229,17 +1310,6 @@ public class SystemComparison
     }
 
     // Chunk 级查询视图：指针访问，循环体交给 JIT 自动向量化。
-    public unsafe void EntJoyChunksTwo()
-    {
-        foreach (var chunk in ent.Query<A, B>().Chunks())
-        {
-            var a = chunk.Span<A>();
-            var b = chunk.Span<B>();
-            for (int i = 0; i < a.Length; i++)
-                a[i].Value += b[i].Value;
-        }
-    }
-
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void EntJoyTwo()
     {
@@ -1294,41 +1364,6 @@ public class SystemComparison
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void ArchThree() => arch.InlineQuery<UpdateThree, A, B, C>(in query, ref updateThree);
-
-    // Arch enumerates Chunks, then entity indices inside each Chunk.
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    public void ArchEntityIterator()
-    {
-        if (Components == 2)
-        {
-            foreach (ref var chunk in arch.Query(in query))
-            {
-                var a = chunk.GetSpan<A>();
-                var b = chunk.GetSpan<B>();
-                var entities = chunk.GetEnumerator();
-                while (entities.MoveNext())
-                {
-                    int i = entities.Current;
-                    a[i].Value += b[i].Value;
-                }
-            }
-        }
-        else
-        {
-            foreach (ref var chunk in arch.Query(in query))
-            {
-                var a = chunk.GetSpan<A>();
-                var b = chunk.GetSpan<B>();
-                var c = chunk.GetSpan<C>();
-                var entities = chunk.GetEnumerator();
-                while (entities.MoveNext())
-                {
-                    int i = entities.Current;
-                    a[i].Value += b[i].Value + c[i].Value;
-                }
-            }
-        }
-    }
 
     public void ArchEntityIteratorMoveNextOnly()
     {
@@ -1417,7 +1452,7 @@ public class SystemComparison
         }
     }
 
-    private struct QueryAddThreeBody : IEntityQueryForEach<A, B, C>
+    private struct QueryAddThreeBody : IEntityForEach<A, B, C>
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Execute(ref A c0, ref B c1, ref C c2)
@@ -1490,7 +1525,8 @@ public class SystemComparison
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void EntJoyChunkTwo()
     {
-        foreach (ref readonly var chunk in ent.Query<A, B>())
+        // 与 Arch 臂对等：两边都用已解析的查询对象，只比遍历。
+        foreach (ref readonly var chunk in ent.QueryChunks<A, B>(entCachedQuery))
             AddTwoSpans(chunk.Span<A>(), chunk.ReadOnlySpan<B>());
     }
 
@@ -1706,11 +1742,9 @@ public class SystemComparison
             int bIndex = archetype.GetComponentTypeIndex<B>();
             foreach (ref readonly var chunk in archetype.ChunkSpan)
             {
-                var a = (A*)chunk.GetComponentArrayPointer(aIndex);
-                var b = (B*)chunk.GetComponentArrayPointer(bIndex);
-                int n = chunk.EntityCount;
-                for (int i = 0; i < n; i++)
-                    a[i].Value += b[i].Value;
+                // 与其他分块臂用同一个循环体：差异只反映 API 与查询建立成本。
+                AddTwoSpans(new Span<A>((A*)chunk.GetComponentArrayPointer(aIndex), chunk.EntityCount),
+                    new ReadOnlySpan<B>((B*)chunk.GetComponentArrayPointer(bIndex), chunk.EntityCount));
             }
         }
     }

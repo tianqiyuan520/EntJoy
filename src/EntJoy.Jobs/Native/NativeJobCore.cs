@@ -17,10 +17,13 @@ namespace EntJoy.JobSystem
     /// 零依赖的原生调度执行引擎。NativeJobScheduler 和 ChunkJobScheduler 共用。
     /// （委托缓存、上下文池、异常、ThreadStatic、纯 P/Invoke 函数指针）必须独占于此。
     /// </summary>
-    internal static unsafe class NativeJobCore
+    internal static unsafe partial class NativeJobCore
     {
-        // Startup noise switch: only the dll self-proof line stays by default;
-        // ENTJOY_DIAG_STARTUP=1 restores load details.
+        // 成员分布（新增成员放进对应文件）：本文件放委托/结构体/ABI 描述、关停闸门、分桶上下文分配器、
+        // 回调工厂与 Raw 调度助手；Loader 放 DLL 探测/装载/ABI 校验/NativeTranspiled 装载，Exports 放
+        // JobSystem_* 导出包装与 Profiler/Trace 桥，LayoutManifest 放布局指纹校验，DelegateCache 放委托缓存代次，
+        // JobExceptions 放 Job 异常按 batch 录制与重抛。
+        // 启动噪声开关：默认只留 DLL 自证行；ENTJOY_DIAG_STARTUP=1 恢复装载细节。
         internal static readonly bool DiagStartup = Environment.GetEnvironmentVariable("ENTJOY_DIAG_STARTUP") == "1";
         // 委托类型
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -48,7 +51,6 @@ namespace EntJoy.JobSystem
         }
 
         // 委托缓存
-        internal static readonly ConcurrentDictionary<Type, DelegateCache> _delegateCache = new();
         internal sealed class DelegateCache { public readonly Delegate Delegate; public readonly IntPtr FuncPtr; public DelegateCache(Delegate del) { Delegate = del; FuncPtr = Marshal.GetFunctionPointerForDelegate(del); } }
 
         private static readonly CleanupFunc _cleanup = Cleanup;
@@ -58,20 +60,6 @@ namespace EntJoy.JobSystem
 
         internal static IntPtr CleanupPtr => _cleanupPtr;
         internal static IntPtr ManagedCleanupPtr => _managedCleanupPtr;
-
-        // 供直接使用 Marshal.AllocHGlobal 的调用方配对释放。
-        // ⚠ 刻意不复用 `CleanupPtr`：后者会释放安全句柄账本并读 ctx 前的尺寸前缀，语义不同。
-        private static readonly CleanupFunc _freeHGlobalCleanup = FreeHGlobalCleanup;
-        private static readonly IntPtr _sharedFreeHGlobalCleanupPtr =
-            Marshal.GetFunctionPointerForDelegate(_freeHGlobalCleanup);
-
-        private static void FreeHGlobalCleanup(IntPtr ptr)
-        {
-            if (ptr != IntPtr.Zero) Marshal.FreeHGlobal(ptr);
-        }
-
-        /// <summary>供直接分配上下文使用的共享 `Marshal.FreeHGlobal` cleanup 指针。</summary>
-        internal static IntPtr SharedFreeHGlobalCleanupPtr => _sharedFreeHGlobalCleanupPtr;
 
         // Keep the payload aligned to the allocator alignment (16 bytes on 64-bit).
         private static readonly int ContextHeaderSize = 2 * IntPtr.Size;
@@ -179,6 +167,24 @@ namespace EntJoy.JobSystem
 
         internal static IntPtr NativeDllHandle => _nativeDll;
 
+        /// <summary>
+        /// 是否在探测路径上找到了 NativeDll.dll 文件（与"是否成功加载"是两件事）。
+        /// 用途：加载失败时区分"本机没构建原生库（回退托管后端是正常路径）"与
+        /// "文件在、但装载失败（回退会把整轮运行换成另一个后端，必须显式失败）"。
+        /// </summary>
+        internal static bool NativeDllFileFound { get; private set; }
+
+        /// <summary>
+        /// 再尝试一次装载。ModuleInitializer 在程序集装载早期运行，此时宿主可能仍在初始化，
+        /// `LoadLibraryExW` 会以 ERROR_DLL_INIT_FAILED 瞬态失败，这里给第二次机会。
+        /// </summary>
+        internal static bool TryReloadNative()
+        {
+            if (_nativeDll != IntPtr.Zero) return true;
+            LoadNativeDll();
+            return _nativeDll != IntPtr.Zero;
+        }
+
         /// <summary>等所有已提交 job 跑完并物理退役（不关 worker）。false = 当前 NativeDll 没有该导出。</summary>
         internal static bool DrainAllCore()
         {
@@ -189,192 +195,6 @@ namespace EntJoy.JobSystem
 
         /// <summary>该 NativeDll 是否提供排空导出。</summary>
         internal static bool HasDrainAll => _jobSystem_DrainAll != null;
-
-        // 组件布局指纹（守卫）
-        // 只换 native 时 C# 组件布局不变 ⇒ "改组件定义后只重载 native" 会让两侧对同一块内存做不同解释。
-        // 故本次构建把布局假设写成 DLL 旁的 `<dll>.layout.json`，重载前逐类型比对，不一致即拒绝。
-        // 键 = `程序集名|类型全名`（同名类型可来自不同程序集，裸名会互相覆盖）。
-        private static readonly Dictionary<string, ulong> _componentLayoutHashes = new(StringComparer.Ordinal);
-        private static readonly object _componentLayoutLock = new();
-
-        /// <summary>登记一个组件的布局哈希（由 `ComponentMetaRegistry.Register` 在模块初始化期逐组件调用）。</summary>
-        internal static void RecordComponentLayout(Assembly owner, string typeName, ulong layoutHash)
-        {
-            if (string.IsNullOrEmpty(typeName)) return;
-            string asm = owner?.GetName().Name ?? "";
-            string key = asm + "|" + typeName;
-            lock (_componentLayoutLock)
-            {
-                if (DiagStartup && _componentLayoutHashes.Count == 0)
-                    Console.Error.WriteLine("[LAYOUT] component layout fingerprint: recording (guard armed)");
-                _componentLayoutHashes[key] = layoutHash;
-            }
-        }
-
-        /// <summary>当前已加载程序集的组件布局指纹：逐类型哈希 异或（与顺序无关）。0 = 没有组件。</summary>
-        internal static ulong ComponentLayoutFingerprint
-        {
-            get
-            {
-                ulong acc = 0;
-                lock (_componentLayoutLock)
-                    foreach (var kv in _componentLayoutHashes) acc ^= kv.Value;
-                return acc;
-            }
-        }
-
-        /// <summary>布局守卫的判定结果：把"拒因"也带上，供上层映射成 <see cref="NativeReloadOutcome"/>。</summary>
-        internal readonly struct LayoutVerdict
-        {
-            public bool Ok { get; }
-            public NativeReloadOutcome Outcome { get; }
-            public string Message { get; }
-
-            private LayoutVerdict(bool ok, NativeReloadOutcome outcome, string message)
-            {
-                Ok = ok;
-                Outcome = outcome;
-                Message = message ?? "";
-            }
-
-            public static LayoutVerdict Pass() => new LayoutVerdict(true, NativeReloadOutcome.Swapped, "");
-            public static LayoutVerdict Refuse(NativeReloadOutcome outcome, string message)
-                => new LayoutVerdict(false, outcome, message);
-        }
-
-        /// <summary>
-        /// 把 `dllPath` 旁的布局清单与当前已登记指纹比对（含差异类型名与两侧哈希）。
-        /// 规则：无清单 + 无组件 ⇒ 放行；无清单 + 有组件 ⇒ 拒；空清单 ⇒ 放行；
-        /// 清单声明的程序集在本进程无组件 ⇒ 拒；作用域内缺/多/哈希不同 ⇒ 拒。
-        /// </summary>
-        internal static LayoutVerdict CheckComponentLayoutManifest(string dllPath)
-        {
-            string manifestPath = Path.ChangeExtension(dllPath, ".layout.json");
-            int types;
-            lock (_componentLayoutLock) types = _componentLayoutHashes.Count;
-
-            if (!File.Exists(manifestPath))
-            {
-                if (types == 0)
-                {
-                    Console.Error.WriteLine(
-                        "[LAYOUT] no manifest and no registered components => nothing to verify (accepted)");
-                    return LayoutVerdict.Pass();
-                }
-                return LayoutVerdict.Refuse(NativeReloadOutcome.LayoutManifestMissing,
-                    $"layout manifest not found next to '{dllPath}' (expected '{manifestPath}'); "
-                    + $"this process has {types} component(s) whose layout cannot be verified. "
-                    + "Build the project so the manifest is copied next to the DLL.");
-            }
-
-            string manifestAssembly;
-            Dictionary<string, ulong> manifest;
-            try { (manifestAssembly, manifest) = ParseLayoutManifest(File.ReadAllText(manifestPath)); }
-            catch (Exception ex)
-            {
-                return LayoutVerdict.Refuse(NativeReloadOutcome.LayoutManifestInvalid,
-                    $"layout manifest '{manifestPath}' could not be parsed: {ex.GetType().Name}: {ex.Message}");
-            }
-
-            // 空清单 = 该 DLL 声明"对组件布局没有任何假设" ⇒ 放行（它不可能按偏移读组件）
-            if (manifest.Count == 0)
-            {
-                Console.Error.WriteLine(
-                    $"[LAYOUT] manifest '{Path.GetFileName(manifestPath)}' declares no components "
-                    + "=> that DLL makes no component-layout assumptions (accepted)");
-                return LayoutVerdict.Pass();
-            }
-
-            // 作用域：清单没写程序集名（老格式）时退回"全部已登记"
-            string prefix = string.IsNullOrEmpty(manifestAssembly) ? null : manifestAssembly + "|";
-            if (prefix == null)
-                Console.Error.WriteLine(
-                    $"[LAYOUT] manifest '{Path.GetFileName(manifestPath)}' has no \"assembly\" field; "
-                    + "falling back to comparing ALL registered components");
-
-            var scope = new Dictionary<string, ulong>(StringComparer.Ordinal);
-            lock (_componentLayoutLock)
-            {
-                foreach (var kv in _componentLayoutHashes)
-                {
-                    if (prefix == null) { scope[StripScope(kv.Key)] = kv.Value; continue; }
-                    if (kv.Key.StartsWith(prefix, StringComparison.Ordinal)) scope[StripScope(kv.Key)] = kv.Value;
-                }
-            }
-
-            if (scope.Count == 0)
-            {
-                // 清单声明了组件，本进程该作用域里一个都没有 ⇒ 无法证明安全
-                return LayoutVerdict.Refuse(NativeReloadOutcome.LayoutScopeMissing,
-                    $"the new NativeTranspiled was built for assembly '{manifestAssembly}' with {manifest.Count} "
-                    + "component(s), but this process has none of them registered (the managed assembly is not "
-                    + "loaded yet, or it is a different build). Refusing: the layout cannot be verified.");
-            }
-
-            var problems = new List<string>();
-            int matched = 0;
-            foreach (var kv in scope)
-            {
-                if (!manifest.TryGetValue(kv.Key, out var expected))
-                {
-                    problems.Add($"{kv.Key}: missing from manifest");
-                    continue;
-                }
-                if (expected != kv.Value)
-                    problems.Add($"{kv.Key}: layout changed (0x{kv.Value:X16} -> 0x{expected:X16})");
-                else
-                    matched++;
-            }
-            foreach (var name in manifest.Keys)
-            {
-                if (!scope.ContainsKey(name)) problems.Add($"{name}: in manifest but not registered in this process");
-            }
-
-            if (problems.Count > 0)
-            {
-                int show = Math.Min(problems.Count, 8);
-                string more = problems.Count > show ? $" …(+{problems.Count - show} more)" : "";
-                return LayoutVerdict.Refuse(NativeReloadOutcome.LayoutMismatch,
-                    $"component layout changed: {string.Join("; ", problems.GetRange(0, show))}{more} "
-                    + "=> the new NativeTranspiled was generated for a DIFFERENT component layout than the "
-                    + "assembly loaded in this process; rebuild the World (or reload the managed assembly) "
-                    + "instead of hot-reloading the native DLL.");
-            }
-
-            Console.Error.WriteLine(
-                $"[LAYOUT] verified: {matched} component(s) match '{Path.GetFileName(manifestPath)}' (fingerprint=0x{ComponentLayoutFingerprint:X16})");
-            return LayoutVerdict.Pass();
-        }
-
-        /// <summary>把 `程序集名|类型全名` 的键剥成类型全名（对外消息里只报类型名，键是本框架内部约定）。</summary>
-        private static string StripScope(string key)
-        {
-            int bar = key.IndexOf('|');
-            return bar >= 0 ? key.Substring(bar + 1) : key;
-        }
-
-        /// <summary>解析布局清单：`{"version":1,"assembly":"…","entries":[{"type":"…","hash":"0x…"}]}`。</summary>
-        private static (string AssemblyName, Dictionary<string, ulong> Entries) ParseLayoutManifest(string text)
-        {
-            var map = new Dictionary<string, ulong>(StringComparer.Ordinal);
-            using var doc = System.Text.Json.JsonDocument.Parse(text);
-            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
-                throw new FormatException("manifest root is not an object");
-            if (!doc.RootElement.TryGetProperty("entries", out var entries))
-                throw new FormatException("manifest has no 'entries' array");
-            string assembly = "";
-            if (doc.RootElement.TryGetProperty("assembly", out var asmEl)
-                && asmEl.ValueKind == System.Text.Json.JsonValueKind.String)
-                assembly = asmEl.GetString() ?? "";
-            foreach (var e in entries.EnumerateArray())
-            {
-                string name = e.GetProperty("type").GetString();
-                string hex = e.GetProperty("hash").GetString() ?? "";
-                if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) hex = hex.Substring(2);
-                if (!string.IsNullOrEmpty(name)) map[name] = Convert.ToUInt64(hex, 16);
-            }
-            return (assembly, map);
-        }
 
         /// <summary>
         /// 热重载：排空 → 缓存换代 → 换到新的 NativeTranspiled（顺序即不变量，前两步失败不改变任何状态）。
@@ -500,6 +320,7 @@ namespace EntJoy.JobSystem
         private static delegate* unmanaged[Cdecl]<int, void> _jobSystem_SetJobCostCacheEnabled;
         // 可选导出（老 DLL 没有 ⇒ null ⇒ 按名批表绑不上，行为 = 该 env 无效）。
         private static delegate* unmanaged[Cdecl]<byte*, IntPtr, int> _jobSystem_BindBatchName;
+        private static delegate* unmanaged[Cdecl]<byte*, int, int> _jobSystem_TakeLastError;
         private static delegate* unmanaged[Cdecl]<int, delegate* unmanaged[Cdecl]<int, void*>, delegate* unmanaged[Cdecl]<void*, void>, void> _jobSystem_RegisterAllocator;
         private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, IntPtr, IntPtr> _jobSystem_Schedule;
         private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, int, IntPtr, IntPtr> _jobSystem_ScheduleParallelForBatch;
@@ -510,12 +331,8 @@ namespace EntJoy.JobSystem
         private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, int, int, IntPtr, IntPtr> _jobSystem_ScheduleParallelForBatchEx;
         private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, IntPtr, IntPtr> _jobSystem_ScheduleFor;
         private static delegate* unmanaged[Cdecl]<IntPtr, void> _jobSystem_Complete;
-        private static delegate* unmanaged[Cdecl]<IntPtr, ulong> _jobSystem_CompleteAndRelease;
         private static delegate* unmanaged[Cdecl]<NativeJobBatchDesc*, int, IntPtr*, int> _jobSystem_ScheduleBatch;
-        private static delegate* unmanaged[Cdecl]<int, void> _jobSystem_SetImplicitBatchEnabled;
-        private static delegate* unmanaged[Cdecl]<void> _jobSystem_FlushPendingSubmits;
-        private static delegate* unmanaged[Cdecl]<void> _jobSystem_SubmitDeferBump;
-        private static delegate* unmanaged[Cdecl]<void> _jobSystem_SubmitDeferFlush;
+        private static delegate* unmanaged[Cdecl]<NativeJobBatchDesc*, int, IntPtr*, int> _jobSystem_ScheduleBatchSingle;
         private static delegate* unmanaged[Cdecl]<IntPtr, ulong> _jobSystem_GetDiagnosticBatchId;
         private static delegate* unmanaged[Cdecl]<delegate* unmanaged[Cdecl]<ulong, void>, void> _jobSystem_RegisterCurrentBatchId;
         private static delegate* unmanaged[Cdecl]<delegate* unmanaged[Cdecl]<ulong, byte*, int, int>, delegate* unmanaged[Cdecl]<void>, void> _jobSystem_RegisterNameResolver;
@@ -558,9 +375,8 @@ namespace EntJoy.JobSystem
         private static delegate* unmanaged[Cdecl]<void> _trace_Clear;
 
         // `LoadLibraryExW` 的瞬态 `ERROR_DLL_INIT_FAILED`(0x8007045A) 重试次数。
-        //   实测：同一份字节、同一路径，第一次 `LoadLibraryExW` 报 0x8007045A，紧接着再载成功
-        //   （失败尝试里 DLL 的加载期 static 初始化已经跑过，stderr 里有 `[SIMD]`/`[JOBBATCHTABLE]`；
-        //   否则会掉到"另一个目录的那份 DLL"上 ⇒ 静默换二进制。
+        //   同一份字节、同一路径会先报 0x8007045A、紧接着再载成功（失败那次 DLL 的加载期 static 初始化已跑过）；
+        //   禁止因此回退到"另一个目录的那份 DLL" —— 那等于静默换二进制。
         private const int kNativeLoadAttempts = 3;
 
         private static bool TryLoadNative(string path, out IntPtr handle, out string error)
@@ -583,851 +399,6 @@ namespace EntJoy.JobSystem
             }
         }
 
-        private static string FileSha256(string path)
-        {
-            try
-            {
-                using var fs = File.OpenRead(path);
-                using var sha = System.Security.Cryptography.SHA256.Create();
-                return Convert.ToHexString(sha.ComputeHash(fs));
-            }
-            catch (Exception ex)
-            {
-                return "hash-error:" + ex.GetType().Name;
-            }
-        }
-
-        private static string ShortHash(string hash) => string.IsNullOrEmpty(hash) || hash.Length <= 16
-            ? hash
-            : hash.Substring(0, 16);
-
-        [System.Runtime.CompilerServices.ModuleInitializer]
-        internal static unsafe void LoadNativeDll()
-        {
-            const string dllName = "NativeDll.dll";
-            string cwd = Environment.CurrentDirectory;
-            string baseDir = AppContext.BaseDirectory;
-            string assemblyDir = Path.GetDirectoryName(typeof(NativeJobCore).Assembly.Location);
-            string entryDir = Path.GetDirectoryName(Assembly.GetEntryAssembly()?.Location);
-
-            var paths = new List<string>();
-
-            // 1. 首先从运行基目录查找（最接近当前进程实际加载目录）
-            if (!string.IsNullOrEmpty(baseDir))
-            {
-                paths.Add(Path.Combine(baseDir, dllName));
-                paths.Add(Path.Combine(baseDir, "Debug", dllName));
-                paths.Add(Path.Combine(baseDir, "Release", dllName));
-            }
-
-            // 2. 从入口程序集（exe）所在目录查找
-            if (!string.IsNullOrEmpty(entryDir))
-            {
-                paths.Add(Path.Combine(entryDir, dllName));
-                var parentOfEntry = Path.GetDirectoryName(entryDir);
-                if (!string.IsNullOrEmpty(parentOfEntry))
-                    paths.Add(Path.Combine(parentOfEntry, "bin", dllName));
-            }
-
-            // 3. 从程序集所在目录查找
-            if (!string.IsNullOrEmpty(assemblyDir))
-            {
-                paths.Add(Path.Combine(assemblyDir, dllName));
-                paths.Add(Path.Combine(assemblyDir, "Debug", dllName));
-                paths.Add(Path.Combine(assemblyDir, "Release", dllName));
-                var up2Bin = Path.GetFullPath(Path.Combine(assemblyDir, "..", "..", "bin"));
-                paths.Add(Path.Combine(up2Bin, dllName));
-            }
-
-            // 4. 从项目源路径推导
-            {
-                string probe = string.IsNullOrEmpty(assemblyDir) ? cwd : assemblyDir;
-                while (probe != null && probe.Length >= 3)
-                {
-                    var vcxproj = Path.Combine(probe, "src", "NativeDll", "NativeDll.vcxproj");
-                    if (File.Exists(vcxproj))
-                    {
-                        var vcxprojDir = Path.GetDirectoryName(vcxproj);
-                        if (!string.IsNullOrEmpty(vcxprojDir))
-                        {
-                            var nativeDllDir = Path.GetFullPath(Path.Combine(vcxprojDir, "..", "..", "bin"));
-                            paths.Add(Path.Combine(nativeDllDir, dllName));
-                        }
-                        break;
-                    }
-                    var parent = Path.GetDirectoryName(probe);
-                    if (parent == probe) break;
-                    probe = parent;
-                }
-            }
-
-            // 5. 从 CWD 查找
-            {
-                paths.Add(Path.Combine(cwd, ".godot", "mono", "temp", "bin", "Debug", dllName));
-                paths.Add(Path.Combine(cwd, ".godot", "mono", "temp", "bin", "Release", dllName));
-                paths.Add(Path.Combine(cwd, ".godot", "mono", "temp", "bin", "ExportDebug", "win-x64", dllName));
-                paths.Add(Path.Combine(cwd, ".godot", "mono", "temp", "bin", "ExportRelease", "win-x64", dllName));
-                paths.Add(Path.Combine(cwd, dllName));
-                paths.Add(Path.Combine(cwd, "..", "bin", dllName));
-                paths.Add(Path.Combine(cwd, "..", "..", "bin", dllName));
-            }
-
-            var primaryCandidates = paths
-                .Select(Path.GetFullPath)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Where(File.Exists)
-                .ToArray();
-
-            var existingCandidates = paths
-                .Select(Path.GetFullPath)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Where(File.Exists)
-                .Select(p => new { Path = p, LastWriteUtc = File.GetLastWriteTimeUtc(p) })
-                .OrderByDescending(x => x.LastWriteUtc)
-                .ToArray();
-
-            var fullPaths = paths
-                .Select(Path.GetFullPath)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            // 加载语义：首选路径 = 意图路径，
-            //   ① 同一路径失败重试同一路径（实测 `LoadLibraryExW` 会以 `ERROR_DLL_INIT_FAILED`
-            //      (0x8007045A) 瞬态失败一次，紧接着用同一份字节再载就成功 ——），
-            //   ② 只有在首选路径彻底失败后才考虑别的目录，且必须字节等价（长度+SHA256）；
-            //   ③ 字节不等价时默认拒绝（"静默用另一份 DLL"会把一次测量变成两台不同机器：
-            //      Debug 22:18 / Release 21:23 一对不匹配的二进制 ⇒ `applied=0` + 假的 ~10 ms 双峰）。
-            //   要允许该回退需显式 `ENTJOY_NATIVE_ALLOW_MISMATCHED_FALLBACK=1`。
-            IntPtr dllHandle = IntPtr.Zero;
-            string loadedPath = string.Empty;
-            string intendedPath = primaryCandidates.Length > 0 ? primaryCandidates[0] : string.Empty;
-            int attemptsUsed = 0;
-            string fallbackNote = string.Empty;
-
-            if (intendedPath.Length > 0)
-            {
-                for (int attempt = 1; attempt <= kNativeLoadAttempts; attempt++)
-                {
-                    attemptsUsed = attempt;
-                    if (DiagStartup)
-                        Console.Error.WriteLine($"[NativeJobScheduler] Trying NativeDll: {intendedPath} (attempt {attempt}/{kNativeLoadAttempts})");
-                    if (TryLoadNative(intendedPath, out dllHandle, out string loadError))
-                    {
-                        loadedPath = intendedPath;
-                        break;
-                    }
-                    Console.Error.WriteLine($"[NativeJobScheduler] load attempt {attempt}/{kNativeLoadAttempts} FAILED: {loadError}");
-                    if (attempt < kNativeLoadAttempts)
-                        Thread.Sleep(60 * attempt);
-                }
-            }
-
-            if (dllHandle == IntPtr.Zero)
-            {
-                var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                if (intendedPath.Length > 0) tried.Add(intendedPath);
-                var fallbacks = primaryCandidates.Skip(1)
-                    .Concat(existingCandidates.Select(x => x.Path))
-                    .Distinct(StringComparer.OrdinalIgnoreCase);
-                string intendedLen = intendedPath.Length > 0 ? new FileInfo(intendedPath).Length.ToString() : "?";
-                string intendedHash = string.Empty;
-                bool allowMismatch = Environment.GetEnvironmentVariable("ENTJOY_NATIVE_ALLOW_MISMATCHED_FALLBACK") == "1";
-                foreach (var candidate in fallbacks)
-                {
-                    if (dllHandle != IntPtr.Zero) break;
-                    if (!tried.Add(candidate) || !File.Exists(candidate)) continue;
-                    long len = new FileInfo(candidate).Length;
-                    bool identical;
-                    if (intendedPath.Length == 0)
-                    {
-                        identical = true;
-                    }
-                    else
-                    {
-                        if (intendedHash.Length == 0) intendedHash = FileSha256(intendedPath);
-                        identical = len.ToString() == intendedLen
-                            && string.Equals(FileSha256(candidate), intendedHash, StringComparison.Ordinal);
-                    }
-                    if (!identical && !allowMismatch)
-                    {
-                        Console.Error.WriteLine(
-                            $"[NativeJobScheduler] REFUSED fallback (bytes differ from intended): {candidate} " +
-                            $"(size {len} vs {intendedLen}, sha256 {ShortHash(FileSha256(candidate))} vs {ShortHash(intendedHash)}) " +
-                            "-- set ENTJOY_NATIVE_ALLOW_MISMATCHED_FALLBACK=1 to restore the old silent behaviour");
-                        continue;
-                    }
-                    Console.Error.WriteLine($"[NativeJobScheduler] Trying NativeDll fallback: {candidate} (byte-identical={identical})");
-                    if (TryLoadNative(candidate, out dllHandle, out string fbError))
-                    {
-                        loadedPath = candidate;
-                        fallbackNote = identical ? "byte-identical" : "MISMATCHED(override)";
-                        break;
-                    }
-                    Console.Error.WriteLine($"[NativeJobScheduler] fallback FAILED: {candidate}: {fbError}");
-                }
-            }
-
-            if (dllHandle == IntPtr.Zero)
-            {
-                try
-                {
-                    dllHandle = NativeLibrary.Load(dllName);
-                    if (dllHandle != IntPtr.Zero)
-                    {
-                        loadedPath = dllName;
-                        fallbackNote = "byname";
-                    }
-                }
-                catch { }
-            }
-
-            if (dllHandle == IntPtr.Zero)
-            {
-                Console.Error.WriteLine($"[NativeJobScheduler] ERROR: Cannot find {dllName}. Searched:");
-                foreach (string path in fullPaths)
-                {
-                    string fullPath = Path.GetFullPath(path);
-                    Console.Error.WriteLine($"  - {fullPath}: {(File.Exists(fullPath) ? "EXISTS" : "NOT FOUND")}");
-                }
-                Console.Error.WriteLine($"  - CWD: {cwd}");
-                return;
-            }
-
-            _nativeDll = dllHandle;
-            if (!string.IsNullOrEmpty(loadedPath))
-            {
-                // 自证行：把"实际加载了哪一份 / 是不是回退 / 重试了几次"写进日志，任何回退都不再是静默的。
-                string proofHash = File.Exists(loadedPath) ? ShortHash(FileSha256(loadedPath)) : "n/a";
-                string proofSize = File.Exists(loadedPath) ? new FileInfo(loadedPath).Length.ToString() : "n/a";
-                Console.Error.WriteLine(
-                    $"[NativeJobScheduler] dll self-proof: intended={intendedPath} attempts={attemptsUsed} " +
-                    $"fallback={(fallbackNote.Length == 0 ? "none" : fallbackNote)} size={proofSize} sha256={proofHash}");
-                if (fallbackNote.Length != 0 && fallbackNote != "byte-identical")
-                {
-                    Console.Error.WriteLine(
-                        "[NativeJobScheduler] **********************************************\n" +
-                        "[NativeJobScheduler] WARNING: running a DIFFERENT native binary than intended.\n" +
-                        "[NativeJobScheduler]          measurements from this process are NOT comparable.\n" +
-                        "[NativeJobScheduler] **********************************************");
-                }
-                else if (fallbackNote == "byte-identical")
-                {
-                    Console.Error.WriteLine("[NativeJobScheduler] NOTE: fell back to a byte-identical copy in another directory (same content, different path).");
-                }
-            }
-
-            // Validate the stable ABI before resolving the rest of the table:
-            // incompatible DLLs must not fail the process; release and fall back to Managed.
-            if (!NativeLibrary.TryGetExport(dllHandle, "JobSystem_GetAbiVersion", out IntPtr abiPtr))
-            {
-                NativeLibrary.Free(dllHandle);
-                _nativeDll = IntPtr.Zero;
-                Console.Error.WriteLine("[NativeJobScheduler] NativeDll ABI export missing; using Managed fallback.");
-                return;
-            }
-            _jobSystem_GetAbiVersion = (delegate* unmanaged[Cdecl]<uint>)abiPtr;
-            if (_jobSystem_GetAbiVersion() != ExpectedJobSystemAbiVersion)
-            {
-                NativeLibrary.Free(dllHandle);
-                _nativeDll = IntPtr.Zero;
-                _jobSystem_GetAbiVersion = null;
-                Console.Error.WriteLine("[NativeJobScheduler] NativeDll ABI mismatch; using Managed fallback.");
-                return;
-            }
-            if (!NativeLibrary.TryGetExport(dllHandle, "JobSystem_RegisterAllocator", out IntPtr registerAllocatorPtr))
-            {
-                NativeLibrary.Free(dllHandle);
-                _nativeDll = IntPtr.Zero;
-                _jobSystem_GetAbiVersion = null;
-                Console.Error.WriteLine("[NativeJobScheduler] NativeDll allocator export missing; using Managed fallback.");
-                return;
-            }
-
-            TryLoadNativeTranspiled(loadedPath);
-
-            _jobSystem_Initialize = (delegate* unmanaged[Cdecl]<int, int>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_Initialize");
-            _jobSystem_GetWorkerCount = (delegate* unmanaged[Cdecl]<int>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_GetWorkerCount");
-            _jobSystem_Shutdown = (delegate* unmanaged[Cdecl]<void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_Shutdown");
-            _jobSystem_PrewakeWorkers = (delegate* unmanaged[Cdecl]<void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_PrewakeWorkers");
-            // 可选（排空）：老 NativeDll 没有该导出 ⇒ 保持 null
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_DrainAll", out IntPtr drainAllPtr))
-                _jobSystem_DrainAll = (delegate* unmanaged[Cdecl]<void>)drainAllPtr;
-            _jobSystem_ConfigureTilesPerWorker = (delegate* unmanaged[Cdecl]<int, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_ConfigureTilesPerWorker");
-            _jobSystem_ConfigureGuided = (delegate* unmanaged[Cdecl]<int, int, int, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_ConfigureGuided");
-            _jobSystem_SetJobCostCacheEnabled = (delegate* unmanaged[Cdecl]<int, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_SetJobCostCacheEnabled");
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_BindBatchName", out IntPtr bindBatchNamePtr))
-                _jobSystem_BindBatchName = (delegate* unmanaged[Cdecl]<byte*, IntPtr, int>)bindBatchNamePtr;
-            _jobSystem_RegisterAllocator = (delegate* unmanaged[Cdecl]<int, delegate* unmanaged[Cdecl]<int, void*>, delegate* unmanaged[Cdecl]<void*, void>, void>)
-                registerAllocatorPtr;
-            _jobSystem_Schedule = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, IntPtr, IntPtr>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_Schedule");
-            _jobSystem_ScheduleParallelForBatch = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, int, IntPtr, IntPtr>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_ScheduleParallelForBatch");
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_ScheduleParallelForRange", out IntPtr rangeSchedule))
-                _jobSystem_ScheduleParallelForRange = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, int, int, IntPtr, IntPtr>)rangeSchedule;
-            _jobSystem_ScheduleCopiedContext = NativeLibrary.TryGetExport(dllHandle, "JobSystem_ScheduleCopiedContext", out IntPtr copiedSchedule)
-                ? (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int, IntPtr, IntPtr*, int>)copiedSchedule : null;
-            _jobSystem_ScheduleParallelForCopiedContext = NativeLibrary.TryGetExport(dllHandle, "JobSystem_ScheduleParallelForCopiedContext", out IntPtr copiedParallel)
-                ? (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int, int, int, int, int, IntPtr, IntPtr*, int>)copiedParallel : null;
-            // 能力探测（非必需）：老 NativeDll 没有该导出 ⇒ 保持 null，claim 参数被忽略（行为与改动前一致）。
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_ScheduleParallelForBatchEx", out IntPtr fnSchedBatchEx))
-                _jobSystem_ScheduleParallelForBatchEx = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, int, int, IntPtr, IntPtr>)fnSchedBatchEx;
-            if (_jobSystem_ScheduleParallelForBatchEx != null)
-            {
-                if (DiagStartup)
-                    Console.Error.WriteLine("[NativeJobScheduler] ClaimPolicy API: JobSystem_ScheduleParallelForBatchEx present (per-call-site claim geometry)");
-            }
-            else
-                Console.Error.WriteLine("[NativeJobScheduler] ClaimPolicy API: NOT present in this NativeDll (claim parameters ignored)");
-            _jobSystem_ScheduleFor = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, IntPtr, IntPtr>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_ScheduleFor");
-            _jobSystem_Complete = (delegate* unmanaged[Cdecl]<IntPtr, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_Complete");
-            _jobSystem_CompleteAndRelease = (delegate* unmanaged[Cdecl]<IntPtr, ulong>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_CompleteAndRelease");
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_ScheduleBatch", out IntPtr scheduleBatchPtr))
-                _jobSystem_ScheduleBatch = (delegate* unmanaged[Cdecl]<NativeJobBatchDesc*, int, IntPtr*, int>)scheduleBatchPtr;
-            _jobSystem_SetImplicitBatchEnabled = (delegate* unmanaged[Cdecl]<int, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_SetImplicitBatchEnabled");
-            _jobSystem_FlushPendingSubmits = (delegate* unmanaged[Cdecl]<void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_FlushPendingSubmits");
-            _jobSystem_SubmitDeferBump = (delegate* unmanaged[Cdecl]<void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_SubmitDeferBump");
-            _jobSystem_SubmitDeferFlush = (delegate* unmanaged[Cdecl]<void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_SubmitDeferFlush");
-            _jobSystem_GetDiagnosticBatchId = (delegate* unmanaged[Cdecl]<IntPtr, ulong>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_GetDiagnosticBatchId");
-            _jobSystem_RegisterCurrentBatchId = (delegate* unmanaged[Cdecl]<delegate* unmanaged[Cdecl]<ulong, void>, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_RegisterCurrentBatchId");
-            _jobSystem_RegisterNameResolver = (delegate* unmanaged[Cdecl]<delegate* unmanaged[Cdecl]<ulong, byte*, int, int>, delegate* unmanaged[Cdecl]<void>, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_RegisterNameResolver");
-            _jobSystem_RetainHandle = (delegate* unmanaged[Cdecl]<IntPtr, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_RetainHandle");
-            _jobSystem_IsCompleted = (delegate* unmanaged[Cdecl]<IntPtr, int>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_IsCompleted");
-            _jobSystem_ReleaseHandle = (delegate* unmanaged[Cdecl]<IntPtr, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_ReleaseHandle");
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_ReleaseHandles", out IntPtr releaseHandles))
-                _jobSystem_ReleaseHandles = (delegate* unmanaged[Cdecl]<IntPtr*, int, void>)releaseHandles;
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_GetCurrentBatchId", out IntPtr currentBatchId))
-                _jobSystem_GetCurrentBatchId = (delegate* unmanaged[Cdecl]<ulong>)currentBatchId;
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_RentJobContext", out IntPtr rentContext)
-                && NativeLibrary.TryGetExport(dllHandle, "JobSystem_ReturnJobContext", out IntPtr returnContext))
-            {
-                _jobSystem_RentJobContext = (delegate* unmanaged[Cdecl]<int, IntPtr>)rentContext;
-                _jobSystem_ReturnJobContext = (delegate* unmanaged[Cdecl]<IntPtr, int, void>)returnContext;
-                NativeLibrary.TryGetExport(dllHandle, "JobSystem_ReleaseJobContext", out _jobSystem_ReleaseJobContext);
-            }
-            _jobSystem_CombineDependencies = (delegate* unmanaged[Cdecl]<IntPtr*, int, IntPtr>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_CombineDependencies");
-            _jobSystem_GetStats = (delegate* unmanaged[Cdecl]<NativeJobSystemStats*, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_GetStats");
-            _jobSystem_GetStatsSize = (delegate* unmanaged[Cdecl]<uint>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_GetStatsSize");
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_GetStatsLayoutFingerprint", out IntPtr statsFingerprintPtr))
-                _jobSystem_GetStatsLayoutFingerprint = (delegate* unmanaged[Cdecl]<ulong>)statsFingerprintPtr;
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_GetLiveHandleCount", out IntPtr fnLiveHandleCount))
-                _jobSystem_GetLiveHandleCount = (delegate* unmanaged[Cdecl]<long>)fnLiveHandleCount;
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_GetWakePollCounters", out IntPtr fnWakePollCounters))
-                _jobSystem_GetWakePollCounters = (delegate* unmanaged[Cdecl]<ulong*, ulong*, void>)fnWakePollCounters;
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_GetClaimGeomCounters", out IntPtr fnClaimGeomCounters))
-                _jobSystem_GetClaimGeomCounters = (delegate* unmanaged[Cdecl]<ulong*, ulong*, ulong*, void>)fnClaimGeomCounters;
-            _jobSystem_ResetStats = (delegate* unmanaged[Cdecl]<void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_ResetStats");
-            _jobSystem_SetTimingDiagnostics = (delegate* unmanaged[Cdecl]<int, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_SetTimingDiagnostics");
-            _jobSystem_SetMainThreadAssist = (delegate* unmanaged[Cdecl]<int, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_SetMainThreadAssist");
-            _jobSystem_SetWorkerAffinity = (delegate* unmanaged[Cdecl]<int, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_SetWorkerAffinity");
-            _jobSystem_LaunchGUI = (delegate* unmanaged[Cdecl]<void>)
-                NativeLibrary.GetExport(dllHandle, "JobDebuggerGUI_Launch");
-            _jobSystem_RecordDirectCall = (delegate* unmanaged[Cdecl]<byte*, uint, void>)
-                NativeLibrary.GetExport(dllHandle, "JobSystem_RecordDirectCall");
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_BeginDirectCall", out IntPtr fnBeginDirectCall))
-                _jobSystem_BeginDirectCall = (delegate* unmanaged[Cdecl]<byte*, uint, ulong>)fnBeginDirectCall;
-            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_EndDirectCall", out IntPtr fnEndDirectCall))
-                _jobSystem_EndDirectCall = (delegate* unmanaged[Cdecl]<ulong, void>)fnEndDirectCall;
-
-            _profiler_SetEnabled = (delegate* unmanaged[Cdecl]<int, void>)
-                NativeLibrary.GetExport(dllHandle, "JobProfiler_SetEnabled");
-            _profiler_IsEnabled = (delegate* unmanaged[Cdecl]<int>)
-                NativeLibrary.GetExport(dllHandle, "JobProfiler_IsEnabled");
-            _profiler_ReadAll = (delegate* unmanaged[Cdecl]<ProfilerEntry*, int, int>)
-                NativeLibrary.GetExport(dllHandle, "JobProfiler_ReadAll");
-            _profiler_Clear = (delegate* unmanaged[Cdecl]<void>)
-                NativeLibrary.GetExport(dllHandle, "JobProfiler_Clear");
-            _trace_SetEnabled = (delegate* unmanaged[Cdecl]<int, void>)
-                NativeLibrary.GetExport(dllHandle, "Trace_SetEnabled");
-            _trace_IsEnabled = (delegate* unmanaged[Cdecl]<int>)
-                NativeLibrary.GetExport(dllHandle, "Trace_IsEnabled");
-            _trace_ReadAll = (delegate* unmanaged[Cdecl]<NativeTraceEvent*, int, int>)
-                NativeLibrary.GetExport(dllHandle, "Trace_ReadAll");
-            _trace_DroppedEvents = (delegate* unmanaged[Cdecl]<ulong>)
-                NativeLibrary.GetExport(dllHandle, "Trace_DroppedEvents");
-            _trace_Clear = (delegate* unmanaged[Cdecl]<void>)
-                NativeLibrary.GetExport(dllHandle, "Trace_Clear");
-
-            AppDomain.CurrentDomain.ProcessExit += static (_, _) => SafeShutdown();
-            AppDomain.CurrentDomain.DomainUnload += static (_, _) => SafeShutdown();
-        }
-
-        /// <summary>
-        /// 只 Load、不提交（重载用：先在候选句柄上做布局判定）。
-        /// 打印实际绑定的路径/大小/sha —— 加载器按基名匹配，且 NativeDll 与 NativeTranspiled 必须成对，
-        /// 所以"绑到哪一份"要可观测。
-        /// </summary>
-        private static IntPtr LoadNativeTranspiledModule(string path)
-        {
-            IntPtr handle = NativeLibrary.Load(path);
-            if (!NativeLibrary.TryGetExport(handle, "NativeTranspiled_GetAbiVersion", out var abi)
-                || ((delegate* unmanaged[Cdecl]<uint>)abi)() != ExpectedNativeTranspiledAbiVersion)
-            {
-                NativeLibrary.Free(handle);
-                throw new InvalidOperationException("NativeTranspiled ABI mismatch; rebuild the generated native kernels.");
-            }
-            string size = "n/a", sha = "n/a";
-            try { if (File.Exists(path)) { size = new FileInfo(path).Length.ToString(); sha = ShortHash(FileSha256(path)); } } catch { }
-            Console.Error.WriteLine($"[NativeJobScheduler] NativeTranspiled self-proof: path={path} size={size} sha256={sha}");
-            return handle;
-        }
-
-        private static void BindNativeTranspiled(string path)
-            => _nativeTranspiledDll = LoadNativeTranspiledModule(path);
-
-        private static void TryLoadNativeTranspiled(string nativeDllPath)
-        {
-            const string generatedDllName = "NativeTranspiled.dll";
-            try
-            {
-                NativeLibrary.SetDllImportResolver(typeof(NativeJobCore).Assembly, (libName, assembly, searchPath) =>
-                {
-                    if (!string.Equals(libName, "NativeTranspiled", StringComparison.OrdinalIgnoreCase))
-                        return IntPtr.Zero;
-                    string[] searchDirs =
-                    {
-                        !string.IsNullOrEmpty(nativeDllPath) ? Path.GetDirectoryName(nativeDllPath) : null,
-                        AppContext.BaseDirectory,
-                    };
-                    foreach (var dir in searchDirs)
-                    {
-                        if (string.IsNullOrEmpty(dir)) continue;
-                        string candidate = Path.Combine(dir, generatedDllName);
-                        if (File.Exists(candidate))
-                        {
-                            BindNativeTranspiled(candidate);
-                            return _nativeTranspiledDll;
-                        }
-                    }
-                    return IntPtr.Zero;
-                });
-
-                if (!string.IsNullOrEmpty(nativeDllPath))
-                {
-                    string dir = Path.GetDirectoryName(nativeDllPath);
-                    string candidate = Path.Combine(dir ?? string.Empty, generatedDllName);
-                    if (File.Exists(candidate))
-                    {
-                        BindNativeTranspiled(candidate);
-                        return;
-                    }
-                }
-                try { BindNativeTranspiled(generatedDllName); }
-                catch { }
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"[NativeJobScheduler] Warning: could not load {generatedDllName}: {ex.Message}");
-            }
-        }
-
-        // 包装函数
-        private static bool IsNativeLoaded => _nativeDll != IntPtr.Zero && _jobSystem_Initialize != null;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void EnsureNativeLoaded()
-        {
-            if (!IsNativeLoaded)
-                ThrowNativeNotLoaded();
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private static void ThrowNativeNotLoaded()
-        {
-            throw new InvalidOperationException("NativeDll.dll is not loaded. Ensure NativeDll.dll is copied next to the executable or Godot output directory.");
-        }
-
-        internal static int JobSystem_Initialize(int numThreads)
-        {
-            EnsureNativeLoaded();
-            return _jobSystem_Initialize(numThreads);
-        }
-
-        internal static bool SupportsScheduleBatch => _jobSystem_ScheduleBatch != null;
-
-        internal static void JobSystem_Shutdown()
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_Shutdown == null) return;
-            _jobSystem_Shutdown();
-        }
-
-        internal static void JobSystem_PrewakeWorkers()
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_PrewakeWorkers == null) return;
-            _jobSystem_PrewakeWorkers();
-        }
-
-        internal static void JobSystem_ConfigureTilesPerWorker(int tilesPerWorker)
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_ConfigureTilesPerWorker == null) return;
-            _jobSystem_ConfigureTilesPerWorker(tilesPerWorker);
-        }
-
-        internal static void JobSystem_ConfigureGuided(int enabled, int k, int floor)
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_ConfigureGuided == null) return;
-            _jobSystem_ConfigureGuided(enabled, k, floor);
-        }
-
-        internal static void JobSystem_SetJobCostCacheEnabled(int enabled)
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_SetJobCostCacheEnabled == null) return;
-            _jobSystem_SetJobCostCacheEnabled(enabled);
-        }
-
-        /// <summary>
-        /// 把 `ENTJOY_JOB_BATCH_BY_NAME` 里按 job 名登记的批表槽位绑定到该 job 实际派发
-        /// 用的函数指针（名字 = 托管类型名 ⇒ 与 C++ 符号命名规则/命名空间无关）。
-        /// </summary>
-        /// <returns>1 = 名字在表里（已绑定）；0 = 表里没有该名字，或该导出不存在。</returns>
-        internal static unsafe int JobSystem_BindBatchName(string jobName, IntPtr funcPtr)
-        {
-            if (string.IsNullOrEmpty(jobName) || funcPtr == IntPtr.Zero) return 0;
-            EnsureNativeLoaded();
-            if (_nativeDll == IntPtr.Zero || _jobSystem_BindBatchName == null) return 0;
-            // UTF-8 编码到栈上（无堆分配）。C# 标识符可以是任意 Unicode ⇒ 必须按 UTF-8 编码成字节，
-            // 与 env 里的字节做比较；只搬 ASCII 会在非 ASCII 名上悄悄搬错名字。
-            // 上界：一个 UTF-16 码元最多编成 3 字节 ⇒ `Length <= 42` 保证放得下 127 字节 + NUL。
-            const int kMaxName = 128;
-            if (jobName.Length > (kMaxName - 1) / 3) return 0;
-            byte* buf = stackalloc byte[kMaxName];
-            int n;
-            fixed (char* pName = jobName)
-            {
-                n = System.Text.Encoding.UTF8.GetBytes(pName, jobName.Length, buf, kMaxName - 1);
-            }
-            buf[n] = 0;
-            return _jobSystem_BindBatchName(buf, funcPtr);
-        }
-
-        internal static int JobSystem_GetWorkerCount()
-        {
-            EnsureNativeLoaded();
-            return _jobSystem_GetWorkerCount();
-        }
-
-        internal static void JobSystem_RegisterAllocator(int label, delegate* unmanaged[Cdecl]<int, void*> alloc, delegate* unmanaged[Cdecl]<void*, void> free)
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_RegisterAllocator == null) return;
-            _jobSystem_RegisterAllocator(label, alloc, free);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static IntPtr JobSystem_Schedule(IntPtr funcPtr, IntPtr context, IntPtr cleanupPtr, IntPtr dependency)
-        {
-            EnsureNativeLoaded();
-            return _jobSystem_Schedule(funcPtr, context, cleanupPtr, dependency);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static IntPtr JobSystem_ScheduleParallelForBatch(IntPtr funcPtr, IntPtr context, IntPtr cleanupPtr, int length, int batchSize, IntPtr dependency)
-        {
-            EnsureNativeLoaded();
-            return _jobSystem_ScheduleParallelForBatch(funcPtr, context, cleanupPtr, length, batchSize, dependency);
-        }
-
-        // 带调用点声明的认领几何的调度。
-        // 老 NativeDll 没有 `...BatchEx` 导出 ⇒ 退回旧导出（claim 被忽略 = 逐位不变），不打 WARN（能力探测）。
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static IntPtr JobSystem_ScheduleParallelForBatchEx(IntPtr funcPtr, IntPtr context, IntPtr cleanupPtr,
-            int length, int batchSize, int claimGeom, IntPtr dependency)
-        {
-            EnsureNativeLoaded();
-            if (_jobSystem_ScheduleParallelForBatchEx == null)
-                return _jobSystem_ScheduleParallelForBatch(funcPtr, context, cleanupPtr, length, batchSize, dependency);
-            return _jobSystem_ScheduleParallelForBatchEx(funcPtr, context, cleanupPtr, length, batchSize, claimGeom, dependency);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static IntPtr JobSystem_ScheduleFor(IntPtr funcPtr, IntPtr context, IntPtr cleanupPtr, int length, IntPtr dependency)
-        {
-            EnsureNativeLoaded();
-            return _jobSystem_ScheduleFor(funcPtr, context, cleanupPtr, length, dependency);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void JobSystem_Complete(IntPtr handle)
-        {
-            EnsureNativeLoaded();
-            _jobSystem_Complete(handle);
-        }
-
-        /// <summary>Complete + 读 diagnosticBatchId + 释放句柄引用（三合一，native 侧一次完成）。</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static ulong JobSystem_CompleteAndRelease(IntPtr handle)
-        {
-            EnsureNativeLoaded();
-            return _jobSystem_CompleteAndRelease(handle);
-        }
-
-        /// <summary>显式批：一次 P/Invoke 提交 count 个 job 描述符，句柄写回 outHandles（内部 defer+统一唤醒）。</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static unsafe int JobSystem_ScheduleBatch(NativeJobBatchDesc* descs, int count, IntPtr* outHandles)
-        {
-            EnsureNativeLoaded();
-            if (_jobSystem_ScheduleBatch == null)
-                throw new NotSupportedException("NativeDll does not export JobSystem_ScheduleBatch.");
-            return _jobSystem_ScheduleBatch(descs, count, outHandles);
-        }
-
-        /// <summary>隐式批（native 收集）开关：1=启用（Schedule* 透明挂 pending）；0=关闭并排空积压。</summary>
-        internal static void JobSystem_SetImplicitBatchEnabled(int enabled)
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_SetImplicitBatchEnabled == null) return;
-            _jobSystem_SetImplicitBatchEnabled(enabled);
-        }
-
-        /// <summary>隐式批 force point：提交全部 pending + 单次唤醒（帧末 EndFrame / Complete 自动触发）。</summary>
-        internal static void JobSystem_FlushPendingSubmits()
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_FlushPendingSubmits == null) return;
-            _jobSystem_FlushPendingSubmits();
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void JobSystem_SubmitDeferBump()
-        {
-            EnsureNativeLoaded();
-            _jobSystem_SubmitDeferBump();
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void JobSystem_SubmitDeferFlush()
-        {
-            EnsureNativeLoaded();
-            _jobSystem_SubmitDeferFlush();
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static ulong JobSystem_GetDiagnosticBatchId(IntPtr handle)
-        {
-            EnsureNativeLoaded();
-            return _jobSystem_GetDiagnosticBatchId(handle);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void JobSystem_RetainHandle(IntPtr handle)
-        {
-            EnsureNativeLoaded();
-            _jobSystem_RetainHandle(handle);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static int JobSystem_IsCompleted(IntPtr handle)
-        {
-            EnsureNativeLoaded();
-            return _jobSystem_IsCompleted(handle);
-        }
-
-        internal static void JobSystem_ReleaseHandle(IntPtr handle)
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_ReleaseHandle == null) return;
-            _jobSystem_ReleaseHandle(handle);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void JobSystem_ReleaseHandles(IntPtr* handles, int count)
-        {
-            if (_jobSystem_ReleaseHandles != null) _jobSystem_ReleaseHandles(handles, count);
-            else for (int i = 0; i < count; i++) JobSystem_ReleaseHandle(handles[i]);
-        }
-
-        internal static IntPtr JobSystem_CombineDependencies(IntPtr* handles, int count)
-        {
-            EnsureNativeLoaded();
-            return _jobSystem_CombineDependencies(handles, count);
-        }
-
-        internal static NativeJobSystemStats JobSystem_GetStats()
-        {
-            EnsureNativeLoaded();
-            NativeJobSystemStats stats = default;
-            _jobSystem_GetStats(&stats);
-            return stats;
-        }
-
-        /// <summary>存活句柄 state 数（诊断/测试）。老 NativeDll.dll 缺该导出时返回 false。</summary>
-        internal static bool TryGetLiveHandleStateCount(out long count)
-        {
-            count = 0;
-            if (_nativeDll == IntPtr.Zero || _jobSystem_GetLiveHandleCount == null) return false;
-            count = _jobSystem_GetLiveHandleCount();
-            return true;
-        }
-
-        /// <summary>N12 `ENTJOY_WAKE_POLL` 生效证据：提交侧 [跳过写唤醒字, 真的广播] 次数。
-        /// skips 必须远大于 wakes，否则"开关打开但无效"会被误读成"改动无效"。
-        /// 老 NativeDll.dll 缺该导出时返回 false。</summary>
-        internal static bool TryGetWakePollCounters(out ulong skips, out ulong wakes)
-        {
-            skips = 0; wakes = 0;
-            if (_nativeDll == IntPtr.Zero || _jobSystem_GetWakePollCounters == null) return false;
-            ulong s = 0, w = 0;
-            _jobSystem_GetWakePollCounters(&s, &w);
-            skips = s; wakes = w;
-            return true;
-        }
-
-        /// <summary>认领几何（`ClaimPolicy`）的生效证据：按声明值分桶的批数 [spread, adjacent, auto]。
-        /// 传了 <c>ClaimPolicy.Spread</c> 就必须看到 spread&gt;0 —— 否则说明调用点静默降级到了托管回调
-        /// （09）。老 NativeDll.dll 缺该导出时返回 false。</summary>
-        internal static bool TryGetClaimGeomCounters(out ulong spread, out ulong adjacent, out ulong autoDecl)
-        {
-            spread = 0; adjacent = 0; autoDecl = 0;
-            if (_nativeDll == IntPtr.Zero || _jobSystem_GetClaimGeomCounters == null) return false;
-            ulong sp = 0, ad = 0, au = 0;
-            _jobSystem_GetClaimGeomCounters(&sp, &ad, &au);
-            spread = sp; adjacent = ad; autoDecl = au;
-            return true;
-        }
-
-        /// <summary>布局防御：校验 C#/C++ 统计结构体字节数一致（防 GetStats 越界写）。
-        /// 新增统计字段时必须两处同步。</summary>
-        internal static void ValidateStatsLayout()
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_GetStatsSize == null) return;
-            uint nativeSize = _jobSystem_GetStatsSize();
-            int managedSize = System.Runtime.InteropServices.Marshal.SizeOf<NativeJobSystemStats>();
-            if (nativeSize != managedSize)
-            {
-                throw new InvalidOperationException(
-                    $"NativeJobSystemStats 布局不匹配：C++={nativeSize}B C#={managedSize}B。请同步 Exports.h 与 NativeJobScheduler.cs 字段。");
-            }
-            if (_jobSystem_GetStatsLayoutFingerprint != null)
-            {
-                ulong nativeFingerprint = _jobSystem_GetStatsLayoutFingerprint();
-                ulong managedFingerprint = ComputeStatsLayoutFingerprint();
-                if (nativeFingerprint != managedFingerprint)
-                    throw new InvalidOperationException(
-                        $"NativeJobSystemStats 布局指纹不匹配：C++=0x{nativeFingerprint:X16} C#=0x{managedFingerprint:X16}。字段名/顺序/大小必须与 Exports.h 的 JOB_STATS_FIELDS 一致。");
-            }
-        }
-
-        // 布局指纹用的 FNV-1a 常量：与 C++ Exports.h 的 kLayoutFnvBasis / kLayoutFnvPrime / kLayoutSalt 同值。
-        private const ulong LayoutFnvBasis = 1469598103934665603UL;
-        private const ulong LayoutFnvPrime = 1099511628211UL;
-        private const ulong LayoutSalt = 0x9e3779b97f4a7c15UL;
-
-        /// <summary>单个字段的指纹：名字（忽略大小写）+ 偏移 + 大小，与 C++ JobStatsFieldHash 同算法。</summary>
-        private static ulong JobStatsFieldHash(string name, ulong offset, ulong size)
-        {
-            ulong hash = LayoutFnvBasis;
-            foreach (char c in name)
-            {
-                hash ^= (byte)char.ToLowerInvariant(c);
-                hash *= LayoutFnvPrime;
-            }
-            hash = (hash ^ offset) * LayoutFnvPrime;
-            hash = (hash ^ size) * LayoutFnvPrime;
-            return hash;
-        }
-
-        /// <summary>整个结构体的指纹：字段指纹按加法合成，与反射枚举顺序无关。</summary>
-        private static ulong ComputeStatsLayoutFingerprint()
-        {
-            ulong sum = 0;
-            var type = typeof(NativeJobSystemStats);
-            foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.Instance))
-            {
-                sum += JobStatsFieldHash(
-                    field.Name,
-                    (ulong)Marshal.OffsetOf(type, field.Name),
-                    (ulong)Marshal.SizeOf(field.FieldType));
-            }
-            return sum + (LayoutSalt ^ (ulong)Marshal.SizeOf(type));
-        }
-        internal static void JobSystem_ResetStats()
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_ResetStats == null) return;
-            _jobSystem_ResetStats();
-        }
-        internal static void JobSystem_SetTimingDiagnostics(bool enabled)
-        {
-            EnsureNativeLoaded();
-            _jobSystem_SetTimingDiagnostics(enabled ? 1 : 0);
-        }
-        internal static void JobSystem_SetMainThreadAssist(bool enabled)
-        {
-            EnsureNativeLoaded();
-            _jobSystem_SetMainThreadAssist(enabled ? 1 : 0);
-        }
-        internal static void JobSystem_SetWorkerAffinity(bool enabled)
-        {
-            EnsureNativeLoaded();
-            _jobSystem_SetWorkerAffinity(enabled ? 1 : 0);
-        }
-
-        internal static void JobSystem_LaunchGUI()
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_LaunchGUI == null) return;
-            _jobSystem_LaunchGUI();
-        }
-
-        internal static void JobSystem_RecordDirectCall(byte* name, uint tiles)
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_RecordDirectCall == null) return;
-            _jobSystem_RecordDirectCall(name, tiles);
-        }
-
-        internal static ulong JobSystem_BeginDirectCall(byte* name, uint tiles)
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_BeginDirectCall == null) return 0;
-            return _jobSystem_BeginDirectCall(name, tiles);
-        }
-
-        internal static void JobSystem_EndDirectCall(ulong id)
-        {
-            if (_nativeDll == IntPtr.Zero || _jobSystem_EndDirectCall == null) return;
-            _jobSystem_EndDirectCall(id);
-        }
-
-        internal static void Profiler_SetEnabled(int enabled) => _profiler_SetEnabled(enabled);
-        internal static int Profiler_IsEnabled() => _profiler_IsEnabled();
-        internal static unsafe int Profiler_ReadAll(ProfilerEntry[] buffer, int maxCount)
-        {
-            if (buffer == null || buffer.Length == 0) return 0;
-            int count = Math.Min(maxCount, buffer.Length);
-            fixed (ProfilerEntry* ptr = buffer) return _profiler_ReadAll(ptr, count);
-        }
-        internal static void Profiler_Clear() => _profiler_Clear();
-
-        internal static void Trace_SetEnabled(bool enabled) => _trace_SetEnabled(enabled ? 1 : 0);
-        internal static bool Trace_IsEnabled() => _trace_IsEnabled() != 0;
-        internal static ulong Trace_DroppedEvents() => _trace_DroppedEvents();
-        internal static void Trace_Clear() => _trace_Clear();
-        internal static unsafe int Trace_ReadAll(NativeTraceEvent[] buffer, int maxCount)
-        {
-            if (buffer == null || buffer.Length == 0 || maxCount <= 0) return 0;
-            int count = Math.Min(maxCount, buffer.Length);
-            fixed (NativeTraceEvent* ptr = buffer) return _trace_ReadAll(ptr, count);
-        }
 
         // 当前批次由原生 TLS 保存；托管异常和调试路径按需读取。
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -1585,197 +556,48 @@ namespace EntJoy.JobSystem
         }
 
         // 辅助方法
-        // 泛型委托缓存：供跨程序集路径（EntJoy.ECS ChunkJobScheduler 等）使用；
-        // 本程序集热路径用静态泛型缓存（JobDelegateCacheFor 等），此处服务自定义委托类型参数。
-        internal static DelegateCache GetOrCreateDelegateCache<T, TDelegate>(Func<TDelegate> factory) where TDelegate : Delegate
-        {
-            return _delegateCache.GetOrAdd(typeof(T), _ => new DelegateCache(factory()));
-        }
-
-        // 委托缓存换代
-        // 这些缓存持有指向某个具体模块导出的 thunk，换 DLL 后会命中旧指针 ⇒ 换代：清字典 + 自增代次，
-        // 下游静态泛型缓存按代次惰性重建（闭泛型静态无法从外部枚举）。
-        private static int _delegateCacheGeneration;
-        internal static int DelegateCacheGeneration => Volatile.Read(ref _delegateCacheGeneration);
-
-        internal static void InvalidateDelegateCaches()
-        {
-            _delegateCache.Clear();
-            Interlocked.Increment(ref _delegateCacheGeneration);
-        }
-
-        // 静态泛型委托缓存：per (T) 静态字段 + 代次校验（换代后惰性重建）。
-        // 并发换代时可能重复重建（最后写入者胜出，各实例都有效），代价只在换代瞬间。
-        internal static class JobDelegateCacheFor<T> where T : struct, IJob
-        {
-            private static DelegateCache _cache;
-            private static int _gen = -1;
-            public static DelegateCache Cache
-            {
-                get
-                {
-                    int g = DelegateCacheGeneration;
-                    if (_gen != g) { _cache = new(CreateJobCallback<T>()); _gen = g; }
-                    return _cache;
-                }
-            }
-        }
-
-        internal static class ForDelegateCacheFor<T> where T : struct, IJobFor
-        {
-            private static DelegateCache _cache;
-            private static int _gen = -1;
-            public static DelegateCache Cache
-            {
-                get
-                {
-                    int g = DelegateCacheGeneration;
-                    if (_gen != g) { _cache = new(CreateForCallback<T>()); _gen = g; }
-                    return _cache;
-                }
-            }
-        }
-
-        internal static class ParallelForBatchDelegateCacheFor<T> where T : struct, IJobParallelForBatch
-        {
-            private static DelegateCache _cache;
-            private static int _gen = -1;
-            public static DelegateCache Cache
-            {
-                get
-                {
-                    int g = DelegateCacheGeneration;
-                    if (_gen != g) { _cache = new(CreateParallelForBatchCallback<T>()); _gen = g; }
-                    return _cache;
-                }
-            }
-        }
-
-        /// <summary>
-        /// 自动批处理回调（per 泛型 T 缓存一次） + 代次校验：T 实现 IJobParallelForBatch 时用批回调
-        /// （一次 Execute(start,count)），否则逐元素 Execute(i)，减轻轻任务调度开销。
-        /// </summary>
-        private static class AutoParallelForCallback<T>
-            where T : struct, IJobParallelFor
-        {
-            private static DelegateCache _cache;
-            private static int _gen = -1;
-
-            public static DelegateCache GetCache()
-            {
-                int g = DelegateCacheGeneration;
-                if (_gen != g) { _cache = new(CreateParallelForIndexCallback<T>()); _gen = g; }
-                return _cache;
-            }
-        }
-
-        internal static DelegateCache GetAutoParallelForCache<T>() where T : struct, IJobParallelFor
-            => AutoParallelForCallback<T>.GetCache();
-
-        // 按 batchId 归集的 Job 异常。Complete(h) 只抛本 batch 的异常；batch 0 为未归属异常。
-        private static readonly object _exceptionLock = new();
-        private static Dictionary<ulong, List<ExceptionDispatchInfo>> _recordedJobExceptions = new();
-        private const int MaxRecordedJobExceptionsPerBatch = 16;
-        private static int _droppedJobExceptionCount;
-        // 快速门控：>0 表示有待取异常，避免每次 Complete 都 lock+查字典（异常是罕见路径）。
-        private static int _pendingJobExceptionCount;
-
-        /// <summary>
-        /// 是否有待取的 Job 异常（罕见路径）。Complete 用它门控一次 `JobSystem_GetDiagnosticBatchId`
-        /// 的 P/Invoke：计数器为 0 时该 batch 不可能有已记录异常（记录必先自增），
-        /// 与 <see cref="ThrowRecordedJobExceptions"/> 的首行判断完全等价。
-        /// </summary>
-        internal static bool HasPendingJobExceptions => Volatile.Read(ref _pendingJobExceptionCount) != 0;
-
-        internal static void RecordJobException(ulong batchId, Exception exception)
-        {
-            lock (_exceptionLock)
-            {
-                if (!_recordedJobExceptions.TryGetValue(batchId, out var list))
-                {
-                    list = new List<ExceptionDispatchInfo>();
-                    _recordedJobExceptions[batchId] = list;
-                }
-                if (list.Count >= MaxRecordedJobExceptionsPerBatch)
-                {
-                    _droppedJobExceptionCount++;
-                    return;
-                }
-                list.Add(ExceptionDispatchInfo.Capture(exception));
-                Interlocked.Increment(ref _pendingJobExceptionCount);
-            }
-        }
-
-        private static void ThrowAll(List<ExceptionDispatchInfo> captured)
-        {
-            if (captured.Count == 0) return;
-            if (captured.Count == 1)
-            {
-                ExceptionDispatchInfo.Capture(captured[0].SourceException).Throw();
-            }
-
-            var exceptions = new List<Exception>(captured.Count);
-            foreach (var ei in captured)
-                exceptions.Add(ei.SourceException);
-            throw new AggregateException("One or more scheduled C# jobs failed.", exceptions);
-        }
-
-        /// <summary>抛出所有已记录的 Job 异常（跨所有 batch，含未归属的 batch 0）。</summary>
-        internal static void FlushRecordedExceptions()
-        {
-            if (Volatile.Read(ref _pendingJobExceptionCount) == 0) return;
-            List<ExceptionDispatchInfo> all = new();
-            int dropped;
-            lock (_exceptionLock)
-            {
-                foreach (var list in _recordedJobExceptions.Values)
-                    all.AddRange(list);
-                _recordedJobExceptions.Clear();
-                Interlocked.Exchange(ref _pendingJobExceptionCount, 0);
-                dropped = _droppedJobExceptionCount;
-                _droppedJobExceptionCount = 0;
-            }
-            if (dropped > 0)
-                Console.Error.WriteLine($"[JobSystem] {dropped} job exceptions dropped (per-batch cap {MaxRecordedJobExceptionsPerBatch}).");
-            ThrowAll(all);
-        }
-
-        internal static void ThrowRecordedJobExceptions(ulong batchId)
-        {
-            if (Volatile.Read(ref _pendingJobExceptionCount) == 0) return;
-            List<ExceptionDispatchInfo> captured;
-            int dropped;
-            lock (_exceptionLock)
-            {
-                if (!_recordedJobExceptions.TryGetValue(batchId, out captured))
-                {
-                    // 本 batch 无异常；仅当字典已清空时才关闭门控（其他 batch 的异常仍在等待被取走）
-                    if (_recordedJobExceptions.Count == 0)
-                        Interlocked.Exchange(ref _pendingJobExceptionCount, 0);
-                    return;
-                }
-                _recordedJobExceptions.Remove(batchId);
-                if (_recordedJobExceptions.Count == 0)
-                    Interlocked.Exchange(ref _pendingJobExceptionCount, 0);
-                dropped = _droppedJobExceptionCount;
-                _droppedJobExceptionCount = 0;
-            }
-            if (dropped > 0)
-                Console.Error.WriteLine($"[JobSystem] {dropped} job exceptions dropped (per-batch cap {MaxRecordedJobExceptionsPerBatch}).");
-            ThrowAll(captured);
-        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool JobHasManagedReferences<T>() where T : struct
             => RuntimeHelpers.IsReferenceOrContainsReferences<T>();
 
-        private sealed class ManagedJobBox<T> where T : struct
+        // 含托管引用的作业必须装箱才能跨原生执行存活；装箱体按 T 复用，
+        // 否则每次 Schedule 都新分配一个（稳态分配契约要求零）。
+        private interface IManagedJobBox
+        {
+            void ReturnToPool();
+        }
+
+        private sealed class ManagedJobBox<T> : IManagedJobBox where T : struct
         {
             public T Job;
 
             public ManagedJobBox(T job)
             {
                 Job = job;
+            }
+
+            public void ReturnToPool() => ManagedJobBoxPool<T>.Return(this);
+        }
+
+        private static class ManagedJobBoxPool<T> where T : struct
+        {
+            private static readonly object Gate = new();
+            private static readonly Stack<ManagedJobBox<T>> Free = new();
+
+            public static ManagedJobBox<T> Rent(ref T job)
+            {
+                ManagedJobBox<T> box = null;
+                lock (Gate) { if (Free.Count > 0) box = Free.Pop(); }
+                if (box == null) box = new ManagedJobBox<T>(job);
+                else box.Job = job;
+                return box;
+            }
+
+            public static void Return(ManagedJobBox<T> box)
+            {
+                box.Job = default;      // 断开引用：池不能长期持有用户对象
+                lock (Gate) { Free.Push(box); }
             }
         }
 
@@ -1800,7 +622,7 @@ namespace EntJoy.JobSystem
 
         internal static IntPtr AllocManagedContext<T>(ref T job) where T : struct
         {
-            var handle = GCHandle.Alloc(new ManagedJobBox<T>(job), GCHandleType.Normal);
+            var handle = GCHandle.Alloc(ManagedJobBoxPool<T>.Rent(ref job), GCHandleType.Normal);
             return GCHandle.ToIntPtr(handle);
         }
 
@@ -1813,7 +635,12 @@ namespace EntJoy.JobSystem
             SafetyHandleManager.ReleaseWritesForContext(ctx);
             SafetyHandleManager.ReleaseReadsForContext(ctx);
             var handle = GCHandle.FromIntPtr(ctx);
-            if (handle.IsAllocated) handle.Free();
+            if (handle.IsAllocated)
+            {
+                // 先归还装箱体再释放 GCHandle：Free 之后 Target 不可再访问。
+                if (handle.Target is IManagedJobBox pooled) pooled.ReturnToPool();
+                handle.Free();
+            }
         }
 
         internal unsafe static IntPtr AllocContext<T>(ref T job) where T : struct
@@ -1995,9 +822,9 @@ namespace EntJoy.JobSystem
             if (_jobSystem_ScheduleCopiedContext == null)
                 return ScheduleRaw(funcPtr, RentCopiedContext(source, bytes), PooledJobContextCleanupPtr, dependsOn);
             IntPtr handle;
-            using (var dependencyLease = new RetainedNativeDependency(dependsOn))
+            using (var dependencyLease = RetainedNativeDependency.RequireForSchedule(dependsOn))
                 CheckCopiedSchedule(_jobSystem_ScheduleCopiedContext(funcPtr, source, bytes, dependencyLease.Handle, &handle));
-            return NativeHandleStorage.CreateDependent(handle, dependsOn);
+            return NativeHandleStorage.CreateDependent(RequireScheduledHandle(handle), dependsOn);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -2010,10 +837,10 @@ namespace EntJoy.JobSystem
                     length, batchSize, dependsOn, claim, indexedRanges);
             long t0 = CSharpPhaseDiag.Sampling("parfor.pinvoke") ? CSharpPhaseDiag.Now() : 0;
             IntPtr handle;
-            using (var dependencyLease = new RetainedNativeDependency(dependsOn))
+            using (var dependencyLease = RetainedNativeDependency.RequireForSchedule(dependsOn))
                 CheckCopiedSchedule(_jobSystem_ScheduleParallelForCopiedContext(funcPtr, source, bytes, length, batchSize,
                     (int)claim, indexedRanges ? 1 : 0, dependencyLease.Handle, &handle));
-            var result = NativeHandleStorage.CreateDependent(handle, dependsOn);
+            var result = NativeHandleStorage.CreateDependent(RequireScheduledHandle(handle), dependsOn);
             if (t0 != 0) CSharpPhaseDiag.Add("parfor.pinvoke", CSharpPhaseDiag.Us(t0, CSharpPhaseDiag.Now()));
             return result;
         }
@@ -2032,25 +859,53 @@ namespace EntJoy.JobSystem
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        /// <summary>取走原生侧记录的最后一条失败原因；通道不存在或为空时返回 null。</summary>
+        private static unsafe string TakeNativeScheduleError()
+        {
+            if (_nativeDll == IntPtr.Zero || _jobSystem_TakeLastError == null) return null;
+            const int kCapacity = 512;
+            byte* buffer = stackalloc byte[kCapacity];
+            int n = _jobSystem_TakeLastError(buffer, kCapacity);
+            return n > 0 ? System.Text.Encoding.UTF8.GetString(buffer, n) : null;
+        }
+
         private static void CheckCopiedSchedule(int status)
         {
             if (status == 0) return;
-            if (status == 2) throw new OutOfMemoryException("Native job context allocation failed.");
-            if (status == 1) throw new ArgumentException("Invalid native job context source, size or output.");
-            throw new InvalidOperationException("Native copied-context job submission failed.");
+            string reason = TakeNativeScheduleError();
+            string suffix = reason != null ? " Native: " + reason : string.Empty;
+            if (status == 2) throw new OutOfMemoryException("Native job context allocation failed." + suffix);
+            if (status == 1) throw new ArgumentException("Invalid native job context source, size or output." + suffix);
+            throw new InvalidOperationException("Native copied-context job submission failed." + suffix);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        /// <summary>
+        /// 调度返回空句柄只可能来自原生侧拒绝/异常（关停期走的是"已完成句柄"，不是 0）。
+        /// 直接返回 default 会让调用方拿到 IsCompleted==true 的假句柄 ⇒ 作业从未执行却无人知晓。
+        /// </summary>
+        private static IntPtr RequireScheduledHandle(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero)
+            {
+                string reason = TakeNativeScheduleError();
+                throw new InvalidOperationException(
+                    "Native job scheduling returned a null handle; the job was not submitted."
+                    + (reason != null ? " Native: " + reason : string.Empty));
+            }
+            return handle;
+        }
+
         internal static NativeJobHandle ScheduleRaw(IntPtr funcPtr, IntPtr contextPtr, IntPtr cleanupPtr, NativeJobHandle? dependsOn = null)
         {
             IntPtr handle;
             try
             {
-                using var dependencyLease = new RetainedNativeDependency(dependsOn);
+                using var dependencyLease = RetainedNativeDependency.RequireForSchedule(dependsOn);
                 handle = JobSystem_Schedule(funcPtr, contextPtr, cleanupPtr, dependencyLease.Handle);
             }
             catch { CleanupUnsubmittedContext(contextPtr, cleanupPtr); throw; }
-            return NativeHandleStorage.CreateDependent(handle, dependsOn);
+            return NativeHandleStorage.CreateDependent(RequireScheduledHandle(handle), dependsOn);
         }
 
         internal static NativeJobHandle ScheduleForRaw(IntPtr funcPtr, IntPtr contextPtr, IntPtr cleanupPtr, int length, NativeJobHandle? dependsOn = null)
@@ -2058,11 +913,11 @@ namespace EntJoy.JobSystem
             IntPtr handle;
             try
             {
-                using var dependencyLease = new RetainedNativeDependency(dependsOn);
+                using var dependencyLease = RetainedNativeDependency.RequireForSchedule(dependsOn);
                 handle = JobSystem_ScheduleFor(funcPtr, contextPtr, cleanupPtr, length, dependencyLease.Handle);
             }
             catch { CleanupUnsubmittedContext(contextPtr, cleanupPtr); throw; }
-            return NativeHandleStorage.CreateDependent(handle, dependsOn);
+            return NativeHandleStorage.CreateDependent(RequireScheduledHandle(handle), dependsOn);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -2072,7 +927,7 @@ namespace EntJoy.JobSystem
             IntPtr handle;
             try
             {
-                using var dependencyLease = new RetainedNativeDependency(dependsOn);
+                using var dependencyLease = RetainedNativeDependency.RequireForSchedule(dependsOn);
                 handle = indexedRanges && _jobSystem_ScheduleParallelForRange != null
                     ? _jobSystem_ScheduleParallelForRange(funcPtr, contextPtr, cleanupPtr, length, batchSize, (int)claim, dependencyLease.Handle)
                     : (claim == ClaimPolicy.Auto)
@@ -2080,7 +935,7 @@ namespace EntJoy.JobSystem
                     : JobSystem_ScheduleParallelForBatchEx(funcPtr, contextPtr, cleanupPtr, length, batchSize, (int)claim, dependencyLease.Handle);
             }
             catch { CleanupUnsubmittedContext(contextPtr, cleanupPtr); throw; }
-            var ret = NativeHandleStorage.CreateDependent(handle, dependsOn);
+            var ret = NativeHandleStorage.CreateDependent(RequireScheduledHandle(handle), dependsOn);
             if (t0 != 0) CSharpPhaseDiag.Add("parfor.pinvoke", CSharpPhaseDiag.Us(t0, CSharpPhaseDiag.Now()));
             return ret;
         }
@@ -2096,6 +951,11 @@ namespace EntJoy.JobSystem
         {
             public readonly IntPtr Handle;
 
+            /// <summary>
+            /// 可空依赖的取引用：句柄已失效（被 Complete/Release 消费）时降级成"无依赖"。
+            /// 只有"等它/查它"的语义允许降级（Complete/IsCompleted：槽位已被释放 ⇒ 该作业已完成过）；
+            /// 调度路径一律走 <see cref="RequireForSchedule"/>，否则依赖会被静默丢弃、下游提前开跑。
+            /// </summary>
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public RetainedNativeDependency(NativeJobHandle? dependency)
             {
@@ -2103,10 +963,28 @@ namespace EntJoy.JobSystem
                     ? dependency.Value.RetainForUse() : IntPtr.Zero;
             }
 
+            /// <summary>
+            /// 调度路径取依赖引用：有依赖却拿不到引用（已被 Complete/Release 消费）必须显式失败。
+            /// 降级成"无依赖"会让下游作业越过依赖提前执行，顺序保证消失且调用方看不出任何异常。
+            /// </summary>
+            public static RetainedNativeDependency RequireForSchedule(NativeJobHandle? dependency)
+            {
+                var lease = new RetainedNativeDependency(dependency);
+                if (lease.Handle == IntPtr.Zero && dependency.HasValue && dependency.Value.Slot != IntPtr.Zero)
+                    throw new InvalidOperationException(
+                        "The dependsOn handle is no longer valid; it was already completed or released.");
+                return lease;
+            }
+
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public RetainedNativeDependency(NativeJobHandle dependency)
             {
                 Handle = dependency.RetainForUse();
+                // 句柄失效（已被 Complete/Release/依赖方消费）时静默降级成"无依赖"，
+                // 会让下游作业提前开跑、顺序保证消失，且调用方看不出任何异常。
+                if (Handle == IntPtr.Zero && dependency.Slot != IntPtr.Zero)
+                    throw new InvalidOperationException(
+                        "The dependsOn handle is no longer valid; it was already completed or released.");
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]

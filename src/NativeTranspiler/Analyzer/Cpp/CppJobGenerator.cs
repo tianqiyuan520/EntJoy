@@ -58,7 +58,6 @@ namespace NativeTranspiler.Analyzer
         public static string GenerateJobImplementation(INamedTypeSymbol jobStruct, Compilation compilation)
         {
             var sb = new StringBuilder();
-            var baseFuncName = GetCppJobFunctionName(jobStruct);
             var attrSymbol = compilation.GetTypeByMetadataName("NativeTranspiler.NativeTranspileAttribute");
             bool useFastMath = AttributeHelper.HasFastCppMathLib(jobStruct, attrSymbol);
             var autoSIMD = AttributeHelper.GetAutoSIMD(jobStruct, attrSymbol);
@@ -123,15 +122,27 @@ namespace NativeTranspiler.Analyzer
 
                 if (boolFields.Count > 0)
                 {
-                    // 生成所有 2^n 个 bool 组合变体
+                    // 上下文镜像结构体只发一次（文件作用域），各变体共用：省掉 2^n 份重复的成员声明与 static_assert。
+                    var ctxSlots = BuildFieldLayout(jobStruct);
+                    if (ctxSlots.Count > 0)
+                        AppendContextStruct("__Ctx_" + SymbolHelper.Sanitize(jobStruct.Name), ctxSlots, sb, atFileScope: true);
+                    // 函数体只发一次（首次迭代），其余变体只发实例化包装
+                    bool bodyEmitted = false;
                     foreach (var (_, values) in BoolVariants.Enumerate(boolFields.Count))
                     {
-                        GenerateBatchFunction(jobStruct, semanticModel, methodSyntax, sb, useFastMath, autoSIMD, simdMathPrecision, isRangeJob, boolFields, values);
+                        var variant = new BoolVariant(boolFields, values);
+                        if (!bodyEmitted)
+                        {
+                            GenerateBatchFunction(jobStruct, semanticModel, methodSyntax, sb, new NumericSettings(useFastMath, autoSIMD, simdMathPrecision), isRangeJob, variant, hoistedContext: ctxSlots.Count > 0, emitBoolImpl: true);
+                            bodyEmitted = true;
+                        }
+                        GenerateBatchFunction(jobStruct, semanticModel, methodSyntax, sb, new NumericSettings(useFastMath, autoSIMD, simdMathPrecision), isRangeJob, variant, hoistedContext: ctxSlots.Count > 0, emitBoolImpl: false);
                     }
+                    sb.AppendLine();
                 }
                 else
                 {
-                    GenerateBatchFunction(jobStruct, semanticModel, methodSyntax, sb, useFastMath, autoSIMD, simdMathPrecision, isRangeJob);
+                    GenerateBatchFunction(jobStruct, semanticModel, methodSyntax, sb, new NumericSettings(useFastMath, autoSIMD, simdMathPrecision), isRangeJob);
                 }
             }
             else

@@ -9,7 +9,7 @@
   <!-- 仓库内：任务程序集需先构建 -->
   <Target Name="EntJoyBuildNativeTranspilerTasks" BeforeTargets="EntJoyCompileNative"
           Condition="'$(EntJoyConsumeMode)' == 'Source'"
-          Inputs="$(_EntJoyTasksProject);$(EntJoyRepoRoot)src\NativeTranspiler.Tasks\NativeCompileTask.cs"
+          Inputs="$(_EntJoyTasksProject);$(EntJoyRepoRoot)src\NativeTranspiler.Tasks\**\*.cs"
           Outputs="$(_EntJoyTasksAssembly)">
     <MSBuild Projects="$(_EntJoyTasksProject)" Targets="Build" Properties="Configuration=$(Configuration)" />
   </Target>

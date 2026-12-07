@@ -131,7 +131,7 @@
       <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
       <EnableVectorLength>VectorLength512</EnableVectorLength>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir)thirdParty\imgui;$(ProjectDir)thirdParty\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)api;$(ProjectDir)scheduler;$(ProjectDir)jobsystem;$(ProjectDir)ecs;$(ProjectDir)simd;$(ProjectDir)include;$(ProjectDir)runtime;$(ProjectDir)debug;$(ProjectDir)thirdParty\imgui;$(ProjectDir)thirdParty\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -157,7 +157,7 @@
       <EnableVectorLength>VectorLength512</EnableVectorLength>
       <FloatingPointModel>Fast</FloatingPointModel>
       <OpenMPSupport>true</OpenMPSupport>
-      <AdditionalIncludeDirectories>$(ProjectDir)thirdParty\imgui;$(ProjectDir)thirdParty\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)api;$(ProjectDir)scheduler;$(ProjectDir)jobsystem;$(ProjectDir)ecs;$(ProjectDir)simd;$(ProjectDir)include;$(ProjectDir)runtime;$(ProjectDir)debug;$(ProjectDir)thirdParty\imgui;$(ProjectDir)thirdParty\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -167,21 +167,21 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClInclude Include="ChunkJobData.h" />
+    <ClInclude Include="ecs\ChunkJobData.h" />
     <ClInclude Include="ChunkNativeArray.h" />
-    <ClInclude Include="Exports.h" />
-    <ClInclude Include="JobDebuggerGUI.h" />
-    <ClInclude Include="JobProfiler.h" />
-    <ClInclude Include="JobSystem.h" />
-    <ClInclude Include="JobSystemInternal.h" />
-    <ClInclude Include="Native.h" />
-    <ClInclude Include="NativeContainers.h" />
-    <ClInclude Include="NativeMath.h" />
-    <ClInclude Include="NativeSIMD.h" />
-        <ClInclude Include="ChaseLevScheduler.h" />
-    <ClInclude Include="SparseTileDeque.h" />
-    <ClInclude Include="EntityBatchData.h" />
-    <ClInclude Include="SimdValue.h" />
+    <ClInclude Include="api\Exports.h" />
+    <ClInclude Include="debug\JobDebuggerGUI.h" />
+    <ClInclude Include="jobsystem\JobProfiler.h" />
+    <ClInclude Include="jobsystem\JobSystem.h" />
+    <ClInclude Include="jobsystem\JobSystemInternal.h" />
+    <ClInclude Include="api\Native.h" />
+    <ClInclude Include="include\NativeContainers.h" />
+    <ClInclude Include="simd\NativeMath.h" />
+    <ClInclude Include="simd\NativeSIMD.h" />
+        <ClInclude Include="scheduler\ChaseLevScheduler.h" />
+    <ClInclude Include="scheduler\SparseTileDeque.h" />
+    <ClInclude Include="ecs\EntityBatchData.h" />
+    <ClInclude Include="simd\SimdValue.h" />
     <ClInclude Include="thirdParty\imgui\imgui.h" />
     <ClInclude Include="thirdParty\imgui\imgui_internal.h" />
     <ClInclude Include="thirdParty\imgui\imconfig.h" />
@@ -189,16 +189,17 @@
     <ClInclude Include="thirdParty\imgui\backends\imgui_impl_dx11.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="Exports.cpp" />
-    <ClCompile Include="JobDebuggerGUI.cpp" />
-    <ClCompile Include="JobProfiler.cpp" />
-    <ClCompile Include="JobSystem.cpp" />
-    <ClCompile Include="JobSystem_State.cpp" />
-    <ClCompile Include="JobSystem_Tiles.cpp" />
-    <ClCompile Include="JobSystem_Scheduler.cpp" />
-    <ClCompile Include="Native.cpp" />
-        <ClCompile Include="ChaseLevScheduler.cpp" />
-    <ClCompile Include="tasksys.cpp" />
+    <ClCompile Include="api\Exports.cpp" />
+    <ClCompile Include="debug\JobDebuggerGUI.cpp" />
+    <ClCompile Include="jobsystem\JobProfiler.cpp" />
+    <ClCompile Include="jobsystem\JobSystem.cpp" />
+    <ClCompile Include="jobsystem\JobSystem_State.cpp" />
+    <ClCompile Include="jobsystem\JobSystem_Tiles.cpp" />
+    <ClCompile Include="jobsystem\JobSystem_Scheduler.cpp" />
+    <ClCompile Include="jobsystem\JobSystem_Error.cpp" />
+    <ClCompile Include="api\Native.cpp" />
+        <ClCompile Include="scheduler\ChaseLevScheduler.cpp" />
+    <ClCompile Include="runtime\tasksys.cpp" />
     <ClCompile Include="thirdParty\imgui\imgui.cpp" />
     <ClCompile Include="thirdParty\imgui\imgui_draw.cpp" />
     <ClCompile Include="thirdParty\imgui\imgui_tables.cpp" />

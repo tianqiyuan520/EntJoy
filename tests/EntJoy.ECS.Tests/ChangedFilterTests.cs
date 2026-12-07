@@ -12,6 +12,37 @@ namespace EntJoy.ECS.Tests
     public class ChangedFilterTests
     {
         [Fact]
+        public void Query_WithChangedTyped_FiltersByWrittenColumn()
+        {
+            TestBackend.EnsureInitialized();
+            using var world = new World("ChangedColumnFilter");
+            var em = world.EntityManager;
+            var entity = em.NewEntity(typeof(ChgPos), typeof(ChgVel));
+            em.Set(entity, new ChgPos { X = 1 });
+            em.Set(entity, new ChgVel { X = 1 });
+            em.ClearAllChangedBitMasks();
+
+            // 只写 ChgVel：按实体过滤仍然命中，按列过滤只有 ChgVel 命中。
+            em.Set(entity, new ChgVel { X = 2 });
+
+            Assert.Equal(1, CountVisited(world.Query<ChgPos, ChgVel>().WithChanged()));
+            Assert.Equal(0, CountVisited(world.Query<ChgPos, ChgVel>().WithChanged<ChgPos>()));
+            Assert.Equal(1, CountVisited(world.Query<ChgPos, ChgVel>().WithChanged<ChgVel>()));
+
+            // 帧末清位：实体位与列位一起清，两条过滤都不再命中。
+            em.ClearAllChangedBitMasks();
+            Assert.Equal(0, CountVisited(world.Query<ChgPos, ChgVel>().WithChanged()));
+            Assert.Equal(0, CountVisited(world.Query<ChgPos, ChgVel>().WithChanged<ChgVel>()));
+
+            static int CountVisited(QuerySelection<ChgPos, ChgVel> query)
+            {
+                int visited = 0;
+                foreach (var chunk in query) visited += chunk.ReadOnlySpan<ChgPos>().Length;
+                return visited;
+            }
+        }
+
+        [Fact]
         public void Query_WithChanged_YieldsOnlyChunksWithChanges()
         {
             TestBackend.EnsureInitialized();
@@ -25,7 +56,7 @@ namespace EntJoy.ECS.Tests
             em.Set(changed, new ChgPos { X = 3 });
 
             int visited = 0;
-            foreach (var chunk in world.Query<ChgPos, ChgVel>().WithChanged<ChgPos>())
+            foreach (var chunk in world.Query<ChgPos, ChgVel>().WithChanged())
             {
                 var positions = chunk.ReadOnlySpan<ChgPos>();
                 for (int i = 0; i < positions.Length; i++)
@@ -49,7 +80,7 @@ namespace EntJoy.ECS.Tests
             em.ClearAllChangedBitMasks();
 
             int visited = 0;
-            foreach (var chunk in world.Query<ChgPos, ChgVel>().WithChanged<ChgPos>()) visited += chunk.Count;
+            foreach (var chunk in world.Query<ChgPos, ChgVel>().WithChanged()) visited += chunk.Count;
             Assert.Equal(0, visited);
         }
 
@@ -67,7 +98,7 @@ namespace EntJoy.ECS.Tests
             em.Set(changed, new ChgPos { X = 3 });
 
             int chunks = 0;
-            foreach (var chunk in world.Query<ChgPos, ChgVel>().WithChanged<ChgPos>().Chunks())
+            foreach (var chunk in world.Query<ChgPos, ChgVel>().WithChanged())
             {
                 var positions = chunk.Span<ChgPos>();
                 for (int i = 0; i < chunk.Count; i++) Assert.Equal(3, positions[i].X);

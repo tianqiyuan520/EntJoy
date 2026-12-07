@@ -1,4 +1,4 @@
-﻿using EntJoy.ECS;
+using EntJoy.ECS;
 using EntJoy;
 using Godot;
 using System.Collections.Generic;
@@ -167,7 +167,7 @@ public partial class DebuggerPanel : Panel
 
     //		// 设置 Archetype 信息
     //		archItem.SetText(0, $"Archetype {i}");
-    //		archItem.SetText(1, $"{archetype.GetAddress().ToString("D")}");
+    //		archItem.SetText(1, $"Chunk 数: {archetype.ChunkCount}");
     //		archItem.SetText(2, $"实体总数: {archetype.EntityCount}\n组件总数: {archetype.ComponentCount}\nChunk总数: {archetype.ChunkCount}");
     //		//说明 组件类型
     //           TreeItem CompText = TreeControl.CreateItem(archItem);

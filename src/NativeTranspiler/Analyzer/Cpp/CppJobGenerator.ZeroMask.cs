@@ -6,6 +6,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer
 {
     public static partial class CppJobGenerator
@@ -71,8 +73,8 @@ namespace NativeTranspiler.Analyzer
             string type = NativeTranspiler.MapCSharpTypeToCpp(field.Type);
             if (SymbolEqualityComparer.Default.Equals(field, mask))
             {
-                sb.AppendLine($"    static constexpr {type} __ejZeroMaskValue{{}};");
-                sb.AppendLine($"    const {type}& {field.Name} = __ejZeroMask ? __ejZeroMaskValue : *{field.Name}_ptr;");
+                AppendAt(sb, 1, $"static constexpr {type} __ejZeroMaskValue{{}};");
+                AppendAt(sb, 1, $"const {type}& {field.Name} = __ejZeroMask ? __ejZeroMaskValue : *{field.Name}_ptr;");
             }
             else sb.AppendLine($"    {(writable ? "" : "const ")}{type}& {field.Name} = *{field.Name}_ptr;");
         }
@@ -91,12 +93,14 @@ namespace NativeTranspiler.Analyzer
             string type = NativeTranspiler.MapCSharpTypeToCpp(mask.Type);
             sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {name}({parameters})");
             sb.AppendLine("{");
-            sb.AppendLine("    auto* __header = (__EntJoyChunkContextHeader*)context;");
-            sb.AppendLine("    const char* __job = (const char*)context + sizeof(__EntJoyChunkContextHeader) + (__header->allEnabledCount + __header->requiredComponentTypeIdCount) * sizeof(int);");
-            sb.AppendLine($"    if (*reinterpret_cast<const {type}*>(__job + {offset}) == static_cast<{type}>(0))");
-            sb.AppendLine($"        {MaskAdapterName(name, mask)}<true>({arguments});");
-            sb.AppendLine("    else");
-            sb.AppendLine($"        {MaskAdapterName(name, mask)}<false>({arguments});");
+            AppendAt(sb, 1, "auto* __header = (__EntJoyChunkContextHeader*)context;");
+            AppendAt(sb, 1, "const char* __job = (const char*)context + (((int)sizeof(__EntJoyChunkContextHeader) + (__header->allEnabledCount + __header->requiredComponentTypeIdCount) * (int)sizeof(int) + 7) & ~7);");
+            // 掩码字段偏移也用与 C++ 入口同一套具名常量，避免生成物里出现裸数字。
+            AppendAt(sb, 1, $"constexpr int kOff_{mask.Name} = {offset};");
+            AppendAt(sb, 1, $"if (*reinterpret_cast<const {type}*>(__job + kOff_{mask.Name}) == static_cast<{type}>(0))");
+            AppendAt(sb, 2, $"{MaskAdapterName(name, mask)}<true>({arguments});");
+            AppendAt(sb, 1, "else");
+            AppendAt(sb, 2, $"{MaskAdapterName(name, mask)}<false>({arguments});");
             sb.AppendLine("}");
             sb.AppendLine();
         }

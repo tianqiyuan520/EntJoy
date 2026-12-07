@@ -8,7 +8,7 @@ namespace EntJoy.ECS.Tests
         [Fact]
         public void QueryUsesByRefLikeChunkEnumerator()
         {
-            Assert.True(typeof(QueryChunkEnumerator).IsByRefLike);
+            Assert.True(typeof(ChunkEnumerator<Position, Velocity>).IsByRefLike);
         }
 
         [Fact]

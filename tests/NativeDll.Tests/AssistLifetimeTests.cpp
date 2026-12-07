@@ -1,6 +1,6 @@
-#include "../NativeDll/JobSystem.h"
-#include "../NativeDll/ChunkJobData.h"
-#include "../NativeDll/ChaseLevScheduler.h"
+#include "../NativeDll/jobsystem/JobSystem.h"
+#include "../NativeDll/ecs/ChunkJobData.h"
+#include "../NativeDll/scheduler/ChaseLevScheduler.h"
 
 #include <atomic>
 #include <chrono>

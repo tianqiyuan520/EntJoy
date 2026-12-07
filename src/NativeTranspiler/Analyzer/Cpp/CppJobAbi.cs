@@ -46,12 +46,15 @@ namespace NativeTranspiler.Analyzer
             var ns = type.ContainingNamespace?.ToDisplayString();
             if (ns == Config.NamespaceEntJoyMathematics)
             {
+                // 已知的 8 字节向量直接给值；其余数学类型按真实字段递归推导，
+                // 不要一律 8 —— 未来 12 字节类型（如 float3）会被少算 4 字节，后续字段整体前移。
                 return type.Name switch
                 {
                     "float2" => 8,
                     "int2" => 8,
                     "uint2" => 8,
-                    _ => 8
+                    _ => type is INamedTypeSymbol mathStruct && mathStruct.IsValueType
+                        ? GetStructSizeRecursive(mathStruct) : 8
                 };
             }
 
@@ -74,8 +77,12 @@ namespace NativeTranspiler.Analyzer
                 // 容器（NativeArray/NativeList/UnsafeList）不再硬编码，改为按真实字段布局递归推导，
                 // 与运行时编译配置自动保持一致（Unity/Burst 的做法）：
                 //   Debug  （#if DEBUG sentinel 存在）：NativeArray=40，NativeList=32，UnsafeList=20
+                // 走到这里只剩"非值的类型"（泛型类型参数等）：它的尺寸不能猜。
+                // 猜 4 会让后续字段整体前移，且没有任何提示 ⇒ 直接失败。
                 _ => type is INamedTypeSymbol namedType && namedType.IsValueType
-                    ? GetStructSizeRecursive(namedType) : 4 // 默认
+                    ? GetStructSizeRecursive(namedType)
+                    : throw new InvalidOperationException(
+                        $"NativeTranspile: field type '{type.ToDisplayString()}' has no defined layout size.")
             };
         }
 
@@ -115,13 +122,8 @@ namespace NativeTranspiler.Analyzer
             var ns = type.ContainingNamespace?.ToDisplayString();
             if (ns == Config.NamespaceEntJoyMathematics)
             {
-                return type.Name switch
-                {
-                    "float2" => 4,
-                    "int2" => 4,
-                    "uint2" => 4,
-                    _ => 4
-                };
+                // EntJoy.Mathematics 的值类型目前都是 4 字节对齐（float2/int2/uint2 等）。
+                return 4;
             }
 
             return type.SpecialType switch
@@ -142,7 +144,9 @@ namespace NativeTranspiler.Analyzer
                 SpecialType.System_UIntPtr => 8,
                 // 容器对齐同样按真实字段布局递归推导（NativeArray/NativeList/UnsafeList 首字段均为指针 → 8）。
                 _ => type is INamedTypeSymbol namedType && namedType.IsValueType
-                    ? GetStructAlignmentRecursive(namedType) : 4
+                    ? GetStructAlignmentRecursive(namedType)
+                    : throw new InvalidOperationException(
+                        $"NativeTranspile: field type '{type.ToDisplayString()}' has no defined layout alignment.")
             };
         }
 

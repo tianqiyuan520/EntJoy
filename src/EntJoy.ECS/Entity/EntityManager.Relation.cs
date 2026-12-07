@@ -11,9 +11,8 @@ namespace EntJoy.ECS
     /// </summary>
     public unsafe partial class EntityManager
     {
-        // P1：遍历 API 分配消除
-        // 每次调用的 List/HashSet 分配。约束：主线程单线程使用、不可重入（遍历中不得再调用
-        // 遍历 API——当前 API 无回调，天然满足）；返回值数组独立 new，调用方可安全持有。
+        // 遍历 API 复用下面这几个容器，避免每次调用都分配 List/HashSet。约束：主线程单线程使用、不可重入
+        // （遍历中不得再调用遍历 API——当前 API 无回调，天然满足）；返回值数组独立 new，调用方可安全持有。
 
         private readonly List<Entity> _relBufferA = new();   // 结果暂存（GetAncestors/Siblings/RelationsOfAll）
         private readonly List<Entity> _relBufferB = new();   // BFS frontier
@@ -22,8 +21,8 @@ namespace EntJoy.ECS
 
         /// <summary>
         /// 建立关系：entity --TRel--> target。
-        /// 首次（实体无 TRel 列）触发结构变更（AddComponentRaw）；已有关系直接覆盖（SetRaw，零结构变更）。
-        /// 同步维护反向索引（覆盖先去旧 target 条目）。
+        /// 单目标关系走 <c>SetRelationshipTargetRaw</c>（覆盖目标）；多目标关系走
+        /// <c>AddMultiRelationshipRaw</c>（追加一条边）。两者都同步维护反向索引。
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public unsafe void AddRelationship<TRel>(Entity entity, Entity target)

@@ -12,6 +12,19 @@ namespace NativeTranspiler.Analyzer.Common
         public const string NativeArray = "NativeArray";
         public const string UnsafeList = "UnsafeList";
         public const string Span = "Span";
+        // 成员名（判据 = 容器类型已由全名确定，成员按名匹配）
+        public const string IsEnabled = "IsEnabled";
+        public const string TryGetNextRange = "TryGetNextRange";
+        public const string Bits = "Bits";
+        public const string Count = "Count";
+        public const string Length = "Length";
+        public const string UlongCount = "UlongCount";
+        public const string Increment = "Increment";
+        public const string Decrement = "Decrement";
+        public const string IsNaN = "IsNaN";
+        public const string IsInfinity = "IsInfinity";
+        public const string ReadOnlySpan = "ReadOnlySpan";
+        public const string ReadOnly = "ReadOnly";
         public const string Float2 = "float2";
         public const string Int2 = "int2";
         public const string UInt2 = "uint2";
@@ -23,7 +36,6 @@ namespace NativeTranspiler.Analyzer.Common
         public const string IJobParallelForBatch = "IJobParallelForBatch";
         public const string IJobChunk = "IJobChunk";
         public const string IJobEntity = "IJobEntity";
-        public const string TypeChunkEnabledMask = "EntJoy.ECS.ChunkEnabledMask";
 
         // 方法名
         public const string Execute = "Execute";
@@ -64,6 +76,24 @@ namespace NativeTranspiler.Analyzer.Common
         public const string TypeEntity = "EntJoy.ECS.Entity";
         public const string TypeIRelationComponent = "EntJoy.ECS.IRelationComponent";
         public const string TypeRelationshipComponentAttribute = "EntJoy.ECS.RelationshipComponentAttribute";
+        public const string TypeChunkEnabledMask = "EntJoy.ECS.ChunkEnabledMask";
+        public const string TypeQueryBuilder = "EntJoy.ECS.QueryBuilder";
+        public const string TypeChunkJobScheduler = "EntJoy.ECS.ChunkJobScheduler";
+        public const string TypeChunkJobData = "EntJoy.ECS.ChunkJobData";
+
+        /// <summary>
+        /// 耦合检测名单：生成物里出现这些 ECS 类型的名字即视为泄漏 ECS 依赖（NT030）。
+        /// 由类型全名派生，不在检测处另写一遍简单名。
+        /// </summary>
+        public static readonly string[] EcsCouplingTypeFullNames =
+        {
+            TypeWorld, TypeQueryBuilder, TypeArchetypeChunk, TypeEntityManager,
+            TypeChunkJobScheduler, TypeChunkJobData, TypeChunkEnabledMask,
+        };
+
+        /// <summary>把类型全名化简为生成物里实际出现的标识符（命名空间本身保持原样）。</summary>
+        public static string CouplingToken(string fullName) =>
+            fullName == NamespaceEntJoyECS ? fullName : fullName.Substring(fullName.LastIndexOf('.') + 1);
 
         // Attribute 名
         public const string NativeTranspileAttribute = "NativeTranspileAttribute";

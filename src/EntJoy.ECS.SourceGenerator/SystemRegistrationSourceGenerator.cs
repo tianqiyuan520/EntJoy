@@ -60,15 +60,12 @@ namespace EntJoy.ECS.SourceGenerator
             if (model.GetDeclaredSymbol(candidate, ct) is not INamedTypeSymbol typeSymbol)
                 return null;
 
-            bool isSystem = typeSymbol.AllInterfaces.Any(i =>
-                i.Name == Config.ISystem && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+            bool isSystem = typeSymbol.AllInterfaces.Any(i => i.ToDisplayString() == Config.ISystemFullName);
             if (!isSystem)
                 return null;
 
             // [DisableAutoCreation]：跳过自动收集（需手动 RegisterSystem<T>()，对齐 Unity DOTS）
-            if (typeSymbol.GetAttributes().Any(a =>
-                    a.AttributeClass?.Name == Config.DisableAutoCreation &&
-                    a.AttributeClass.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS))
+            if (typeSymbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == Config.DisableAutoCreationFullName))
                 return null;
 
             return typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);

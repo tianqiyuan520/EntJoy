@@ -6,8 +6,10 @@ using EntJoy.ECS;
 
 namespace EntJoy.ECS.JobSystem
 {
-    /// <summary>共同收集器：archetype 扫描 + chunk 收集 + 三种 payload 填充；
-    /// 托管（轻量）/ Native/ISPC（全指针）/ Cpp entity batch 四条路径都从这里构建。</summary>
+    /// <summary>共同收集器：archetype 扫描 + chunk 收集 + payload 填充。
+    /// 生产调度经 <see cref="ChunkJobScheduler"/> 的缓存构建（Cache.cs）取 payload；
+    /// 本类的 CollectAndBuildNative / CollectAndBuildEntityBatch 仅供测试直接构造 payload 并检查 filter，
+    /// 不承担生产调度入口的职责。</summary>
     public static unsafe partial class ChunkJobCollector
     {
         internal static void ValidateJobQuery(QueryBuilder query)
@@ -17,7 +19,7 @@ namespace EntJoy.ECS.JobSystem
                 throw new ArgumentException("A relationship query requires a registered relationship type.", nameof(query));
         }
 
-        private static int CheckedBytes(long count, int elementSize)
+        internal static int CheckedBytes(long count, int elementSize)
         {
             if (count < 0 || count > int.MaxValue / (long)elementSize)
                 throw new OverflowException("Chunk job payload exceeds Int32.MaxValue.");
@@ -32,7 +34,7 @@ namespace EntJoy.ECS.JobSystem
         /// <summary>
         /// 扫描所有 archetype，收集匹配 query 的非空 chunk 到 s_chunkBuffer，返回 chunk 数量。
         /// </summary>
-        private static int CollectMatchingChunks(EntityManager entityManager, QueryBuilder query, List<Archetype> matchingArchetypes)
+        internal static int CollectMatchingChunks(EntityManager entityManager, QueryBuilder query, List<Archetype> matchingArchetypes)
         {
             ValidateJobQuery(query);
             s_chunkBuffer ??= new Chunk[64];
@@ -44,7 +46,7 @@ namespace EntJoy.ECS.JobSystem
                 {
                     matchingArchetypes.Add(arch);
                     foreach (var c in arch.ChunkSpan)
-                        if (c.EntityCount > 0 && entityManager.MatchesSharedFilter(query, c) && entityManager.MatchesChangedFilter(query, c))
+                        if (entityManager.MatchesChunk(query, c))
                         {
                             if (count >= s_chunkBuffer.Length)
                                 Array.Resize(ref s_chunkBuffer, s_chunkBuffer.Length * 2);
@@ -55,6 +57,9 @@ namespace EntJoy.ECS.JobSystem
             return count;
         }
 
+        /// <summary>本次收集到的 chunk；长度取 <see cref="CollectMatchingChunks"/> 的返回值。
+        /// 内容位于线程本地复用缓冲，只在该线程下一次收集之前有效。</summary>
+        internal static ReadOnlySpan<Chunk> ChunkBuffer(int count) => s_chunkBuffer.AsSpan(0, count);
         // 托管路径：轻量 payload（entityCount + componentCount + enableBitMaps + chunkId）
         /// <summary>
         /// 构建托管路径的 ChunkJobData* 表：只填 entityCount、componentCount、enableBitMaps、chunkHandle(=chunkId)。
@@ -107,7 +112,7 @@ namespace EntJoy.ECS.JobSystem
                 for (int ci = 0; ci < count; ci++)
                 {
                     IntPtr handle = gcHandles != null ? (IntPtr)gcHandles[ci] : IntPtr.Zero;
-                    tablePtr[ci] = BuildChunkPayload(chunks[ci], handle, requiredIds, query);
+                    tablePtr[ci] = ChunkJobScheduler.BuildChunkJobData(chunks[ci], requiredIds, requiredIds?.Length ?? 0, handle, query, withComponentSizes: true);
                 }
                 return tablePtr;
             }
@@ -118,103 +123,17 @@ namespace EntJoy.ECS.JobSystem
             }
         }
 
-        // 单块 payload：组件列指针/大小/位图/类型 id、required 列、shared 值指针，以及块过滤条件。
-        private static ChunkJobData BuildChunkPayload(Chunk chunk, IntPtr chunkHandle, int[]? requiredIds, QueryBuilder query)
-        {
-            var arch = chunk.Archetype;
-            int compCount = chunk.ComponentCount;
-            var compPtrs = (void**)Marshal.AllocHGlobal(CheckedBytes(compCount, sizeof(void*)));
-            var compSizes = (int*)Marshal.AllocHGlobal(CheckedBytes(compCount, sizeof(int)));
-            var bitmaps = (void**)Marshal.AllocHGlobal(CheckedBytes(compCount, sizeof(void*)));
-            var typeIndices = (int*)Marshal.AllocHGlobal(CheckedBytes(compCount, sizeof(int)));
-            for (int c = 0; c < compCount; c++)
-            {
-                compPtrs[c] = (void*)chunk.GetComponentArrayPointer(c);
-                compSizes[c] = arch.Types[c].Size;
-                bitmaps[c] = chunk.GetEnableBitMapPointer(c);
-                typeIndices[c] = arch.Types[c].Id;
-            }
-
-            int reqCount = requiredIds?.Length ?? 0;
-            ResolveRequiredColumns(requiredIds, typeIndices, compPtrs, bitmaps, compCount,
-                out void** reqArrays, out void** reqBitmaps);
-            ResolveSharedValuePointers(chunk, arch, compCount, out void** sharedPtrs, out int sharedCount);
-
-            var data = new ChunkJobData
-            {
-                entityArray = (void*)chunk.GetEntityPointer(),
-                entityCount = chunk.EntityCount, componentCount = compCount,
-                componentArrays = compPtrs, componentSizes = compSizes,
-                enableBitMaps = bitmaps, componentTypeIndices = typeIndices,
-                chunkHandle = chunkHandle,
-                requiredComponentArrays = reqArrays, requiredComponentCount = reqCount,
-                requiredEnableBitMaps = reqBitmaps,
-                sharedValuePtrs = sharedPtrs, sharedValueCount = sharedCount
-            };
-            data.filter = ChunkJobScheduler.BuildNativeFilter(chunk, query);
-            return data;
-        }
-
-        // 把 required 类型 id 映射成对应的列指针与位图指针；类型不在该块里时留 null。
-        private static void ResolveRequiredColumns(int[]? requiredIds, int* typeIndices, void** compPtrs, void** bitmaps,
-            int compCount, out void** reqArrays, out void** reqBitmaps)
-        {
-            int reqCount = requiredIds?.Length ?? 0;
-            if (reqCount == 0)
-            {
-                reqArrays = null;
-                reqBitmaps = null;
-                return;
-            }
-            reqArrays = (void**)Marshal.AllocHGlobal(CheckedBytes(reqCount, sizeof(void*)));
-            reqBitmaps = (void**)Marshal.AllocHGlobal(CheckedBytes(reqCount, sizeof(void*)));
-            for (int r = 0; r < reqCount; r++)
-            {
-                reqArrays[r] = null;
-                reqBitmaps[r] = null;
-                int reqId = requiredIds![r];
-                for (int c = 0; c < compCount; c++)
-                    if (typeIndices[c] == reqId) { reqArrays[r] = compPtrs[c]; reqBitmaps[r] = bitmaps[c]; break; }
-            }
-        }
-
-        // SharedComponent blittable 值指针（per-chunk，非 per-entity）；managed shared 只存索引，不在这里。
-        private static void ResolveSharedValuePointers(Chunk chunk, Archetype arch, int compCount,
-            out void** sharedPtrs, out int sharedCount)
-        {
-            sharedPtrs = null;
-            sharedCount = 0;
-            if (!chunk.HasSharedValues) return;
-            for (int c = 0; c < compCount; c++)
-                if (arch.Types[c].IsShared && !arch.Types[c].IsManagedShared) sharedCount++;
-            if (sharedCount == 0) return;
-            sharedPtrs = (void**)Marshal.AllocHGlobal(CheckedBytes(sharedCount, sizeof(void*)));
-            int si = 0;
-            for (int c = 0; c < compCount; c++)
-            {
-                if (!arch.Types[c].IsShared || arch.Types[c].IsManagedShared) continue;
-                sharedPtrs[si++] = (void*)chunk.GetSharedValuePointer(c);
-            }
-        }
-
+        // 逐行释放复用单块版本：字段清单只维护一处，加字段不会漏。
         internal static void FreeChunkJobDataPayload(ChunkJobData* tablePtr, int count)
         {
             if (tablePtr == null) return;
             for (int i = 0; i < count; i++)
-            {
-                ChunkJobScheduler.FreeNativeFilter(tablePtr[i].filter);
-                if (tablePtr[i].componentArrays != null) Marshal.FreeHGlobal((IntPtr)tablePtr[i].componentArrays);
-                if (tablePtr[i].componentSizes != null) Marshal.FreeHGlobal((IntPtr)tablePtr[i].componentSizes);
-                if (tablePtr[i].enableBitMaps != null) Marshal.FreeHGlobal((IntPtr)tablePtr[i].enableBitMaps);
-                if (tablePtr[i].componentTypeIndices != null) Marshal.FreeHGlobal((IntPtr)tablePtr[i].componentTypeIndices);
-                if (tablePtr[i].requiredComponentArrays != null) Marshal.FreeHGlobal((IntPtr)tablePtr[i].requiredComponentArrays);
-                if (tablePtr[i].requiredEnableBitMaps != null) Marshal.FreeHGlobal((IntPtr)tablePtr[i].requiredEnableBitMaps);
-                if (tablePtr[i].sharedValuePtrs != null) Marshal.FreeHGlobal((IntPtr)tablePtr[i].sharedValuePtrs);
-            }
+                ChunkJobScheduler.FreeChunkJobData(in tablePtr[i]);
             Marshal.FreeHGlobal((IntPtr)tablePtr);
         }
 
-        // Cpp entity batch 路径：EntityBatchData*
+        // Cpp entity batch 路径：EntityBatchData*。行填充复用 ChunkJobScheduler.FillEntityBatches，
+        // 本路径不持有块级变更跟踪的分配，故 enableBitMaps 与变更跟踪字段留空。
         internal static void BuildEntityBatchPayload(Chunk[] chunks, int count, int[]? requiredIds,
             out EntityBatchData* batchesPtr, out int batchCount, out void* compArraysBlock, out void* enableBitMapsBlock, QueryBuilder query = default)
         {
@@ -227,29 +146,9 @@ namespace EntJoy.ECS.JobSystem
             try
             {
                 Unsafe.InitBlockUnaligned(batchesPtr, 0, (uint)CheckedBytes(count, sizeof(EntityBatchData)));
-                compArraysBlock = reqCount > 0 ? (void*)Marshal.AllocHGlobal(CheckedBytes((long)count * reqCount, sizeof(void*))) : null;
-                for (int ci = 0; ci < count; ci++)
-                {
-                    var chunk = chunks[ci];
-                    var arch = chunk.Archetype;
-                    batchesPtr[ci].entityCount = chunk.EntityCount;
-                    batchesPtr[ci].filter = ChunkJobScheduler.BuildNativeFilter(chunk, query);
-                    if (compArraysBlock != null)
-                    {
-                        void** arraysBase = (void**)compArraysBlock + ci * reqCount;
-                        for (int r = 0; r < reqCount; r++)
-                        {
-                            int reqId = requiredIds![r];
-                            for (int c = 0; c < chunk.ComponentCount; c++)
-                                if (arch.Types[c].Id == reqId)
-                                {
-                                    arraysBase[r] = (void*)chunk.GetComponentArrayPointer(c);
-                                    break;
-                                }
-                        }
-                        batchesPtr[ci].componentArrays = arraysBase;
-                    }
-                }
+                compArraysBlock = ChunkJobScheduler.AllocateFlatBlock(count, reqCount);
+                ChunkJobScheduler.FillEntityBatches(batchesPtr, chunks.AsSpan(0, count), query, requiredIds,
+                    reqCount, compArraysBlock, enableBitMapsBlock: null, enableBitmapCount: 0, enableBitmapStride: 0);
             }
             catch
             {
@@ -285,7 +184,7 @@ namespace EntJoy.ECS.JobSystem
             archetypes = s_archetypeBuffer.ToArray();
         }
 
-        // 对外接口：收集 + 构建 native payload
+        // 仅测试用：生产调度走 ChunkJobScheduler 的缓存构建（见类注释）。
         internal static void CollectAndBuildNative(EntityManager em, QueryBuilder query, int[]? requiredIds,
             out ChunkJobData* ptr, out int chunkCount, out Archetype[] archetypes)
         {
@@ -296,7 +195,7 @@ namespace EntJoy.ECS.JobSystem
             archetypes = s_archetypeBuffer.ToArray();
         }
 
-        // 对外接口：收集 + 构建 entity batch payload
+        // 仅测试用：生产调度走 ChunkJobScheduler 的缓存构建（见类注释）。
         internal static void CollectAndBuildEntityBatch(EntityManager em, QueryBuilder query, int[]? requiredIds,
             out EntityBatchData* ptr, out int batchCount, out Archetype[] archetypes)
         {

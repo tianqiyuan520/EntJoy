@@ -7,6 +7,10 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
+using NativeTranspiler.Analyzer.Common;
+
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer
 {
     public class OuterSimdGenerator
@@ -64,14 +68,13 @@ namespace NativeTranspiler.Analyzer
                 if (!variables.ContainsKey(_idx) || variables.Count == 0) return "";
 
                 var sb = new StringBuilder();
-                sb.AppendLine("    // Universal Full-SIMD (ISPC-style)");
-                sb.AppendLine("    int simd_end_ = __startIndex + ((__count) / g_simdWidthInt) * g_simdWidthInt;");
-                sb.AppendLine("    if (simd_end_ > __startIndex)");
-                sb.AppendLine("    {");
-                sb.AppendLine("        simd_value<int> v_base = simd_value<int>::sequence(0, g_simdWidthInt);");
-                sb.AppendLine("        for (int si = __startIndex; si < simd_end_; si += g_simdWidthInt)");
-                sb.AppendLine("        {");
-                sb.AppendLine("            simd_value<int> v_i = v_base + si;");
+                var w = new CodeWriter(sb, 1);
+                w.Line("// Universal Full-SIMD (ISPC-style)");
+                w.Line("int simd_end_ = __startIndex + ((__count) / g_simdWidthInt) * g_simdWidthInt;");
+                w.Open("if (simd_end_ > __startIndex)");
+                w.Line("simd_value<int> v_base = simd_value<int>::sequence(0, g_simdWidthInt);");
+                w.Open("for (int si = __startIndex; si < simd_end_; si += g_simdWidthInt)");
+                w.Line("simd_value<int> v_i = v_base + si;");
 
                 var cfGenerator = new SimdControlFlowGenerator(
                     _semanticModel, _jobStruct, variables, varAnalyzer,
@@ -85,11 +88,12 @@ namespace NativeTranspiler.Analyzer
 
                 foreach (var line in simdBody.Split('\n'))
                     if (!string.IsNullOrWhiteSpace(line))
-                        sb.Append("            ").AppendLine(line);
+                        w.LineAt(3, line);
 
-                sb.AppendLine("        __simd_exit: ;");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
+                // 标签排在循环右括号之前，但按循环体外的层级缩进（与原文一致）。
+                w.LineAt(2, "__simd_exit: ;");
+                w.Close();
+                w.Close();
                 bool covered = EmitOverlapTail(sb, simdBody);
             if (!string.IsNullOrEmpty(scalarBody))
                 sb.Append(RemainderLoop(scalarBody, narrowOnly: covered, aliasFallback: _aliasGuard));
@@ -108,16 +112,16 @@ namespace NativeTranspiler.Analyzer
             // 尾部是同一段向量体的第二份拷贝：内部所有合成标签都要改名，避免重定义
             string tailBody = Regex.Replace(simdBody, @"\bgoto\s+(__[A-Za-z0-9_]+)", m => "goto " + m.Groups[1].Value + "_tail");
             tailBody = Regex.Replace(tailBody, @"(?m)^(\s*)(__[A-Za-z0-9_]+)\s*:", m => m.Groups[1].Value + m.Groups[2].Value + "_tail:");
-            sb.AppendLine("    int total_end_ = __startIndex + __count;");
-            sb.AppendLine("    if (__count >= g_simdWidthInt && total_end_ > simd_end_" + _aliasGuard + ")");
-            sb.AppendLine("    {");
-            sb.AppendLine("        int si = total_end_ - g_simdWidthInt;");
-            sb.AppendLine("        simd_value<int> v_i = simd_value<int>::sequence(0, g_simdWidthInt) + si;");
+            AppendAt(sb, 1, "int total_end_ = __startIndex + __count;");
+            AppendAt(sb, 1, "if (__count >= g_simdWidthInt && total_end_ > simd_end_" + _aliasGuard + ")");
+            AppendAt(sb, 1, "{");
+            AppendAt(sb, 2, "int si = total_end_ - g_simdWidthInt;");
+            AppendAt(sb, 2, "simd_value<int> v_i = simd_value<int>::sequence(0, g_simdWidthInt) + si;");
             foreach (var line in tailBody.Split('\n'))
                 if (!string.IsNullOrWhiteSpace(line))
                     sb.Append("        ").AppendLine(line.TrimEnd());
-            sb.AppendLine("        __simd_exit_tail: ;");
-            sb.AppendLine("    }");
+            AppendAt(sb, 2, "__simd_exit_tail: ;");
+            AppendAt(sb, 1, "}");
             return true;
         }
 
@@ -190,13 +194,13 @@ namespace NativeTranspiler.Analyzer
             if (!string.IsNullOrEmpty(_idx) && _idx != "index")
                 body = Regex.Replace(body, $@"\b{Regex.Escape(_idx)}\b", "index");
             var sb = new StringBuilder();
-            sb.AppendLine("    // Outer SIMD: per-lane");
-            sb.AppendLine("    int simd_end_=__startIndex+((__count)/g_simdWidthInt)*g_simdWidthInt;");
-            sb.AppendLine("    if(simd_end_>__startIndex){");
-            sb.AppendLine("        simd_value<int> v_base=simd_value<int>::sequence(0);");
-            sb.AppendLine("        for(int si=__startIndex;si<simd_end_;si+=g_simdWidthInt){");
-            sb.AppendLine("            for(int __ej_lane=0;__ej_lane<g_simdWidthInt;__ej_lane++){");
-            sb.AppendLine("                int index=si+__ej_lane;");
+            AppendAt(sb, 1, "// Outer SIMD: per-lane");
+            AppendAt(sb, 1, "int simd_end_=__startIndex+((__count)/g_simdWidthInt)*g_simdWidthInt;");
+            AppendAt(sb, 1, "if(simd_end_>__startIndex){");
+            AppendAt(sb, 2, "simd_value<int> v_base=simd_value<int>::sequence(0);");
+            AppendAt(sb, 2, "for(int si=__startIndex;si<simd_end_;si+=g_simdWidthInt){");
+            AppendAt(sb, 3, "for(int __ej_lane=0;__ej_lane<g_simdWidthInt;__ej_lane++){");
+            AppendAt(sb, 4, "int index=si+__ej_lane;");
             if (hr) sb.AppendLine("                do{");
             foreach (var line in body.Split('\n'))
             {
@@ -206,10 +210,10 @@ namespace NativeTranspiler.Analyzer
                 sb.Append("                ").AppendLine(x);
             }
             if (hr) sb.AppendLine("                }while(false);");
-            sb.AppendLine("            }");
-            sb.AppendLine("        }");
-            sb.AppendLine("    }");
-            sb.AppendLine("    for(int index=simd_end_;index<__startIndex+__count;++index){");
+            AppendAt(sb, 3, "}");
+            AppendAt(sb, 2, "}");
+            AppendAt(sb, 1, "}");
+            AppendAt(sb, 1, "for(int index=simd_end_;index<__startIndex+__count;++index){");
             if (hr) sb.AppendLine("    do{");
             foreach (var line in body.Split('\n'))
             {
@@ -219,7 +223,7 @@ namespace NativeTranspiler.Analyzer
                 sb.Append("    ").AppendLine(x);
             }
             if (hr) sb.AppendLine("    }while(false);");
-            sb.AppendLine("    }");
+            AppendAt(sb, 1, "}");
             return sb.ToString();
         }
 
@@ -232,8 +236,8 @@ namespace NativeTranspiler.Analyzer
                 ? (aliasFallback.Length == 0 ? "__count < g_simdWidthInt && "
                                              : "(__count < g_simdWidthInt || !(" + aliasFallback.Substring(4) + ")) && ")
                 : "";
-            sb.AppendLine($"    for (int {_idx} = simd_end_; {narrowGuard}{_idx} < __startIndex + __count; ++{_idx})");
-            sb.AppendLine("    {");
+            AppendAt(sb, 1, $"for (int {_idx} = simd_end_; {narrowGuard}{_idx} < __startIndex + __count; ++{_idx})");
+            AppendAt(sb, 1, "{");
             bool hr = substituted.Contains("return;");
             string doneLabel = $"__scalar_returned_{_idx}";
             foreach (var line in substituted.Split('\n'))
@@ -248,9 +252,9 @@ namespace NativeTranspiler.Analyzer
             }
             if (hr)
             {
-                sb.AppendLine($"    {doneLabel}: ;");
+                AppendAt(sb, 1, $"{doneLabel}: ;");
             }
-            sb.AppendLine("    }");
+            AppendAt(sb, 1, "}");
             return sb.ToString();
         }
     }

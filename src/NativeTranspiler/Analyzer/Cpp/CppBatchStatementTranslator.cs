@@ -12,9 +12,9 @@ namespace NativeTranspiler.Analyzer
         private readonly string _newCountName;
 
         public CppBatchStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
-            string originalIndexName, string newIndexName, bool useFastMath = false, bool enableAutoSIMD = false,
+            string originalIndexName, string newIndexName, bool useFastMath = false,
             string originalCountName = null, string newCountName = null)
-            : base(semanticModel, jobStruct, useFastMath, enableAutoSIMD)
+            : base(semanticModel, jobStruct, useFastMath)
         {
             _originalIndexName = originalIndexName;
             _newIndexName = newIndexName;

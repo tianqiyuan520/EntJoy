@@ -148,9 +148,19 @@ namespace EntJoy.ECS
             return true;
         }
 
+        /// <summary>单条写入后置位：实体位与列位。</summary>
+        internal void MarkComponentWritten(Entity entity, int componentTypeId)
+        {
+            ref var info = ref GetEntityInfoRef(entity.Id);
+            var archetype = info.Archetype;
+            if (archetype == null) return;
+            if (!archetype.TryGetComponentTypeIndex(new ComponentType(componentTypeId), out int column)) return;
+            archetype.NotifyComponentChanged(info.ChunkIndex, info.SlotInChunk, column);
+        }
+
         /// <summary>
-        /// 把一段连续取值批量写进给定实体的某组件列（用，ECB 回放零反射路径）。
-        /// 逐实体经 blittable 定位表解析列基址（见 <see cref="EntityLocateB"/>），不做任何反射/装箱。
+        /// 把一段连续取值批量写进指定实体的某组件列（ECB 回放走这条零反射路径）；逐实体经 blittable 定位表解析列基址
+        /// （见 <see cref="EntityLocateB"/>），不做反射/装箱。
         /// </summary>
         /// <param name="componentTypeId">目标组件类型 Id。</param>
         /// <param name="elemSize">组件元素字节数（= sizeof(T)）。</param>
@@ -191,7 +201,7 @@ namespace EntJoy.ECS
                 byte* dst = (byte*)loc.ChunkMemory + loc.ChunkOffsets[compIdx] + loc.SlotInChunk * elemSize;
                 Buffer.MemoryCopy(srcValues + (long)i * elemSize, dst, elemSize, elemSize);
                 ref var info = ref entities[id];
-                arch.NotifyComponentChanged(info.ChunkIndex, info.SlotInChunk);
+                arch.NotifyComponentChanged(info.ChunkIndex, info.SlotInChunk, compIdx);
                 written++;
             }
             return written;

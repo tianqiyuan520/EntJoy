@@ -3,8 +3,7 @@
 namespace EntJoy.ECS
 {
     /// <summary>
-    /// ECS SystemAPI 入口：C# 与 <c>[NativeTranspile]</c> 原生内核共用。
-    /// 现只有 SendEvent；后续 ECS 系统级 API（查询 / 单例访问等）并入此处。
+    /// ECS SystemAPI 入口：C# 与 <c>[NativeTranspile]</c> 原生内核共用；当前只有 SendEvent。
     /// </summary>
     public static class SystemAPI
     {

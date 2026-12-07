@@ -1,9 +1,9 @@
 #include "TestGuards.h"   // 覆盖判据 / sanitizer 策略（本目录所有原生测试共用）
-#include "../NativeDll/JobSystem.h"
-#include "../NativeDll/ChunkJobData.h"
-#include "../NativeDll/EntityBatchData.h"
-#include "../NativeDll/JobProfiler.h"
-#include "../NativeDll/JobSystemInternal.h"   // g_mainThreadAssistEnabled（assist 语义测试）
+#include "../NativeDll/jobsystem/JobSystem.h"
+#include "../NativeDll/ecs/ChunkJobData.h"
+#include "../NativeDll/ecs/EntityBatchData.h"
+#include "../NativeDll/jobsystem/JobProfiler.h"
+#include "../NativeDll/jobsystem/JobSystemInternal.h"   // g_mainThreadAssistEnabled（assist 语义测试）
 
 #include <atomic>
 #include <chrono>

@@ -21,7 +21,7 @@ public static class DependencyComparison
     public static void Run()
     {
         const int count = 100_000;
-        if (NativeJobScheduler.GetNativeExportPtr("Get_SharpNative_Job__global_namespace__EntDependencyCpp_Execute_AdapterPtr") == IntPtr.Zero)
+        if (NativeJobScheduler.GetNativeExportPtr("Get_SharpNative_Job_g_EntDependencyCpp_Execute_AdapterPtr") == IntPtr.Zero)
             throw new InvalidOperationException("Native dependency job export missing");
         using var world = new EntJoy.ECS.World("dependency-comparison");
         for (int i = 0; i < count; i++)
@@ -55,7 +55,7 @@ public static class DependencyComparison
     private static int ExpectedValue()
     {
         int value = 0;
-        int steps = 4 * (ComparisonTiming.Warmup + ComparisonTiming.Samples * ComparisonTiming.Repetitions);
+        int steps = 4 * ComparisonTiming.LastTotalRuns;
         for (int i = 0; i < steps; i++) value = ((value * 33) ^ 1) & 65535;
         return value;
     }

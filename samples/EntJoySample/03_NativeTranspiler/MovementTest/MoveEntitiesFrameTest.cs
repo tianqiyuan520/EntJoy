@@ -1,4 +1,5 @@
-﻿using EntJoy.ECS.JobSystem;
+// 停用：从唯一入口 05_Algorithms/GridSearch 不可达
+// using EntJoy.ECS.JobSystem;
 //using EntJoy.Collections;
 //using EntJoy.Mathematics;
 //using System.Diagnostics;
@@ -116,7 +117,7 @@
 //            double[] times,
 //            bool preWakeWorkers = false)
 //        {
-            
+
 //            // 预热
 //            for (int i = 0; i < WARMUP_FRAMES; i++)
 //            {

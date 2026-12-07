@@ -36,7 +36,7 @@ public static class NativeFilterVerification
             if (!JobScheduler.IsNative) throw new InvalidOperationException("Native scheduler required");
             foreach (string job in new[] { nameof(EntUpdateTwoCpp), nameof(EntUpdateChunkCpp) })
             {
-                string entry = $"Get_SharpNative_Job__global_namespace__{job}_Execute_AdapterPtr";
+                string entry = $"Get_SharpNative_Job_g_{job}_Execute_AdapterPtr";
                 if (NativeJobScheduler.GetNativeExportPtr(entry) == IntPtr.Zero)
                     throw new InvalidOperationException("Native job export missing: " + entry);
             }

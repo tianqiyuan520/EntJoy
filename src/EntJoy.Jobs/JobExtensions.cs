@@ -25,7 +25,7 @@ public static class JobExtensions
     /// <summary>调度 IJobParallelFor</summary>
     /// <param name="claim">
     /// 认领几何（<see cref="ClaimPolicy"/>）：由调用点声明该内核要 Spread 还是 Adjacent。
-    /// 缺省 <see cref="ClaimPolicy.Auto"/> ⇒ 框架按 F6/env 解析，行为与引入该参数前逐位一致。
+    /// 缺省 <see cref="ClaimPolicy.Auto"/> ⇒ 框架按批表字段/学习结果/env 解析，末端落到 <see cref="ClaimPolicy.Adjacent"/>。
     /// </param>
     public static JobHandle Schedule<T>(this T job, int arrayLength, int innerBatchCount,
         JobHandle dependsOn = default, ClaimPolicy claim = ClaimPolicy.Auto) where T : struct, IJobParallelFor

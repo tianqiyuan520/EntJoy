@@ -49,7 +49,6 @@ dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-incrementa
 dotnet artifacts/query-iteration-safety-sample/EntJoySample.dll
 ```
 
-`IJobChunkMoveCompareTest` 还需 `-p:ENTJOY_SAMPLE_SET=movecompare`；工程默认编译 AutoSIMD 样例集，这两个集合互斥。
 
 ## 热重载
 

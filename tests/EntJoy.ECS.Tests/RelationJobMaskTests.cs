@@ -108,10 +108,10 @@ namespace EntJoy.ECS.Tests
         public void NativeFilterPayloads_MatchTheX64HeaderLayouts()
         {
             Assert.Equal(24, System.Runtime.InteropServices.Marshal.SizeOf<EntityFilterData>());
-            Assert.Equal(120, System.Runtime.InteropServices.Marshal.SizeOf<ChunkJobData>());
+            Assert.Equal(136, System.Runtime.InteropServices.Marshal.SizeOf<ChunkJobData>());
             Assert.Equal(80, System.Runtime.InteropServices.Marshal.SizeOf<ChunkData>());
-            Assert.Equal(48, System.Runtime.InteropServices.Marshal.SizeOf<EntityBatchData>());
-            Assert.Equal(new IntPtr(96), System.Runtime.InteropServices.Marshal.OffsetOf<ChunkJobData>(nameof(ChunkJobData.filter)));
+            Assert.Equal(64, System.Runtime.InteropServices.Marshal.SizeOf<EntityBatchData>());
+            Assert.Equal(new IntPtr(112), System.Runtime.InteropServices.Marshal.OffsetOf<ChunkJobData>(nameof(ChunkJobData.filter)));
             Assert.Equal(new IntPtr(56), System.Runtime.InteropServices.Marshal.OffsetOf<ChunkData>(nameof(ChunkData.filter)));
             Assert.Equal(new IntPtr(24), System.Runtime.InteropServices.Marshal.OffsetOf<EntityBatchData>(nameof(EntityBatchData.filter)));
         }

@@ -5,14 +5,10 @@ using System.Threading;
 namespace EntJoy.JobSystem.Managed
 {
     /// <summary>
-    /// 托管工作窃取 Job 调度器。独立于原生 NativeJobScheduler，可脱离 NativeDll 单独使用。
-    ///
-    /// 关键架构：
-    /// - 依赖链中间 completion 完成后自动归还（防泄漏）；槽位带 generation 代际，防旧 handle 复用误操作（防 ABA）。
-    /// - 依赖回调注册与完成/回收同步，避免并发丢失续体。
-    ///
-    /// 【约束】依赖图必须是无环 DAG：循环依赖（A→B→A）会导致依赖链
-    /// 回调永远无法触发、Complete() 永久阻塞。运行时不做环检测，调用方负责保证。
+    /// 托管工作窃取 Job 调度器。独立于原生 NativeJobScheduler，可脱离 NativeDll 单独使用。依赖链中间 completion
+    /// 完成后自动归还（防泄漏）；槽位带 generation 代际，防旧 handle 复用误操作（防 ABA）；依赖回调注册与完成/回收
+    /// 同步，避免并发丢失续体。【约束】依赖图必须是无环 DAG：循环依赖（A→B→A）会让依赖链回调永不触发、
+    /// Complete() 永久阻塞；运行时不做环检测，调用方负责保证。
     /// </summary>
     public static class ManagedJobScheduler
     {
@@ -118,8 +114,6 @@ namespace EntJoy.JobSystem.Managed
         private static ManagedCompletion[] _completionSlots = null!;
         private static long _completionFreeHead; // 低 32 位 = 栈顶索引（-1 为空），高 32 位 = ABA 计数器
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static ManagedCompletion CompletionAt(int slotIndex) => _completionSlots[slotIndex];
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static ManagedCompletion RentCompletion()
@@ -161,15 +155,7 @@ namespace EntJoy.JobSystem.Managed
 
         /// <summary>依赖链中间 completion 完成后的自动归还（幂等防 double）。</summary>
         internal static void AutoReturnCompletion(ManagedCompletion c, int expectedGeneration)
-        {
-            if (c == null) return;
-            lock (c.SyncRoot)
-            {
-                if (c.Generation != expectedGeneration || c._returned != 0) return;
-                c._returned = 1;
-                ReturnCompletionCore(c);
-            }
-        }
+            => ReturnCompletion(c, expectedGeneration);
 
         private static void ReturnCompletionCore(ManagedCompletion c)
         {
@@ -322,13 +308,8 @@ namespace EntJoy.JobSystem.Managed
         // Chase-Lev Worker 循环
 
         /// <summary>
-        /// 标准 Chase-Lev Worker 循环（crossbeam 模型）：
-        /// 1. PopBottom(myDeque) — LIFO, owner-only, 零竞争
-        /// 4. Park — 有界自旋 + 条件等待
-        ///
-        /// 保证：
-        /// - 所有任务经 deque 执行（LIFO 局部性）
-        /// - 不规则负载（GridSearch）下尾部可控
+        /// 标准 Chase-Lev Worker 循环（crossbeam 模型）：PopBottom(myDeque)（LIFO，owner-only，零竞争）→ 窃取/协助 →
+        /// Park（有界自旋 + 条件等待）。所有任务经 deque 执行（LIFO 局部性），不规则负载（GridSearch）下尾部可控。
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private static void WorkerLoopChaseLev(int workerIndex)
@@ -468,9 +449,8 @@ namespace EntJoy.JobSystem.Managed
             finally
             {
                 NativeJobCore.ExitJobExecution();
-                // 写声明不在此（tile 级）释放：tile 级释放会与仍在运行的同 ctx tile 竞争——登记可能落进一份
-                // 已被 TryRemove 的 list，从此无人清理 → _writerCtx 残留该 ctx → Complete() 后主线程被误拦。
-                // 改由完成点 ManagedJobHandle.Signal 统一释放（与 Native 侧 NativeJobCore.Cleanup 一致）。
+                // 写声明不在此（tile 级）释放：tile 级释放会与仍在运行的同 ctx tile 竞争，导致 _writerCtx 残留该 ctx
+                // → Complete() 后主线程被误拦。由完成点 ManagedJobHandle.Signal 统一释放（与 Native 侧 Cleanup 一致）。
                 EntJoy.Collections.JobIdentity.SetCurrentContext(prevCtx);
                 // completion 信号
                 task.Completion?.Signal();

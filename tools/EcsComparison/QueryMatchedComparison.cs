@@ -24,7 +24,7 @@ public static class QueryMatchedComparison
                 ? (chunk ? probe.EntJoyChunk : probe.EntJoy)
                 : (chunk ? probe.ArchChunk : probe.Arch);
             double[] times = ComparisonTiming.Measure(run);
-            int calls = ComparisonTiming.Warmup + ComparisonTiming.Samples * ComparisonTiming.Repetitions;
+            int calls = ComparisonTiming.LastTotalRuns;
             if (entJoy) probe.VerifyEnt(baseline + calls);
             else probe.VerifyArch(baseline + calls);
             Console.WriteLine($"QUERY_MATCHED method={name} components={components} baseline_calls={baseline} warmup_calls={ComparisonTiming.Warmup} timed_calls={calls - ComparisonTiming.Warmup} {ComparisonTiming.Describe(times)}");

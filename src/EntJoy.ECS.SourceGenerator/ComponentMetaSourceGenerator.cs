@@ -166,11 +166,8 @@ namespace EntJoy.ECS.SourceGenerator
 
             // 是 ECS 组件？（实现 IComponentData 或带 [ECSComponent]）
             bool isComponent =
-                typeSymbol.AllInterfaces.Any(i =>
-                    i.Name == Config.IComponentData && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS) ||
-                typeSymbol.GetAttributes().Any(a =>
-                    a.AttributeClass?.Name == Config.ECSComponentAttribute &&
-                    a.AttributeClass.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+                typeSymbol.AllInterfaces.Any(i => i.ToDisplayString() == Config.IComponentDataFullName) ||
+                typeSymbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == Config.ECSComponentAttributeFullName);
             if (!isComponent)
                 return null;
 
@@ -192,7 +189,7 @@ namespace EntJoy.ECS.SourceGenerator
             ulong layoutHash = ComputeLayoutHash(fullName, entries);
             return new MetaResult
             {
-                HintName = $"{SanitizeHintName(fullName)}_Meta.g.cs",
+                HintName = $"{HintNames.Sanitize(fullName)}_Meta.g.cs",
                 Source = Generate(typeSymbol, fullName, entries, layoutHash),
                 LayoutHash = layoutHash,
                 LayoutTypeName = fullName,
@@ -231,7 +228,7 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine("using EntJoy.ECS;");
             sb.AppendLine();
             // 类型名用全限定名 sanitize，避免跨命名空间同名组件生成同名类 → CS0101
-            sb.AppendLine($"internal static class {SanitizeHintName(fullName)}_Meta");
+            sb.AppendLine($"internal static class {HintNames.Sanitize(fullName)}_Meta");
             sb.AppendLine("{");
             sb.AppendLine("    [ModuleInitializer]");
             sb.AppendLine("    internal static void Register()");
@@ -266,15 +263,6 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine("        };");
             sb.AppendLine("    }");
             sb.AppendLine("}");
-            return sb.ToString();
-        }
-
-        /// <summary>把全限定名转成安全的 HintName 片段（非字母数字下划线 → 下划线），消除同名组件跨命名空间的 HintName 冲突。</summary>
-        private static string SanitizeHintName(string fullName)
-        {
-            var sb = new StringBuilder(fullName.Length);
-            foreach (char c in fullName)
-                sb.Append(char.IsLetterOrDigit(c) || c == '_' ? c : '_');
             return sb.ToString();
         }
 

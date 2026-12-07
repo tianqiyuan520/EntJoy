@@ -40,7 +40,7 @@ namespace EntJoy.ECS.SourceGenerator
         {
             var provider = context.SyntaxProvider
                 .CreateSyntaxProvider(
-                    predicate: static (node, _) => node is StructDeclarationSyntax,
+                    predicate: static (node, _) => node is StructDeclarationSyntax s && s.AttributeLists.Count > 0,
                     transform: static (ctx, ct) => Transform(ctx, ct));
 
             context.RegisterSourceOutput(provider, static (spc, result) =>
@@ -53,7 +53,7 @@ namespace EntJoy.ECS.SourceGenerator
             });
         }
 
-        private static SlotResult? Transform(GeneratorSyntaxContext context, CancellationToken ct)
+        private static GeneratedCode? Transform(GeneratorSyntaxContext context, CancellationToken ct)
         {
             if (context.Node is not StructDeclarationSyntax structDecl)
                 return null;
@@ -66,8 +66,7 @@ namespace EntJoy.ECS.SourceGenerator
             AttributeData? multiAttr = null;
             foreach (var attr in typeSymbol.GetAttributes())
             {
-                if (attr.AttributeClass?.Name == "RelationshipComponentAttribute" &&
-                    attr.AttributeClass.ContainingNamespace?.ToDisplayString() == "EntJoy.ECS")
+                if (attr.AttributeClass?.ToDisplayString() == Config.RelationshipComponentAttributeFullName)
                 {
                     multiAttr = attr;
                     break;
@@ -86,9 +85,9 @@ namespace EntJoy.ECS.SourceGenerator
                 }
             }
             if (maxSlots < 2)
-                return null;   // 未声明有效固定容量，不注入。
+                return null;   // 未声明有效固定容量，不注入；非法值由 ComponentTypeManager 注册时拒绝。
 
-            var result = new SlotResult();
+            var result = new GeneratedCode();
 
             // EJ3003：泛型 / 嵌套
             if (typeSymbol.TypeParameters.Length > 0 || typeSymbol.ContainingType != null)
@@ -111,10 +110,11 @@ namespace EntJoy.ECS.SourceGenerator
                 return result;
             }
             // 已含 Slot1（手写 4 槽 / 已注入）→ 幂等跳过，避免重复注入
-            if (typeSymbol.GetMembers().OfType<IFieldSymbol>().Any(f => !f.IsStatic && f.Name == "Slot1"))
+            if (typeSymbol.GetMembers().OfType<IFieldSymbol>().Any(f => !f.IsStatic && f.Name == Config.MultiRelationSecondSlot
+                    && f.Type.ToDisplayString() == Config.RelationSlotFullName))
                 return null;
 
-            result.HintName = $"{SanitizeHintName(typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat))}{Suffix}";
+            result.HintName = $"{HintNames.Sanitize(typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat))}{Suffix}";
             result.Source = Generate(typeSymbol, maxSlots, ct);
             return result;
         }
@@ -128,16 +128,7 @@ namespace EntJoy.ECS.SourceGenerator
             if (fields.Count == 0) return false;
             var first = fields[0];
             if (first.Name != "Target") return false;
-            return first.Type.Name == "RelationSlot" &&
-                   first.Type.ContainingNamespace?.ToDisplayString() == "EntJoy.ECS";
-        }
-
-        private static string SanitizeHintName(string fullName)
-        {
-            var sb = new StringBuilder(fullName.Length);
-            foreach (char c in fullName)
-                sb.Append(char.IsLetterOrDigit(c) || c == '_' ? c : '_');
-            return sb.ToString();
+            return first.Type.ToDisplayString() == Config.RelationSlotFullName;
         }
 
         private static string Generate(INamedTypeSymbol typeSymbol, int maxSlots, CancellationToken ct)
@@ -180,11 +171,7 @@ namespace EntJoy.ECS.SourceGenerator
             return sb.ToString();
         }
 
-        private sealed class SlotResult
-        {
-            public string? HintName;
-            public string? Source;
-            public List<Diagnostic> Diagnostics = new();
-        }
+        /// <summary>
+        /// 生成结果。按内容相等（<see cref="IEquatable{T}"/>）：Roslyn 据此判断"输入未变"，
     }
 }

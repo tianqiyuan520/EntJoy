@@ -1,7 +1,7 @@
-#include "../NativeDll/JobSystem.h"
-#include "../NativeDll/JobSystemInternal.h"
-#include "../NativeDll/ChaseLevScheduler.h"
-#include "../NativeDll/ChunkJobData.h"
+#include "../NativeDll/jobsystem/JobSystem.h"
+#include "../NativeDll/jobsystem/JobSystemInternal.h"
+#include "../NativeDll/scheduler/ChaseLevScheduler.h"
+#include "../NativeDll/ecs/ChunkJobData.h"
 
 #include <atomic>
 #include <chrono>

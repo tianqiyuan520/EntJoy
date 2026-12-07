@@ -35,6 +35,7 @@ namespace EntJoy.ECS
         public void SetRelationshipTarget<TRel>(Entity source, Entity target) where TRel : struct, IRelationComponent
             => RecordRelationship(OP_SET_RELATIONSHIP_TARGET, SingleRelationTypeId<TRel>(), source, target);
 
+        /// <summary>移除关系：单目标类型移除该列，多目标类型清空全部边（按关系种类改义，调用方需明确意图）。</summary>
         public void RemoveRelationship<TRel>(Entity source) where TRel : struct, IRelationComponent
         {
             var type = ComponentTypeManager.GetComponentType(typeof(TRel));
@@ -48,6 +49,7 @@ namespace EntJoy.ECS
             return type.Id;
         }
 
+        /// <summary>建立关系：单目标类型为覆盖目标（等价 SetRelationshipTarget），多目标类型为追加一条边。</summary>
         public void AddRelationship<TRel>(Entity source, Entity target) where TRel : struct, IRelationComponent
         {
             var type = ComponentTypeManager.GetComponentType(typeof(TRel));

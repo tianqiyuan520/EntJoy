@@ -22,6 +22,11 @@ namespace EntJoy.ECS.JobSystem
         internal static readonly ConcurrentDictionary<IntPtr, List<EventBufferHeader>> LiveEventBuffers = new();
         // 事件类型数组（context 指针 → 该 job 的事件类型列表，drain 时需要按类型写回 EventStream）
         internal static readonly ConcurrentDictionary<IntPtr, Type[]> LiveEventBufferTypes = new();
+        // 每次登记活跃 buffer 递增的版本：context 指针会被上下文池复用，
+        // 迟到的 drain 必须靠版本判断"这块还是不是当初那次 job"。
+        internal static readonly object LiveEventGate = new();
+        internal static readonly ConcurrentDictionary<IntPtr, long> LiveEventVersions = new();
+        private static long s_liveEventVersion;
 
         // Job 名登记 / 实体跟踪
         /// <summary>从 C++ 返回的 IntPtr 构造 JobHandle。</summary>

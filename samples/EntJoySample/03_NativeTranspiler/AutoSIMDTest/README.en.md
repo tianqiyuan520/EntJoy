@@ -17,7 +17,6 @@ Requires .NET 8, CMake, Visual Studio C++ tools, and ISPC. The current ISPC targ
 
 ## Usage notes
 
-- `ENTJOY_SAMPLE_SET=movecompare` excludes this directory. Build with the default sample set.
 - The generator validates AutoSIMD option/job combinations. A vectorization request does not guarantee SIMD; inspect diagnostics and machine code.
 - [gen_llvm_ir.bat](gen_llvm_ir.bat) emits textual IR for the first five ISPC groups. Set its ISPC path to your local installation first.
 

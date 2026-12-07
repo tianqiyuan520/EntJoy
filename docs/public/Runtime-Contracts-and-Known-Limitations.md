@@ -7,11 +7,11 @@
 
 ## 调度器生命周期
 
-- 在提交任何 Job 之前调用 `JobScheduler.Initialize()`（统一入口：native 优先，不可用时自动回退 managed）；所有 World、JobHandle 和相关资源释放后，再调用 `JobScheduler.Shutdown()`。
+- 在提交任何 Job 之前调用 `JobScheduler.Initialize()`（统一入口：native 优先，不可用时自动回退 managed；该入口显式选 `SchedulerInitPolicy.AllowFallback`，而 `NativeJobScheduler.Initialize` 默认 `RequireNativeIfPresent`——原生库文件存在却装载失败时抛错，不回退）；所有 World、JobHandle 和相关资源释放后，再调用 `JobScheduler.Shutdown()`。
 - `ManagedJobScheduler` 具有相同的初始化/关闭顺序要求。
 - `Initialize`、`Shutdown`、调度、`Complete` 和资源销毁不得并发交错。关闭期间不得提交新 Job，也不得在另一个线程继续调用调度器 API。
 - 与 `Shutdown` 竞态（gate 读到开、提交时后端已停）的任务按「取消」收尾：cleanup 照常执行，句柄按完成结束，`Complete()` 不抛异常。调用时后端本就停着属可观测拒绝，异常仍在 `Complete()` 抛出。这是容错行为，不是支持的调用方式。
-- `DrainAll()` 先 flush 隐式批，再等批任务与 work/direct 任务全部结束；热重载换模块前用它确认「旧 adapter 已无人执行」。`Complete()` / `DrainAll()` 不得在 worker 线程调用（会在 worker 上等自己相关任务）。
+- `DrainAll()` 等批任务与 work/direct 任务全部结束；热重载换模块前用它确认「旧 adapter 已无人执行」。`Complete()` / `DrainAll()` 不得在 worker 线程调用（会在 worker 上等自己相关任务）。
 - 统计结构体在 `Initialize` 时按字段指纹校验（名字/偏移/大小）；不匹配会告警并回退 managed 后端，不会带着错位布局继续读。
 - `Shutdown` 必须由初始化线程（通常是主线程）调用。worker 线程或其他线程调用关闭会被拒绝。
 - 调度器关闭后不得继续使用旧句柄、旧 World 或旧的原生视图；重新初始化后，旧句柄仍然视为失效句柄。
@@ -57,6 +57,7 @@
 - 托管安全入口拒绝关系列的可写 ref、Span 和 NativeArray 视图，包括 ComponentLookup、QueryResult 与 Chunk/Archetype；普通组件继续可写。关系值使用 `GetComponentReadOnly`、`GetReadOnlyComponentLookup`、`ReadOnlyCompN`、`GetComponentReadOnlyDataSpan/NativeArray` 或 Chunk 查询的 `GetReadOnlySpanN` 读取，更新使用 EntityManager 或 ECB。
 - 关系写入递增 RelationshipVersion；重复 Add 相同目标不改变它。带关系的查询与 lookup 在重绑、结构变化、恢复或释放后检查过期，调用方重新获取后继续使用。已取出的 ref readonly、Span、NativeArray.ReadOnly 和原始指针仍是借用，不能跨这些边界保留；原始 Chunk/独立 Archetype 的寿命由调用方保证。
 - 已登记 Job 的 Chunk 借用由调度依赖保护；无关 Archetype 的结构变更不会仅因全局版本变化中断这个 Job。主线程检查型视图与只读 lookup 按其捕获版本校验，lookup 不作为跨线程的通用读句柄。
+- `NativeArray<T>.AsSpan()` 返回可写 Span 并登记**写**声明（与索引器写入同等对待）；只读用途用 `AsReadOnlySpan()`，它登记读声明、可与其它读者并行。用 `AsSpan()` 做只读会让两个并行读者互报冲突，用 `AsReadOnlySpan()` 做写入则该写不受检测。
 - `EntityQuery.CalculateEntityCount` 和 `ToComponentDataArray` 逐实体应用关系与 Enabled 条件；MatchingArchetypes/Chunks 是候选集合。复制的组件数组与反向 NativeList 归调用方所有；`GetRelationsOf(target, Span)` 返回所需总数并写入可容纳前缀，`GetRelationsOfAll` 跨类型去重。
 - 托管 IJobEntity/IJobChunk 的 Run/Schedule 精确匹配关系类型、target ID/Version，并与 Enabled 位图取交集。零匹配 Chunk 不执行，部分匹配携带实际长度掩码，尾部无效 bit 清零；IJobEntity 自动应用掩码，IJobChunk 使用传入掩码遍历。重绑后重新计算匹配结果；关系筛选 Job 保守登记为全局读者，保护 source、target 及定位表寿命。原生调度器的托管回调遵循同一规则。
 - C++/ISPC 内核支持只读关系列；IJobEntity 关系参数接受值或 in，值参数使用局部副本，ref/out 在编译期拒绝（EJ2021/NT036）。IJobChunk 使用只读 Span/NativeArray getter，原生转译拒绝可写关系 getter。
@@ -75,7 +76,9 @@
 ## ECS 查询和组件布局
 
 - 查询缓存以完整条件区分身份，哈希相同仍比较条件及所需组件的有序列表。缓存项保存条件数组快照；缓存命中的查找借用调用参数，不复制数组。
-- 带 `WithChanged` 的查询按当前帧变更位重新筛选，数据变更或清除变更位后，调度缓存会重新收集匹配 chunk。当前变更粒度为 chunk 内任意实体的帧级标记，版本阈值筛选不受支持，`ChangedSince` 报 `NotSupportedException`。
+- 原生作业写入的列在进入块体时置列级变更位：`IJobChunk` 由块访问是否只读决定，`IJobEntity` 由参数是 `ref`/`out`（写）还是 `in`（只读）决定。链路是 `ChunkJobData.requiredColumnIndices` + `changedColumnMask`，每块一次 OR，不逐实体记账。只读访问不置位。
+
+- 带变更过滤的查询按当前帧变更位重新筛选，数据变更或清除变更位后，调度缓存会重新收集匹配 chunk。`WithChanged()` 的粒度是 chunk 内任意实体的帧级标记，`WithChanged<T>()` 收敛到 T 那一列的块级标记（每列一位，8 字节/64 列）。版本阈值筛选不受支持，`ChangedSince` 报 `NotSupportedException`。
 - 组件列、共享值、泛型指针访问和原生转译使用 C# 无托管引用值类型的实际内存布局；`bool` / `char` 保持其 C# 大小。普通组件包含托管引用时注册失败；managed shared 仍存独立旁表索引。
 - `SetComponent<T>` 等待相关已登记作业，覆盖前销毁旧值，并更新变更位及版本。内部批量写入按实体代次检查，跳过已回收 ID 的旧引用。
 - 原生事件缓冲使用相同的 C# 元素大小，当前元素大小须为 4 的整数倍。
@@ -119,8 +122,8 @@ EntJoy 在读写点按「Job 执行上下文」登记持有者（写者或读者
 - **拦截窗口从"某 worker 首次访问该容器"开始**（声明是**惰性登记**的）：
   写声明在 job 内首次写时登记（`AtomicSafetyHandle.TryAcquireWriteContext`），读登记在 job 内首次读时登记（`RegisterRead`），二者都在 job 结束（`Complete()`）时按执行上下文释放。
   ⇒ `Schedule()` 返回后、任何 worker 尚未触碰该容器之前的**短暂窗口内**，主线程访问不会被拦（此时确实没有任何 job 持有该容器）。
-  这是"登记开销只在真正访问时付"的代价，**不是缺陷**；需要严格顺序时请先 `Complete()` 再访问，或按 job 依赖串行化。
-  （该惰性语义曾使 `ParallelReadWriteContainmentTests` 的"40 次重试赌 worker 先写"在 CI 上出现假失败，测试已改为确定性握手，见 `docs/public/NativeArray-Index-Safety-Overhead-and-Fixes.md` §十。）
+  这是"登记开销只在真正访问时付"的代价；需要严格顺序时请先 `Complete()` 再访问，或按 job 依赖串行化。
+  该惰性语义下，测试不能用"多试几次"赌 worker 先写：用例改为显式握手，把 job 钉在拦截窗口内（见 `NativeArray-Index-Safety-Overhead-and-Fixes.md` 第八节）。
 - **异常文本**（测试与工具依赖，勿改动）：
   - Job 间写冲突（写入点，经 `Complete()` 以 `AggregateException` 重抛）：`"NativeContainer already being written by another parallel job (ctx={ctx} vs {existing}); schedule it after that job with a dependency, or use separate containers."`
   - 主线程读 × Job 写：`"NativeContainer is being written by an active job; Complete() before accessing it from the main thread."`
@@ -135,24 +138,23 @@ EntJoy 在读写点按「Job 执行上下文」登记持有者（写者或读者
   - 主线程访问：约 2.7ns/次（`ctx==0`，只做状态/版本/持有者判定，不登记）。
   - **Job 内、同线程反复访问同一容器：约 0.8ns/次**（命中 thread-static 快路径，见下）。
   - Job 内经 `NativeArray` 索引器跨容器访问（如每元素 2 读 2 写）：残余检查约 1.7ns/访问；同一 job 改用 `AsSpan()` 后残余为 0，实测整任务 **2.1~2.2x** 加速。
-- 可通过 `SafetyChecksEnabled=false` 或编译期全关安全宏（`-p:DefineConstants=`）彻底关闭，关闭后不再检测冲突。
+- 通过编译期宏控制：Debug 定义 `ENTJOY_SAFETY`，Release 定义 `ENTJOY_SAFETY_BOUNDS`；`-p:DefineConstants=` 可全部关闭，关闭后不再检测冲突。
 - 依赖调度之下冲突不会误报：前一 Job 结束即释放其对容器的主持有声明，后继 Job 正常接续。冲突检测只在运行时出现真正交错的访问时才触发，并非调度期确定性检测。
 
 ### 登记机制与四条必须保持的顺序/唯一性契约
 
 读写持有登记的状态由 `SafetyHandleManager` 维护，其中有四处是**正确性前提**，改动前请先读此处与代码注释：
 
-1. **写声明按 Job 完成点释放，不得按 tile 释放。** 同一 Job 的所有 tile 共享一个执行上下文（ctx），逐 tile 释放会先把该 ctx 的 `_ctxWrites` 条目移除，而仍在运行的 tile 随后登记时会把 index 写进一份被丢弃的 list，释放循环再也扫不到它 → `_writerCtx[index]` 永久残留该 ctx，`Complete()` 后主线程访问被**永久误拦**。`ReleaseWritesForContext` 的实现是 `TryRemove(ctx)` + 清空该 list（`AtomicSafetyHandle.cs`）；ctx 为每次调度唯一，故条目必须移除，否则字典随 Job 数无界增长。
-2. **读者计数登记的校验必须在 `set.Add` 之后。** 若「先校验条目现役、再 Add」，两步之间条目可能被并发释放移除，`+1` 会落在已丢弃的集合上而永不配对 → `_readerCount` 永久为正，同样导致主线程被永久误拦。
+1. **写声明按 Job 完成点释放，不得按 tile 释放。** 同一 Job 的所有 tile 共享一个执行上下文（ctx）。`TryAcquireWriteContext` 先以 CAS 发布 `_writerCtx[index] = ctx`，再把 index 登记进该 ctx 的定长声明槽，登记失败立即撤销发布；`ReleaseWritesForContext` 按声明槽逐条清 `_writerCtx`，`ReleaseReadsForContext` 随后回收槽位。发布、登记、释放必须成对且都在 job 完成点发生，否则 `_writerCtx[index]` 永久残留该 ctx，`Complete()` 后主线程访问与后续 Job 写入被**永久拒绝**。声明槽是初始化期分配的定长表（256 个 ctx 槽 × 64 条声明），槽位在 job 结束时可复用，登记路径不分配。超出上限即抛：并发上下文超过 256 抛 `Out of parallel job declaration slots`，单个 job 登记的容器数超过 64 抛 `A parallel job touched too many NativeContainers`。ctx 取值按后端不同：Native 后端是上下文池地址（16 字节对齐），Managed 后端是从 2^40 起的递增计数，诊断时不要跨后端比较该数值。2. **读者计数的 `+1` 必须与「首次声明」判定在同一把锁内。** 若「先判条目现役、再 Add」，两步之间条目可能被并发释放移除，`+1` 会落在已丢弃的声明上而永不配对 → `_readerCount` 永久为正，同样导致主线程被永久误拦。`RegisterRead` 的写法是锁内 `DeclareRead` 返回是否首次、首次才 `Interlocked.Increment`。
 
 3. **「已完成」的发布必须晚于声明释放。** 完成计数（`ManagedCompletion.Remaining`）归零发生在释放之前；若完成判定只看计数，主线程会在「计数已归零、声明未释放」的窗口内 `Complete()` 返回并立即访问容器 → 被误拦。Managed 侧用 `_declReleased` 门把发布推到释放之后（`Signal` 中：释放写/读声明 → 置位 → `_done.Set()`）。
 4. **并行冲突检测的 ctx 必须每次调度唯一。** 不得用池化对象的哈希充当 ctx（box 复用 ⇒ 相邻两次 Job 同 ctx ⇒ 幂等写登记与 `_readMark` 快路径跨 job 串味）。Managed 侧由 `ManagedJobScheduler.NextCtx()` 分配，tile 从所属 Job 的 completion 取，槽位复用时 `Reset` 清 `HostCtx`。
 
-前两条先在 Native 后端实测复现（`tools/SafetyLockOverheadBench/repro`，N=262144 / batch=16384，曾于第 14 次尝试触发）、修复后 0 触发的回归项；第 3、4 条属 Managed 回退后端的同一根因族（2026-09-16 修复，见 `NativeArray-Index-Safety-Overhead-and-Fixes.md` §七）。四条都由测试 `MultiTileWriteJob_AfterComplete_MainThreadNotBlocked`、`RepeatedParallelReadJobs_NoReaderCountLeak` 与探针 `tools/SafetyInterceptProbe` 持续守护。
+四条契约都有回归护栏：`MultiTileWriteJob_AfterComplete_MainThreadNotBlocked`、`RepeatedParallelReadJobs_NoReaderCountLeak`、`ReadClaimReleaseTests` 与探针 `tools/SafetyInterceptProbe`。
 
-另有两条性能相关的实现约束：`RegisterRead` 的 thread-static 快路径以 `(读声明代际, ctx, 容器 index, 句柄代际)` 为键，命中即返回；句柄代际参与比较是防 ABA 的前提（index 释放后被复用时代际必递增，缓存自动失效）；**读声明代际（`_readMarkEpoch`）参与比较**是防「ctx 复用」的前提 —— native ctx 来自 `ContextPool`（指针可被复用），只靠 `(ctx,index,version)` 命中的旧缓存会让新 Job 跳过登记，使读者计数偏少、主线程拦截失效。
+另有一条实现约束：读快路径的标记是每容器一个 `long`，值为 `(epoch << 32) | (uint)ctx`，命中即返回；未命中才进 `RegisterRead`。`_readMarkEpoch` 由 `ReleaseReadsForContext` 原子自增 ⇒ 任何 Job 结束都令全部标记失效，这是防「ctx 复用」的前提：native ctx 来自上下文池（指针可复用），只按 `(ctx, 容器)` 命中会让新 Job 跳过登记，读者计数偏少、主线程拦截失效。句柄代际不参与该标记——索引器在比对标记之前先校验 state 与 version，陈旧句柄到不了标记比对。
 
-**第 5 条契约（2026-09-26 修）**：**读者声明必须与写声明同在 Job 完成点释放，不得按 tile 释放。** 所有 tile 共享一个 ctx，任一 tile 结束就 `ReleaseReadsForContext(ctx)` 会把整个 ctx 的读者计数清零，而兄弟 tile 仍在执行；主线程随后的访问因此不再被拦截（Native 后端曾按 tile 释放，Managed 后端本就是完成点释放 —— 两条后端行为不一致）。回归用例：`ReadClaimReleaseTests.SiblingTileStillRunning_MainThreadAccess_MustBeIntercepted`（双后端都跑）。
+**第 5 条契约**：**读者声明必须与写声明同在 Job 完成点释放，不得按 tile 释放。** 所有 tile 共享一个 ctx，任一 tile 结束就 `ReleaseReadsForContext(ctx)` 会把整个 ctx 的读者计数清零，而兄弟 tile 仍在执行；主线程随后的访问因此不再被拦截。回归用例：`ReadClaimReleaseTests.SiblingTileStillRunning_MainThreadAccess_MustBeIntercepted`（双后端都跑）。
 
 ### ⚠ 跨 Job 共享的容器必须用 `GetUnsafePtr()` 访问（**不能用索引器**）
 
@@ -165,9 +167,7 @@ System.AggregateException: One or more scheduled C# jobs failed.
        (ctx=… vs …); schedule it after that job with a dependency, or use separate containers.
 ```
 
-为什么：写跟踪的粒度是**容器**而不是索引区间，且以"Job 执行上下文（ctx）"为持有者标识 —— 并列的两个 Job ctx 不同，
-第二个 Job 写同一容器即判定冲突（见上文「Job 间冲突（写-写）」）。这是**设计使然**（框架无法证明两段区间不相交），
-不是 bug；`CreateView` 出来的共享视图句柄（`ExemptWriteTracking`）不受此限，但那是给"外部内存视图"用的。
+原因：写跟踪的粒度是容器而不是索引区间，并以「Job 执行上下文（ctx）」为持有者标识——并列的两个 Job ctx 不同，第二个 Job 写同一容器即判定冲突（见上文「Job 间冲突（写-写）」）。`SafetyHandleManager.ExemptWriteTracking(handle)` 对**单个句柄整体**关闭持有跟踪：调用后该句柄在主线程与 Job 中都不再被拦，框架用它给 `CreateView` 出来的外部内存视图开豁免，应用的自有句柄如需同样的"外部所有权"语义也可以这样用。
 
 **实测症状（CPU 百万同屏工程，2026-09-13）**：把 `YSort` 的直方图阶段新增的 `Keys[i] = key`（索引器）从
 `histPtr[key]++`（裸指针）风格改写成索引器后，47 个直方图 Job 并列写同一 `Keys` 数组
@@ -322,7 +322,7 @@ Enabled、关系过滤、多 Archetype、复杂计算和调度依赖不在此矩
 ## SharedBlob 和调试 pin
 
 - `SharedBlob<T>` 是带显式引用计数的值类型。复制其值不会自动增加引用计数；需要共享副本时必须调用 `Clone()`，每个成功的 `Clone()` 对应一次 `Dispose()`。
-- `MemoryAddress.GetAddress`/`GetArrayAddress` 仅用于调试，会固定对象。调试流程结束必须调用 `MemoryAddress.ReleaseAll()`；不得将返回地址用于对象生命周期之外。
+- 固定对象只经 `NativeArray.FromExternalPtr` 显式声明；该 API 不拥有外部内存，调用方自行保证生命周期，无需额外释放调用。
 
 ## 已知设计限制（不是实现性 bug）
 
@@ -332,7 +332,7 @@ Enabled、关系过滤、多 Archetype、复杂计算和调度依赖不在此矩
 - ECS 结构性 API 仍是主线程模型；并发调用属于未定义的应用层行为，即使底层容器本身具备部分线程安全能力。
 - `SharedBlob<T>` 的值复制不增加引用计数，跨系统共享必须使用 `Clone()`。
 - 重复 `JobSystem_ReleaseHandle` 属未定义行为：C ABI 的句柄是不带代次的裸指针，无法区分「已释放」与「已被复用」；托管层用槽位 + 代次拦截，裸 C/C++ 调用方需自行保证只释放一次。
-- 隐式批（`ImplicitBatch` / `BatchScope`）两个后端都支持，但语义不同：native 把一帧的多个 job 攒到 `EndFrame` 一次 `ScheduleBatch` 提交；managed 没有跨语言调用可摊薄，`Add` 即调度，`EndFrame` 只收集句柄。
+- 隐式批收集层已移除；成批提交请用 `BatchScope`（显式 Add/Submit/CompleteAll），语义在两个后端一致。
 - 丢弃未完成、未释放的 `JobHandle` 会泄漏槽位与原生所有权（结构体无终结器，框架无法判定「确定不要了」）；`Shutdown` 的 `ReleaseAll` 只兜底清理仍登记的句柄。
 - 调试 pin 地址只在对象保持存活且未释放 pin 时有效；不得缓存到业务生命周期。
 - Job 之间的冲突检测只覆盖「写-写」：不同 Job 对同一容器的并发读（读读共享）或读-写组合不作为 Job 间冲突检测目标，并行读写同一容器时的确定性需由上层保证。主线程与 Job 的任意读/写组合则由上述「主线程访问拦截」覆盖。
@@ -416,3 +416,10 @@ CI 全绿证明已覆盖路径通过；发布前仍应在目标平台运行 sani
 - 类型化 Native 调度在分配上下文前准备回调与清理指针；Raw 调度从调用开始接管上下文，负责提交失败时的清理。成功提交后的依赖登记使用既有句柄所有权回滚路径，类型化入口不会重复清理已接管的上下文。
 - 带非空 `ThreadCounter` 的调度重载报 `NotSupportedException`；空计数器转发普通调度入口并保留原依赖。
 - ECB 在分配和写命令前检查字节数、元素数与容量溢出。共享销毁的字节区和销毁表槽位一起预留；失败不推进任一计数，成功预留后的有效载荷由生产者独立写入。Playback 仍要求全部生产者先完成。
+
+## 同步执行与未初始化提交
+
+- `Run` 路径不发布句柄、不注册作业名与诊断 id；诊断仪表里看不到这些作业。
+- 同步执行抛出的 C++ 异常统一为 `InvalidOperationException`，异常文本为原始 `what()`。
+- 未调 `JobScheduler.Initialize()` 就提交时，四类入口都会自行启动调度器；不再抛「尚未初始化」。
+- 若要保留显式报错的行为，需在提交前自行检查调度器状态。

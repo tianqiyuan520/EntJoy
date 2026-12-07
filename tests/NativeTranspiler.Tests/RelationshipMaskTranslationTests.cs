@@ -59,7 +59,7 @@ public struct Value { public int Count; }
 public struct SelectedEntity : IJobEntity { public void Execute(ref Value value) { value.Count++; } }");
             Assert.DoesNotContain(emitted.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
             Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", emitted.Cpp);
-            Assert.Contains(backend == "Cpp" ? "!__queryMask.IsEnabled(__entity_index)" : "__query_bits[__entity_index >> 6]", emitted.Cpp);
+            Assert.Contains(backend == "Cpp" ? "EntityMatchMask::LowestBit(__word_bits)" : "__query_bits[__entity_index >> 6]", emitted.Cpp);
             Assert.Contains("NativeTranspiled_GetAbiVersion()", emitted.Cpp);
         }
 
@@ -72,14 +72,15 @@ public struct Value { public int Count; }
 [NativeTranspile(Target = BackendTarget.Cpp)]
 public struct SelectedEntity : IJobEntity { public void Execute(ref Value value) { value.Count++; } }");
             Assert.DoesNotContain(emitted.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
-            var start = emitted.Cpp.IndexOf("if (__queryMask.Length == 0)");
+            var start = emitted.Cpp.IndexOf("if (__queryMask.Length == 0 || __queryMask.AllEnabled())");
             Assert.True(start >= 0);
-            var maskCheck = emitted.Cpp.IndexOf("!__queryMask.IsEnabled(__entity_index)", start);
+            var maskCheck = emitted.Cpp.IndexOf("EntityMatchMask::LowestBit(__word_bits)", start);
             Assert.True(maskCheck > start);
             var unfiltered = emitted.Cpp.Substring(start, maskCheck - start);
             Assert.Contains("for (int __entity_index", unfiltered);
             Assert.Contains("else", unfiltered);
             Assert.DoesNotContain("__queryMask.IsEnabled", unfiltered);
+            Assert.Contains("__queryMask.Word(__mask_word)", unfiltered);
         }
 
         [Fact]

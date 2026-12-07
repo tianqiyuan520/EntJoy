@@ -115,15 +115,13 @@ namespace EntJoy.ECS
             }
         }
         /// <summary>
-        /// _chunkList 的零拷贝只读视图，供调度与查询热路径遍历（不再每次 new List 拷贝）。
-        /// 前提是同线程顺序模型：构建快照期间主线程不做结构变更。
+        /// _chunkList 的零拷贝只读视图，供调度与查询热路径遍历。前提是同线程顺序模型：构建快照期间主线程不做结构变更。
         /// </summary>
         public ReadOnlySpan<Chunk> ChunkSpan
         {
             get
             {
-                // .NET 10+ 签名：CollectionsMarshal.AsSpan(List<T>?) 为无 ref 重载
-                //（旧 ref 重载在本机 SDK 10 下解析为 CS1615）。
+                // .NET 10+ 的 CollectionsMarshal.AsSpan(List<T>?) 是无 ref 重载（带 ref 会解析为 CS1615）。
                 // 返回 List 底层数组的零拷贝视图（List<T> 为引用类型，别名零拷贝）。
                 return CollectionsMarshal.AsSpan(_chunkList);
             }
@@ -221,9 +219,11 @@ namespace EntJoy.ECS
             int id = componentType.Id;
             if ((uint)id < (uint)_componentColumns.Length)
             {
+                // 数组在构造时按列填好，0 就是"本原型没有这一列"，不必再查字典。
                 column = _componentColumns[id] - 1;
-                if (column >= 0) return true;
+                return column >= 0;
             }
+            // id 超出密集数组覆盖范围（稀疏 id），只能回落字典。
             return componentTypeRecorder.TryGetValue(componentType, out column);
         }
 

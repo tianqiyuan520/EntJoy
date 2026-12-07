@@ -53,7 +53,7 @@ namespace EntJoy.ECS.Tests
         {
             using var world = CreateWorld(3, 2);
             int inChunks = 0;
-            foreach (var chunk in world.Query<ProbePos>().Chunks())
+            foreach (var chunk in world.Query<ProbePos>())
             {
                 var column = chunk.Span<ProbePos>();
                 for (int i = 0; i < column.Length; i++) column[i].Value = 1;

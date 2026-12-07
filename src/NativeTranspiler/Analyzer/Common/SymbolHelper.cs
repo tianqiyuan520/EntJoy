@@ -91,6 +91,27 @@ namespace NativeTranspiler.Analyzer
         /// 将 C# 标识符转为安全的 C++/ISPC 标识符。
         /// 处理：首数字前缀 _、C++ 关键字后缀 _、Unicode 转 ASCII、空输入
         /// </summary>
+        /// <summary>
+        /// 命名空间在导出名里的记号：全局命名空间用 `g`，其余用 sanitize 后的全名。
+        /// 全局命名空间 `ToDisplayString()` 是 `&lt;global namespace&gt;`，直接 sanitize 会把
+        /// 尖括号和空格变成下划线（`_global_namespace_`），既长又带空段。
+        /// </summary>
+        internal static string NamespaceToken(INamespaceSymbol? ns)
+            => ns == null || ns.IsGlobalNamespace ? "g" : Sanitize(ns.ToDisplayString());
+
+        /// <summary>把连续下划线压成一个，避免拼接出的空段。</summary>
+        internal static string CollapseUnderscores(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return name;
+            var sb = new System.Text.StringBuilder(name.Length);
+            foreach (char ch in name)
+            {
+                if (ch == '_' && sb.Length > 0 && sb[sb.Length - 1] == '_') continue;
+                sb.Append(ch);
+            }
+            return sb.ToString();
+        }
+
         public static string Sanitize(string input)
         {
             if (string.IsNullOrEmpty(input))

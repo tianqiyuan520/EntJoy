@@ -58,7 +58,7 @@ public struct UnsafePtrJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__UnsafePtrJob_Execute(",
+            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job_g_UnsafePtrJob_Execute(",
                 System.StringComparison.Ordinal);
             Assert.True(fn >= 0, GeneratorHarness.Fail(result, "形状没有被生成"));
             int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
@@ -99,7 +99,7 @@ public struct ThisFieldJob : IJobChunk
 
             Assert.True(text.Contains("ThisFieldJob_Execute"), GeneratorHarness.Fail(result, "形状没有被生成"));
             // 只看**产物函数体**：CMakeLists.txt 样板里本来就含 `__ENTJOY_UNSUPPORTED` 字样。
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__ThisFieldJob_Execute(",
+            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job_g_ThisFieldJob_Execute(",
                 System.StringComparison.Ordinal);
             Assert.True(fn >= 0, GeneratorHarness.Fail(result, "找不到产物函数定义"));
             int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
@@ -172,7 +172,7 @@ public struct UnsafeBlockJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__UnsafeBlockJob_Execute(",
+            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job_g_UnsafeBlockJob_Execute(",
                 System.StringComparison.Ordinal);
             Assert.True(fn >= 0, GeneratorHarness.Fail(result, "形状没有被生成"));
             int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
@@ -209,7 +209,7 @@ public struct UncheckedChunkJob : IJobChunk
 ");
             _out.WriteLine(chunk.Cpp);
             string text = chunk.Cpp.Replace("\r\n", "\n");
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__UncheckedChunkJob_Execute(",
+            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job_g_UncheckedChunkJob_Execute(",
                 System.StringComparison.Ordinal);
             Assert.True(fn >= 0, GeneratorHarness.Fail(chunk, "chunk 形状没有被生成"));
             int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
@@ -237,7 +237,7 @@ public struct UncheckedEntityJob : IJobEntity
 }
 ");
             _out.WriteLine(entity.Cpp);
-            string entityBody = CppFunctionBody(entity.Cpp, "SharpNative_Job__global_namespace__UncheckedEntityJob_Execute");
+            string entityBody = CppFunctionBody(entity.Cpp, "SharpNative_Job_g_UncheckedEntityJob_Execute");
             Assert.True(entityBody.Length > 0, GeneratorHarness.Fail(entity, "entity 形状没有被生成"));
             Assert.Contains("__ENTJOY_UNSUPPORTED", entityBody);
         }
@@ -278,7 +278,7 @@ public struct SwitchConstJob : IJobChunk
 ");
             _out.WriteLine(constant.Cpp);
             string text = constant.Cpp.Replace("\r\n", "\n");
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__SwitchConstJob_Execute(",
+            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job_g_SwitchConstJob_Execute(",
                 System.StringComparison.Ordinal);
             Assert.True(fn >= 0, GeneratorHarness.Fail(constant, "switch 形状没有被生成"));
             int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
@@ -315,7 +315,7 @@ public struct SwitchPatternJob : IJobChunk
     }
 }
 ");
-            string patternBody = CppFunctionBody(pattern.Cpp, "SharpNative_Job__global_namespace__SwitchPatternJob_Execute");
+            string patternBody = CppFunctionBody(pattern.Cpp, "SharpNative_Job_g_SwitchPatternJob_Execute");
             Assert.True(patternBody.Length > 0, GeneratorHarness.Fail(pattern, "pattern 形状没有被生成"));
             Assert.Contains("__ENTJOY_UNSUPPORTED", patternBody);
         }

@@ -23,7 +23,5 @@ namespace EntJoy.Collections
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void SetCurrentContext(nint ctx) => _currentContext = ctx;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void ClearCurrentContext() => _currentContext = 0;
     }
 }

@@ -1,40 +1,55 @@
 cmake_minimum_required(VERSION 3.20)
 project(EntJoyJobSystemTests LANGUAGES CXX)
 
+# PROJECT_UTF8_APPLIED: 源文件为 UTF-8 无 BOM 且含中文注释；统一按 UTF-8 读，
+# 否则 MSVC 按本地代码页解释会让注释吃掉换行（C2059/C2143 级联错误）。
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# NativeDll 源码按职责分目录；这里统一给出包含路径，测试源里就不必逐个写子目录。
+set(NATIVE_DLL_INCLUDE_DIRS
+    ../../src/NativeDll
+    ../../src/NativeDll/api
+    ../../src/NativeDll/scheduler
+    ../../src/NativeDll/jobsystem
+    ../../src/NativeDll/ecs
+    ../../src/NativeDll/simd
+    ../../src/NativeDll/include
+    ../../src/NativeDll/runtime
+    ../../src/NativeDll/debug
+)
+# 作业核心的源清单：各测试目标共用，避免同一份列表重复 8 遍。
+set(JOBSYSTEM_CORE
+    ../../src/NativeDll/jobsystem/JobSystem.cpp
+    ../../src/NativeDll/jobsystem/JobSystem_Error.cpp
+    ../../src/NativeDll/jobsystem/JobSystem_State.cpp
+    ../../src/NativeDll/jobsystem/JobSystem_Tiles.cpp
+    ../../src/NativeDll/jobsystem/JobSystem_Scheduler.cpp
+    ../../src/NativeDll/jobsystem/JobProfiler.cpp
+    ../../src/NativeDll/debug/JobDebuggerGUI.cpp
+    ../../src/NativeDll/scheduler/ChaseLevScheduler.cpp
+)
+set(JOBSYSTEM_CORE_WITH_EXPORTS ${JOBSYSTEM_CORE} ../../src/NativeDll/api/Exports.cpp)
+
+include_directories(${NATIVE_DLL_INCLUDE_DIRS})
+
 add_executable(JobSystemTests
     JobSystemTests.cpp
-    ../../src/NativeDll/JobSystem.cpp
-    ../../src/NativeDll/JobSystem_State.cpp
-    ../../src/NativeDll/JobSystem_Tiles.cpp
-    ../../src/NativeDll/JobSystem_Scheduler.cpp
-    ../../src/NativeDll/JobProfiler.cpp
-    ../../src/NativeDll/JobDebuggerGUI.cpp
-    ../../src/NativeDll/ChaseLevScheduler.cpp
+    ${JOBSYSTEM_CORE}
 )
 
 add_executable(AssistLifetimeTests
     AssistLifetimeTests.cpp
-    ../../src/NativeDll/JobSystem.cpp
-    ../../src/NativeDll/JobSystem_State.cpp
-    ../../src/NativeDll/JobSystem_Tiles.cpp
-    ../../src/NativeDll/JobSystem_Scheduler.cpp
-    ../../src/NativeDll/JobProfiler.cpp
-    ../../src/NativeDll/JobDebuggerGUI.cpp
-    ../../src/NativeDll/ChaseLevScheduler.cpp
+    ${JOBSYSTEM_CORE}
 )
 
 add_executable(ChaseLevIntegrationTests
     ChaseLevIntegrationTests.cpp
-    ../../src/NativeDll/JobSystem.cpp
-    ../../src/NativeDll/JobSystem_State.cpp
-    ../../src/NativeDll/JobSystem_Tiles.cpp
-    ../../src/NativeDll/JobSystem_Scheduler.cpp
-    ../../src/NativeDll/JobProfiler.cpp
-    ../../src/NativeDll/JobDebuggerGUI.cpp
-    ../../src/NativeDll/ChaseLevScheduler.cpp
+    ${JOBSYSTEM_CORE}
 )
 
 add_executable(SparseTileDequeTests
@@ -66,53 +81,21 @@ add_executable(AffinityMaskTests
     AffinityMaskTests.cpp
 )
 
-add_executable(ImplicitBatchTests
-    ImplicitBatchTests.cpp
-    ../../src/NativeDll/JobSystem.cpp
-    ../../src/NativeDll/JobSystem_State.cpp
-    ../../src/NativeDll/JobSystem_Tiles.cpp
-    ../../src/NativeDll/JobSystem_Scheduler.cpp
-    ../../src/NativeDll/JobProfiler.cpp
-    ../../src/NativeDll/JobDebuggerGUI.cpp
-    ../../src/NativeDll/ChaseLevScheduler.cpp
-)
-
 # Test3 覆盖"提交 defer 窗口"的**公开**契约（JobSystem_SubmitDeferBump/Flush）⇒ 需链接 Exports.cpp。
 add_executable(ShutdownFinalizeTests
     ShutdownFinalizeTests.cpp
-    ../../src/NativeDll/Exports.cpp
-    ../../src/NativeDll/JobSystem.cpp
-    ../../src/NativeDll/JobSystem_State.cpp
-    ../../src/NativeDll/JobSystem_Tiles.cpp
-    ../../src/NativeDll/JobSystem_Scheduler.cpp
-    ../../src/NativeDll/JobProfiler.cpp
-    ../../src/NativeDll/JobDebuggerGUI.cpp
-    ../../src/NativeDll/ChaseLevScheduler.cpp
+    ${JOBSYSTEM_CORE_WITH_EXPORTS}
 )
 
 # Item 1（打包 plain IJob 批）：链接 Exports.cpp 以便同时覆盖导出层的 run 分组逻辑。
 add_executable(PackedBatchTests
     PackedBatchTests.cpp
-    ../../src/NativeDll/Exports.cpp
-    ../../src/NativeDll/JobSystem.cpp
-    ../../src/NativeDll/JobSystem_State.cpp
-    ../../src/NativeDll/JobSystem_Tiles.cpp
-    ../../src/NativeDll/JobSystem_Scheduler.cpp
-    ../../src/NativeDll/JobProfiler.cpp
-    ../../src/NativeDll/JobDebuggerGUI.cpp
-    ../../src/NativeDll/ChaseLevScheduler.cpp
+    ${JOBSYSTEM_CORE_WITH_EXPORTS}
 )
 
 add_executable(CopiedContextTests
     CopiedContextTests.cpp
-    ../../src/NativeDll/Exports.cpp
-    ../../src/NativeDll/JobSystem.cpp
-    ../../src/NativeDll/JobSystem_State.cpp
-    ../../src/NativeDll/JobSystem_Tiles.cpp
-    ../../src/NativeDll/JobSystem_Scheduler.cpp
-    ../../src/NativeDll/JobProfiler.cpp
-    ../../src/NativeDll/JobDebuggerGUI.cpp
-    ../../src/NativeDll/ChaseLevScheduler.cpp
+    ${JOBSYSTEM_CORE_WITH_EXPORTS}
 )
 target_include_directories(CopiedContextTests PRIVATE ../../src/NativeDll)
 target_compile_definitions(CopiedContextTests PRIVATE ENTJOY_TESTING JOB_SYSTEM_EXPORT NOMINMAX)
@@ -124,13 +107,7 @@ endif()
 # （RunWithTimeout → DumpState → abort）。见该文件头部的形态说明。
 add_executable(WakeLivenessTests
     WakeLivenessTests.cpp
-    ../../src/NativeDll/JobSystem.cpp
-    ../../src/NativeDll/JobSystem_State.cpp
-    ../../src/NativeDll/JobSystem_Tiles.cpp
-    ../../src/NativeDll/JobSystem_Scheduler.cpp
-    ../../src/NativeDll/JobProfiler.cpp
-    ../../src/NativeDll/JobDebuggerGUI.cpp
-    ../../src/NativeDll/ChaseLevScheduler.cpp
+    ${JOBSYSTEM_CORE}
 )
 
 target_include_directories(JobSystemTests PRIVATE
@@ -162,10 +139,6 @@ target_include_directories(MPMCInjectorTests PRIVATE
 )
 
 target_include_directories(AffinityMaskTests PRIVATE
-    ../../src/NativeDll
-)
-
-target_include_directories(ImplicitBatchTests PRIVATE
     ../../src/NativeDll
 )
 
@@ -221,8 +194,6 @@ if(MSVC)
     target_compile_options(MPMCInjectorTests PRIVATE /utf-8 /O2 /Ob2 /Oi /Ot /arch:AVX2 /MP)
     target_compile_definitions(MPMCInjectorTests PRIVATE NDEBUG NOMINMAX)
 
-    target_compile_options(ImplicitBatchTests PRIVATE /utf-8 /O2 /Ob2 /Oi /Ot /arch:AVX2 /MP)
-    target_compile_definitions(ImplicitBatchTests PRIVATE NDEBUG NOMINMAX)
 
     target_compile_options(ShutdownFinalizeTests PRIVATE /utf-8 /O2 /Ob2 /Oi /Ot /arch:AVX2 /MP)
     target_compile_definitions(ShutdownFinalizeTests PRIVATE NDEBUG NOMINMAX)
@@ -272,9 +243,9 @@ endforeach()
 
 set_tests_properties(JobSystemTests ChaseLevIntegrationTests PROPERTIES LABELS "JobSystem;Dependencies;Concurrency")
 set_tests_properties(AssistLifetimeTests WakeLivenessTests PROPERTIES LABELS "JobSystem;Concurrency;Deadlock")
-set_tests_properties(ImplicitBatchTests ShutdownFinalizeTests PackedBatchTests CopiedContextTests PROPERTIES LABELS "JobSystem;Lifetime;Memory")
 set_tests_properties(JobContextPoolTests PROPERTIES LABELS "JobSystem;Memory;Concurrency")
 set_tests_properties(AffinityMaskTests PROPERTIES LABELS "JobSystem;Affinity")
+set_tests_properties(ShutdownFinalizeTests PackedBatchTests CopiedContextTests PROPERTIES LABELS "JobSystem;Lifetime;Memory")
 set_tests_properties(MPMCInjectorTests SparseTileDequeTests SparseTileDequeSmoketest SparseTileDequeTrace PROPERTIES LABELS "JobSystem;Concurrency")
 if(WIN32)
     set_tests_properties(SimdValueShiftSSE4Tests SimdValueShiftAVX2Tests PROPERTIES LABELS "NativeTranspiler;SIMD")

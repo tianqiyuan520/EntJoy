@@ -12,17 +12,19 @@ namespace EntJoy.ECS.SourceGenerator
     {
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
-            var arities = context.SyntaxProvider
-                .CreateSyntaxProvider(
-                    predicate: static (node, _) => TupleQuerySyntax.IsCandidate(node, Config.QueryMethod),
-                    transform: static (ctx, ct) => TupleQuerySyntax.GetArity(ctx, ct, Config.WorldFullName))
-                .Where(static arity => arity > 0)
-                .Collect();
+            var arities = ArityScan.For(context, Config.QueryMethod, Config.WorldFullName);
 
             context.RegisterSourceOutput(context.CompilationProvider.Combine(arities), static (spc, input) =>
             {
                 var unique = new SortedSet<int>();
-                if (input.Left.AssemblyName == "EntJoy.ECS")
+                // 定义 World 的那个程序集就是库本体：它自己的 API 需要 1/2 元查询族（World.Query<T0>/<T0,T1> 的返回类型），
+                // 而 1/2 元的 chunk 三件套是库内手写的，消费方不能再生成一份同名类型。判据取自符号，不写死程序集名。
+                // 定义 World 且没有引用已编译好的 ECS（源码内嵌 + 残留 DLL 的情形）才补 1/2 元：
+                // 否则两处都会定义 QuerySelection<T0>，显式使用时 CS0433。
+                bool isEcsLibrary = input.Left.GetTypeByMetadataName(Config.WorldFullName)?.ContainingAssembly is { } worldAssembly
+                    && SymbolEqualityComparer.Default.Equals(worldAssembly, input.Left.Assembly)
+                    && input.Left.GetTypeByMetadataName(Config.QuerySelectionMetadataName) == null;
+                if (isEcsLibrary)
                 {
                     unique.Add(1);
                     unique.Add(2);
@@ -31,11 +33,11 @@ namespace EntJoy.ECS.SourceGenerator
                     if (arity > 2) unique.Add(arity);
 
                 foreach (int arity in unique)
-                    spc.AddSource($"QueryTuple_{arity}.g.cs", SourceText.From(GenerateTuple(arity), Encoding.UTF8));
+                    spc.AddSource($"QueryTuple_{arity}.g.cs", SourceText.From(GenerateTuple(arity, isEcsLibrary ? "public" : "internal"), Encoding.UTF8));
             });
         }
 
-        private static string GenerateTuple(int arity)
+        private static string GenerateTuple(int arity, string visibility)
         {
             var types = Enumerable.Range(0, arity).Select(i => $"T{i}").ToArray();
             string genericTypes = string.Join(", ", types);
@@ -46,7 +48,8 @@ namespace EntJoy.ECS.SourceGenerator
             source.AppendLine("using System;");
             source.AppendLine("using EntJoy.ECS;");
             source.AppendLine();
-            source.AppendLine($"public ref struct QueryEnumerable<{genericTypes}> {constraints}");
+            source.AppendLine($"namespace EntJoy.ECS {{");
+            source.AppendLine($"{visibility} ref struct QueryEnumerable<{genericTypes}> {constraints}");
             source.AppendLine("{");
             source.AppendLine("    private readonly EntityManager _entityManager;");
             source.AppendLine("    private readonly QueryBuilder _builder;");
@@ -60,50 +63,125 @@ namespace EntJoy.ECS.SourceGenerator
             source.AppendLine($"    public ChunkEnumerator<{genericTypes}> GetEnumerator()");
             source.AppendLine($"        => new ChunkEnumerator<{genericTypes}>(_entityManager, _builder);");
             source.AppendLine();
-            source.AppendLine($"    public void ForEach<TBody>(ref TBody body) where TBody : struct, IEntityQueryForEach<{genericTypes}>");
-            source.AppendLine("    {");
-            source.AppendLine("        var enumerator = GetEnumerator();");
-            source.AppendLine("        try");
-            source.AppendLine("        {");
-            source.AppendLine("            while (enumerator.MoveNext())");
-            source.AppendLine("            {");
-            source.AppendLine("                var chunk = enumerator.Current;");
-            foreach (int i in Enumerable.Range(0, arity))
-                source.AppendLine($"                var column{i} = chunk.Span<T{i}>();");
-            source.AppendLine("                for (int i = 0; i < column0.Length; i++)");
-            source.Append("                    body.Execute(");
-            source.Append(string.Join(", ", Enumerable.Range(0, arity).Select(i => $"ref column{i}[i]")));
-            source.AppendLine(");");
-            source.AppendLine("            }");
-            source.AppendLine("        }");
-            source.AppendLine("        finally");
-            source.AppendLine("        {");
-            source.AppendLine("            enumerator.Dispose();");
-            source.AppendLine("        }");
-            source.AppendLine("    }");
+            // arity ≥3 的块循环由 ChunkEnumerable 提供（同一元数的 chunk 三件套必然已生成），
+            // 这里只做转发，不再发射第二份逐列循环。
+            if (arity >= 3)
+            {
+                source.AppendLine($"    public void ForEach<TBody>(ref TBody body) where TBody : struct, IEntityForEach<{genericTypes}>");
+                source.AppendLine($"        => new ChunkEnumerable<{genericTypes}>(_entityManager, _builder).ForEach(ref body);");
+            }
+            else
+            {
+                source.AppendLine($"    public void ForEach<TBody>(ref TBody body) where TBody : struct, IEntityQueryForEach<{genericTypes}>");
+                source.AppendLine("    {");
+                source.AppendLine("        var enumerator = GetEnumerator();");
+                source.AppendLine("        try");
+                source.AppendLine("        {");
+                source.AppendLine("            while (enumerator.MoveNext())");
+                source.AppendLine("            {");
+                source.AppendLine("                var chunk = enumerator.Current;");
+                foreach (int i in Enumerable.Range(0, arity))
+                    source.AppendLine($"                var column{i} = chunk.Span<T{i}>();");
+                source.AppendLine("                for (int i = 0; i < column0.Length; i++)");
+                source.Append("                    body.Execute(");
+                source.Append(string.Join(", ", Enumerable.Range(0, arity).Select(i => $"ref column{i}[i]")));
+                source.AppendLine(");");
+                source.AppendLine("            }");
+                source.AppendLine("        }");
+                source.AppendLine("        finally");
+                source.AppendLine("        {");
+                source.AppendLine("            enumerator.Dispose();");
+                source.AppendLine("        }");
+                source.AppendLine("    }");
+            }
             source.AppendLine("}");
             source.AppendLine();
-            source.AppendLine("namespace EntJoy.ECS");
-            source.AppendLine("{");
-            source.AppendLine($"    public interface IEntityQueryForEach<{genericTypes}> {constraints}");
+            if (arity <= 2)
+            {
+            source.AppendLine($"{visibility} interface IEntityQueryForEach<{genericTypes}> {constraints}");
             source.AppendLine("    {");
             source.Append("        void Execute(");
             source.Append(string.Join(", ", Enumerable.Range(0, arity).Select(i => $"ref T{i} c{i}")));
             source.AppendLine(");");
-            source.AppendLine("    }");
             source.AppendLine("}");
             source.AppendLine();
-            source.AppendLine($"public static class QueryTupleWorldExtensions{arity}");
+            }
+            // 选择器对所有元数统一发射；1/2 元数与更高元数走同一条发射路径。
+            {
+            source.AppendLine($"{visibility} readonly struct QuerySelection<{genericTypes}> {constraints}");
             source.AppendLine("{");
-            source.AppendLine($"    public static QueryEnumerable<{genericTypes}> Query<{genericTypes}>(this World world) {constraints}");
+            source.AppendLine("    private readonly EntityManager _entityManager;");
+            source.AppendLine("    private readonly QueryBuilder _builder;");
+            source.AppendLine();
+            source.AppendLine("    public QuerySelection(EntityManager entityManager, QueryBuilder builder)");
+            source.AppendLine("    {");
+            source.AppendLine("        _entityManager = entityManager;");
+            source.AppendLine("        _builder = builder;");
+            source.AppendLine("    }");
+            source.AppendLine();
+            source.AppendLine($"    public ChunkEnumerator<{genericTypes}> GetEnumerator()");
+            source.AppendLine($"        => new ChunkEnumerator<{genericTypes}>(_entityManager, _builder);");
+            source.AppendLine();
+            if (arity >= 3)
+            {
+                source.AppendLine($"    public void ForEach<TBody>(ref TBody body) where TBody : struct, IEntityForEach<{genericTypes}>");
+                source.AppendLine($"        => new ChunkEnumerable<{genericTypes}>(_entityManager, _builder).ForEach(ref body);");
+            }
+            else
+            {
+                source.AppendLine($"    public void ForEach<TBody>(ref TBody body) where TBody : struct, IEntityQueryForEach<{genericTypes}>");
+                source.AppendLine($"        => new QueryEnumerable<{genericTypes}>(_entityManager, _builder).ForEach(ref body);");
+            }
+            source.AppendLine();
+            string filterParam = $"T{arity}";
+            source.AppendLine($"    public QuerySelection<{genericTypes}> WithEnabled<{filterParam}>() where {filterParam} : struct, IEnableableComponent");
+            source.AppendLine($"        => new QuerySelection<{genericTypes}>(_entityManager, _builder.WithEnabled<{filterParam}>());");
+            source.AppendLine();
+            source.AppendLine($"    public QuerySelection<{genericTypes}> WithRelationship<{filterParam}>(Entity target) where {filterParam} : struct, IRelationComponent");
+            source.AppendLine($"        => new QuerySelection<{genericTypes}>(_entityManager, _builder.WithRelationship<{filterParam}>(target));");
+            source.AppendLine();
+            source.AppendLine($"    public QuerySelection<{genericTypes}> WithShared<{filterParam}>({filterParam} filterValue) where {filterParam} : ISharedComponentData");
+            source.AppendLine($"        => new QuerySelection<{genericTypes}>(_entityManager, _builder.WithShared<{filterParam}>(filterValue));");
+            source.AppendLine();
+            source.AppendLine($"    public QuerySelection<{genericTypes}> WithChanged()");
+            source.AppendLine($"        => new QuerySelection<{genericTypes}>(_entityManager, _builder.WithChanged());");
+            source.AppendLine();
+            source.AppendLine($"    public QuerySelection<{genericTypes}> WithChanged<{filterParam}>() where {filterParam} : struct");
+            source.AppendLine($"        => new QuerySelection<{genericTypes}>(_entityManager, _builder.WithChanged<{filterParam}>());");
+            source.AppendLine("}");
+            source.AppendLine();
+            }
+            source.AppendLine($"{visibility} static class QueryTupleWorldExtensions{arity}");
+            source.AppendLine("{");
+            source.AppendLine($"    public static QuerySelection<{genericTypes}> Query<{genericTypes}>(this World world) {constraints}");
             source.AppendLine("    {");
             source.AppendLine("        var builder = new QueryBuilder();");
             source.Append("        builder.All = new ComponentType[] { ");
             source.Append(string.Join(", ", types.Select(type => $"typeof({type})")));
             source.AppendLine(" };");
-            source.AppendLine($"        return new QueryEnumerable<{genericTypes}>(world._entityManager, builder);");
+            source.AppendLine($"        return new QuerySelection<{genericTypes}>(world._entityManager, builder);");
             source.AppendLine("    }");
+            // 复用已构建的 builder（WithAny/WithNone 等只能经由它表达）；1/2 元组由 World 上的实例重载提供。
+            if (arity >= 3)
+            {
+                source.AppendLine();
+                source.AppendLine($"    public static QuerySelection<{genericTypes}> Query<{genericTypes}>(this World world, QueryBuilder builder) {constraints}");
+                source.AppendLine("    {");
+                // 组件列由类型参数决定，必须并入 builder.All：否则匹配阶段会放进缺少该列的原型，
+                // 逐原型解析列偏移时取不到该列。
+                source.Append("        var required = new ComponentType[] { ");
+                source.Append(string.Join(", ", types.Select(type => $"typeof({type})")));
+                source.AppendLine(" };");
+                source.AppendLine("        var all = builder.All ?? Array.Empty<ComponentType>();");
+                source.AppendLine("        var merged = new ComponentType[all.Length + required.Length];");
+                source.AppendLine("        Array.Copy(all, merged, all.Length);");
+                source.AppendLine("        Array.Copy(required, 0, merged, all.Length, required.Length);");
+                source.AppendLine("        builder.All = merged;");
+                source.AppendLine($"        return new QuerySelection<{genericTypes}>(world._entityManager, builder);");
+                source.AppendLine("    }");
+            }
             source.AppendLine("}");
+            source.AppendLine("}");   // namespace EntJoy.ECS
             return source.ToString();
         }
     }

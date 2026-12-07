@@ -53,6 +53,7 @@ new AddJob { Values = values, Delta = 1 }.Schedule(values.Length, 64).Complete()
   托管类型（`string`、class、普通数组、委托、`switch` 表达式、`static readonly` 引用类型）会被**拦截并给出替代写法**（NT003/NT006），不会静默跳过。
 - **不要用 `unchecked { }` 等未支持构造**：生成器会写出 `__ENTJOY_UNSUPPORTED_*` 标记，`NativeCompileTask` **拒绝编译**（构建失败，报错含文件与行号），避免"编过但算了个寂寞"。
 - **调度 API 由生成器提供**：同一 job 在"托管执行"与"native 执行"下结果必须一致（`tests/NuGetConsumer` 里就有这种成对断言）。
+- **取 Span 就完成登记，读写按方法区分**：`AsSpan()` 按**写**登记，`AsReadOnlySpan()` 按**读**登记。只读访问必须用 `AsReadOnlySpan()`——两个只读方都用 `AsSpan()` 会被判定为两个并行 job 交叉写同一容器并抛异常。
 
 ### 2.2 六种形态对照
 
@@ -184,26 +185,29 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 
 ### 3.6 原生直调与"注册时机"（自动 / 手动）——**AOT 友好**
 
-带 `[NativeTranspile]` 的 job 被调度时，框架会优先走**原生内核直调**（省掉
-`native → managed → native` 反向转换；对单任务 job 而言，这还决定了它**跑的是原生内核还是托管 JIT 代码**）。
-这要求"job 类型 → 原生 adapter 指针 + 字段写入器"的**注册先于首次调度**。转译器为此生成**两种**用法：
+带 `[NativeTranspile]` 的 job 被调度时只有**一条**提交路径：`AllocContextFor` 分配上下文 →
+托管 thunk → 原生内核。生成扩展 `job.Schedule(...)` 直接持有该 job 的入口函数指针，
+泛型 `JobScheduler.Schedule<T>` 走同一套 thunk，两者没有分叉。
+
+生成代码仍需在**首次调度前**把两类表登记好，由 `NativeExports.EnsureNativeJobRegistrations()` 完成：
+
+| 登记项 | 作用 |
+|---|---|
+| `RegisterJobFieldWriter` | 每 job 的逐字段 ctx 写入器，chunk 路径 `CreateChunkContextBlock` 按它填上下文 |
+| `BindNativeJobBatchName` | 把 `ENTJOY_JOB_BATCH_BY_NAME` 里按 job 名登记的批表槽位绑到该 job 实际的派发指针 |
 
 | 方式 | 怎么做 | 适用 |
 |---|---|---|
-| **自动（默认，推荐）** | **什么都不用做**。生成代码里有一个标了 `[ModuleInitializer]` 的
-`NativeExports.EnsureNativeJobRegistrations()`，运行时在**程序集加载时**自动调用一次 | 绝大多数项目（含 Unity IL2CPP / AOT：转译器只在目标框架**存在**该特性时才发射它） |
-| **手动（兜底 / 需要确定性顺序）** | 在启动处显式调用一次<br>`NativeTranspiler.Bindings.NativeExports.EnsureNativeJobRegistrations();` | ① 目标框架无 `[ModuleInitializerAttribute]`（如 `netstandard2.x` / `net472`）；② IL2CPP/裁剪（trimming）环境下你希望**确定性**地自己控制时机；③ 调优/排错时想显式钉住 |
-| **关闭直调（回退托管）** | 设环境变量 `ENTJOY_NATIVE_SINGLE_JOB=0` | 对照实验 / 出问题时的回退阀 |
+| **自动（默认，推荐）** | **什么都不用做**。该方法标了 `[ModuleInitializer]`，程序集加载即调用一次 | 绝大多数项目（含 AOT：转译器只在目标框架**存在**该特性时才发射它） |
+| **手动（兜底 / 需要确定性顺序）** | 在启动处显式调用一次<br>`NativeTranspiler.Bindings.NativeExports.EnsureNativeJobRegistrations();` | ① 目标框架无 `[ModuleInitializerAttribute]`（如 `netstandard2.x` / `net472`）；② IL2CPP/裁剪下要自己控制时机 |
 
-- **幂等**：`EnsureNativeJobRegistrations()` 只触发一次类型静态构造，可放心重复调用（例如每个启动路径都调一次）。
-- **怎么确认真的生效**：stderr 上会有自证横幅
+- **幂等**：按 `DelegateCacheGeneration` 去重，同一代次重复调用是空操作；换句柄后框架通过重载回调重跑本方法。
+- **怎么确认真的生效**：`ENTJOY_DIAG_NATIVE_BIND=1` 时 stderr 上会有自证横幅
   ```
-  [NATIVEJOB] single-job native direct-dispatch: on (default ...; =0 falls back to managed thunk)
-  [NATIVEJOB] native direct-dispatch wired: <JobName> (ctx=NB)
-  [NATIVEJOB] IJobFor index-shaped native adapter wired: <JobName> (ctx=NB)
-  [NATIVEJOB] first native direct-dispatch: <JobName>        ← 运行时**真的**走了原生
+  [NATIVEJOB] batch-by-name binding: wired (name = managed Type.Name -> the exact dispatch function pointer)
+  [NATIVEJOB] batch-by-name bound: <JobName> -> 0x<ptr> (ENTJOY_JOB_BATCH_BY_NAME entry)
   ```
-  `ENTJOY_NATIVE_SINGLE_JOB=0` 时只有 `wired`、没有 `first native direct-dispatch` —— 这就是"回退生效"的判据。
+  没有设 `ENTJOY_JOB_BATCH_BY_NAME` 时只出现第一条，属正常（没有需要绑的槽位）。
 - **AOT / IL2CPP 说明（为什么这个设计是 AOT 友好的）**：
   1. **无反射**：注册走 `typeof(T)` 的静态泛型缓存与字典，不用 `MakeGenericType` / `Activator` / `Assembly.GetTypes`；
   2. **无泛型实例化爆炸**：只在已编译的泛型形参上做查表；
@@ -246,3 +250,11 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 | 生成器回归夹具（含负向门控） | `tools/NativeTranspilerFixture`（`dotnet run` + `negative-check.ps1`） |
 | ISPC / AutoSIMD / 性能对比 | `samples/EntJoySample/03_NativeTranspiler`、`02_IJobChunkECS/IJobChunkMoveCompareTest` |
 | 一键验证包消费链路 | `powershell -File tests\NuGetConsumer\run.ps1` |
+
+## 提交与执行的当前约定
+
+- 首次提交不需要先调 `JobScheduler.Initialize()`：四类提交入口（块作业、实体批、普通作业、`BatchScope`）都会在首次使用前启动调度器。
+- `Run`（同步执行）不发布句柄、不注册作业名；需要诊断名或依赖时用 `Schedule`。
+- 同步执行中的 C++ 异常以 `InvalidOperationException` 抛出，不再重抛原始类型。
+
+`Run` 对小查询优于 `Schedule+Complete`（同一引擎内 1024 实体 0.18 µs 对 3.2 µs），大查询两者接近；两者都不做自动并行，并行需显式 `Schedule`。

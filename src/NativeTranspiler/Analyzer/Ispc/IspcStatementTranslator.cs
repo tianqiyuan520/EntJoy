@@ -15,7 +15,7 @@ namespace NativeTranspiler.Analyzer
         // 整数回绕由 ISPC 的 --wrap-signed-int 保证，表达式使用 ISPC 原生形式。
         protected override bool EnableWrapSafeIntArithmetic => false;
 
-        private readonly Dictionary<string, bool> _constBoolFields = new();
+        private readonly Dictionary<string, string> _constBoolFields = new();
         protected bool _useUniformVars;
 
         protected readonly HashSet<string> _entityRefParamNames = new();
@@ -57,34 +57,12 @@ namespace NativeTranspiler.Analyzer
                 && SymbolEqualityComparer.Default.Equals(
                     _semanticModel.GetSymbolInfo(identifier).Symbol, _batchIndexParam);
 
-        private System.Func<Microsoft.CodeAnalysis.CSharp.Syntax.LiteralExpressionSyntax, string> _flatLiteralFormatter;
-        private bool _formattingFlatLiteral;
-
-        /// <summary>
-        /// 摊平时按槽替换数值常量：传入的委托对每个常量返回要发射的文本（null 表示照常发射）。
-        /// 只在摊平判据已经证明语句同构后使用，替换按语法节点定位，不扫描已生成的文本。
-        /// </summary>
-        public void SetFlatLiteralFormatter(
-            System.Func<Microsoft.CodeAnalysis.CSharp.Syntax.LiteralExpressionSyntax, string> formatter)
-            => _flatLiteralFormatter = formatter;
-
-        /// <summary>
-        /// 委托里翻译各槽常量时会再次进入字面量翻译，这里挡住重入，否则无限递归。
-        /// </summary>
-        protected string FormatFlatLiteral(Microsoft.CodeAnalysis.CSharp.Syntax.LiteralExpressionSyntax literal)
-        {
-            if (_flatLiteralFormatter == null || _formattingFlatLiteral) return null;
-            _formattingFlatLiteral = true;
-            try { return _flatLiteralFormatter(literal); }
-            finally { _formattingFlatLiteral = false; }
-        }
-
         public IspcStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
             string? constBoolFieldName, bool constBoolValue, bool useUniformVars = false)
             : base(semanticModel, jobStruct)
         {
             if (constBoolFieldName != null)
-                _constBoolFields[constBoolFieldName] = constBoolValue;
+                _constBoolFields[constBoolFieldName] = constBoolValue ? "true" : "false";
             _useUniformVars = useUniformVars;
         }
 
@@ -93,7 +71,7 @@ namespace NativeTranspiler.Analyzer
             : base(semanticModel, method)
         {
             if (constBoolFieldName != null)
-                _constBoolFields[constBoolFieldName] = constBoolValue;
+                _constBoolFields[constBoolFieldName] = constBoolValue ? "true" : "false";
             _useUniformVars = useUniformVars;
         }
 
@@ -101,28 +79,36 @@ namespace NativeTranspiler.Analyzer
         /// 支持多个 bool 条件字段的构造函数
         /// </summary>
         public IspcStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
-            List<IFieldSymbol>? constBoolFields, List<bool>? constBoolValues, bool useUniformVars = false)
+            BoolVariant? constBool, bool useUniformVars = false)
             : base(semanticModel, jobStruct)
         {
-            if (constBoolFields != null && constBoolValues != null)
-            {
-                for (int i = 0; i < constBoolFields.Count; i++)
-                    _constBoolFields[constBoolFields[i].Name] = constBoolValues[i];
-            }
+            constBool?.BindText(_constBoolFields);
             _useUniformVars = useUniformVars;
         }
 
         public IspcStatementTranslator(SemanticModel semanticModel, IMethodSymbol method,
-            List<IFieldSymbol>? constBoolFields, List<bool>? constBoolValues, bool useUniformVars = false)
+            BoolVariant? constBool, bool useUniformVars = false)
             : base(semanticModel, method)
         {
-            if (constBoolFields != null && constBoolValues != null)
-            {
-                for (int i = 0; i < constBoolFields.Count; i++)
-                    _constBoolFields[constBoolFields[i].Name] = constBoolValues[i];
-            }
+            constBool?.BindText(_constBoolFields);
             _useUniformVars = useUniformVars;
         }
+
+        // 共享体专用：bool 字段绑定成形参名（`__b_<Field>`）而非字面量。私有 + 工厂，避免与 `(string?, bool, bool)` 那条重载在派生类里产生二义。
+        private IspcStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
+            BoolVariant? constBool, bool useUniformVars, bool templateNames)
+            : base(semanticModel, jobStruct)
+        {
+            if (templateNames) constBool?.BindTemplateNames(_constBoolFields);
+            else constBool?.BindText(_constBoolFields);
+            _useUniformVars = useUniformVars;
+        }
+
+        /// <summary>共享 `static inline` 体：bool 字段渲染成形参名。</summary>
+        internal static IspcStatementTranslator ForSharedBody(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
+            BoolVariant fieldList, bool useUniformVars = false)
+            => new IspcStatementTranslator(semanticModel, jobStruct, fieldList, useUniformVars, templateNames: true);
+
 
         /// <summary>将表达式翻译为 ISPC 文本并返回，不影响 _builder 的当前状态。</summary>
         protected string CaptureExpressionText(ExpressionSyntax expr)

@@ -24,7 +24,14 @@ namespace EntJoy.Collections
         public int RefCount => _header != null ? Volatile.Read(ref _header->RefCount) : 0;
 
         /// <summary>只读访问 blob 数据。</summary>
-        public ref T Value => ref Unsafe.AsRef<T>(_header + 1);
+        public ref T Value
+        {
+            get
+            {
+                if (_header == null) throw new ObjectDisposedException(nameof(SharedBlob<T>));
+                return ref Unsafe.AsRef<T>(_header + 1);
+            }
+        }
 
         /// <summary>递增引用计数。</summary>
         public void AddRef()
@@ -39,15 +46,24 @@ namespace EntJoy.Collections
             return this;
         }
 
-        /// <summary>递减引用计数，归零释放 blob 内存。</summary>
+        /// <summary>递减引用计数，归零释放 blob 内存。
+        /// 每个持有者必须恰好释放一次：结构体副本共享同一计数，复制引用要经 <see cref="Clone"/>，
+        /// 否则两个副本各自释放一次就会二次释放已回收的内存。</summary>
         public void Dispose()
         {
             if (_header == null) return;
-            if (Interlocked.Decrement(ref _header->RefCount) == 0)
+            int remaining = Interlocked.Decrement(ref _header->RefCount);
+            if (remaining == 0)
             {
                 UnsafeUtility.Free(_header, Allocator.Persistent);
                 _header = null;
+                return;
             }
+            // 过度释放（多于 AddRef 次数）：计数已变负，blob 永远不会被释放。
+            // 静默接受会让泄漏变成"谁也不知道"；这里把它变成可定位的失败。
+            if (remaining < 0)
+                throw new InvalidOperationException(
+                    $"SharedBlob released more times than it was retained (refcount={remaining}); blob memory is now leaked.");
         }
 
         internal static unsafe SharedBlob<T> Create(in T value)

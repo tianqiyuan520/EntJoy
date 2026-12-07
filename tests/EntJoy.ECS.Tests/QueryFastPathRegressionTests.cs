@@ -84,7 +84,7 @@ namespace EntJoy.ECS.Tests
             foreach (var item in world.Query<Position, Velocity, Health, ExtraColumn>()) unfiltered += item.Count;
             Assert.Equal(2, unfiltered);
             var builder = new QueryBuilder().WithAll<Position, Velocity>().WithAll<Health>().WithAll<ExtraColumn>()
-                .WithChanged<Position>();
+                .WithChanged();
 
             void AssertCount(int expected)
             {
@@ -119,7 +119,7 @@ namespace EntJoy.ECS.Tests
             var entity = em.NewEntity(typeof(Position), typeof(Velocity));
             em.Set(entity, new Position { X = 42 });
             var builder = new QueryBuilder().WithAll<Position, Velocity>();
-            if (filtered) builder = builder.WithChanged<Position>();
+            if (filtered) builder = builder.WithChanged();
             var iterator = new QueryEnumerable<Position, Velocity>(em, builder).GetEnumerator();
 
             Exception error = null;

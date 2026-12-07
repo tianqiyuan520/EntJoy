@@ -15,8 +15,8 @@ namespace NativeTranspiler.Analyzer
     public sealed class CppEntityStatementTranslator : CppPointerStatementTranslator
     {
         public CppEntityStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
-            bool useFastMath = false, bool enableAutoSIMD = false)
-            : base(semanticModel, jobStruct, useFastMath, enableAutoSIMD)
+            bool useFastMath = false)
+            : base(semanticModel, jobStruct, useFastMath)
         {
         }
 

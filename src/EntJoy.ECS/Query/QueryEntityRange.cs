@@ -7,26 +7,6 @@ namespace EntJoy.ECS
     /// <summary>合并启用条件的位图；没有条件时返回全匹配位。</summary>
     public static unsafe class QueryEntityRange
     {
-        /// <summary>逐字合并启用条件；枚举器独立保存当前字，不分配组合位图。</summary>
-        public static ulong EnabledWord(Chunk chunk, ComponentType[] types, int wordIndex)
-        {
-            if (types == null || types.Length == 0) return ulong.MaxValue;
-
-            ulong result = ulong.MaxValue;
-            bool found = false;
-            foreach (var type in types)
-            {
-                int index = chunk.Archetype.GetComponentTypeIndex(type);
-                if (index < 0) continue;
-                ulong* bitmap = chunk.GetEnableBitMapPointer(index);
-                if (bitmap == null) continue;
-                result &= bitmap[wordIndex];
-                found = true;
-                if (result == 0) break;
-            }
-            return found ? result : 0;
-        }
-
         internal static ulong EnabledWord(Chunk chunk, int[] componentColumns, int wordIndex)
         {
             if (componentColumns.Length == 0) return ulong.MaxValue;
@@ -42,7 +22,9 @@ namespace EntJoy.ECS
                 found = true;
                 if (result == 0) break;
             }
-            return found ? result : 0;
+            // 没有任何位图 ⇒ 这些组件在该原型里不是 enableable ⇒ 全部实体都算启用。
+            // 返回 0 会把整块跳过，与 QueryFilterMask 的"位图缺失当无此过滤"相反。
+            return found ? result : ulong.MaxValue;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

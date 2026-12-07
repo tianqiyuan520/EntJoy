@@ -4,20 +4,15 @@ using System.Collections.Generic;
 namespace EntJoy.JobSystem
 {
     /// <summary>
-    /// 显式批提交（对应 Unity JobHandle.ScheduleBatchedJobs 语义）。
-    ///
-    /// 用法：
-    /// using var batch = new BatchScope();
-    /// batch.Add(ref job1); // 入队即快照（blittable 池拷贝）
-    /// batch.Add(ref job2, dependsOn: h0); // 依赖"已发布"句柄（批外或上批）
+    /// 显式批提交（对应 Unity JobHandle.ScheduleBatchedJobs 语义）：
+    /// <code>using var batch = new BatchScope();
+    /// batch.Add(ref job1);                        // 入队即快照（blittable 池拷贝）
+    /// batch.Add(ref job2, dependsOn: h0);         // 依赖"已发布"句柄（批外或上批）
     /// batch.AddFor(ref forJob, 1024);
     /// batch.AddParallelFor(ref parJob, 8192, 0);
-    /// var handles = batch.Submit(); // 发布：提交整批（C# v1：逐个走既有入口）
-    /// handles[i].Complete(); // 或 batch.CompleteAll();
-    ///
-    /// 语义（docs 20260826-JobSystem-多Job调度开销基准与分析.md）：
-    /// - Job 字段 = 入队快照；引用内存（NativeArray/指针）= 活引用，批生命周期内主线程只读
-    /// P/Invoke 合并 + native 单次唤醒在隐式批阶段随 deferNotify 一起做）。
+    /// var handles = batch.Submit();               // 发布：提交整批
+    /// handles[i].Complete(); 或 batch.CompleteAll();</code>
+    /// 语义：Job 字段 = 入队快照；引用内存（NativeArray/指针）= 活引用，批生命周期内主线程只读。
     /// </summary>
     public sealed unsafe class BatchScope : IDisposable
     {
@@ -29,6 +24,7 @@ namespace EntJoy.JobSystem
         private JobHandle[]? _handles;   // Submit 结果缓存（CompleteAll 复用）
         private int _count;
         private bool _ended;
+        private JobHandle? _singleHandle;
         private bool _disposed;
 
         // Managed 后端（NativeDll 缺失的回退）：Add 立即泛型调度（值传递即快照），句柄留存。
@@ -96,20 +92,23 @@ namespace EntJoy.JobSystem
                 dependsOn, length: length, batchSize: innerBatchCount);
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         private IntPtr SlabAlloc<T>(ref T job) where T : struct
         {
             _slab ??= new ContextSlab();
             return _slab.Alloc(ref job);
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         private void AddDesc(byte kind, IntPtr func, IntPtr ctx, IntPtr cleanup,
-            JobHandle dependsOn, int length = 0, int batchSize = 0)
+            in JobHandle dependsOn, int length = 0, int batchSize = 0)
         {
             if (_count == _items.Length)
                 Array.Resize(ref _items, _items.Length * 2);
 
             IntPtr depPtr = IntPtr.Zero;
-            if (dependsOn._nativeHandle.IsValid)
+            if (dependsOn.IsNull) depPtr = IntPtr.Zero;
+            else if (dependsOn._nativeHandle.IsValid)
             {
                 var lease = new NativeJobCore.RetainedNativeDependency(dependsOn._nativeHandle);
                 _depLeases ??= new List<NativeJobCore.RetainedNativeDependency>();
@@ -141,7 +140,8 @@ namespace EntJoy.JobSystem
                 if (_disposed) throw new ObjectDisposedException(nameof(BatchScope));
                 return _handles ?? Array.Empty<JobHandle>();
             }
-            if (IsManaged)
+
+            JobScheduler.EnsureInitialized();            if (IsManaged)
             {
                 // Managed 后端：Add 已立即调度（无延迟发布），Submit 仅收集返回句柄。
                 _ended = true;
@@ -175,7 +175,10 @@ namespace EntJoy.JobSystem
                     {
                         // native 未接管该 job（部分失败/非法 descriptor）：此处兜底清理 context，
                         // 否则其所有权丢失 → 永不释放。
-                        NativeJobCore.Cleanup(_items[i].Context);
+                        if (_items[i].Cleanup == ContextSlab.CleanupPtr)
+                            ContextSlab.ReleaseBlock(_items[i].Context);
+                        else
+                            NativeJobCore.Cleanup(_items[i].Context);
                     }
                 }
             }
@@ -192,15 +195,65 @@ namespace EntJoy.JobSystem
             return handles;
         }
 
+        // 打包快速路径的适用条件：描述符无依赖且只产生一个 tile。
+        private bool AllPackable()
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                var d = _items[i];
+                if (d.Dependency != IntPtr.Zero) return false;
+                if (d.Kind == 0 || d.Kind == 1) continue;
+                if (d.Kind == 2 && d.BatchSize > 0 && d.Length > 0 && d.Length <= d.BatchSize) continue;
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 整批只返回一个句柄：只关心“全部完成”的调用方用它省掉逐作业状态。
+        /// 条件（单 tile、无依赖、原生可用）不满足时退回 <see cref="Submit"/> 后合并。
+        /// </summary>
+        public unsafe JobHandle SubmitSingleHandle()
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(BatchScope));
+            if (IsManaged) return JobHandle.CombineDependencies(Submit());
+            if (_singleHandle != null) return _singleHandle.Value;
+            if (_ended) throw new InvalidOperationException("BatchScope already submitted.");
+
+            JobScheduler.EnsureInitialized();
+            if (_count > 0 && NativeJobCore.SupportsScheduleBatchSingle && AllPackable())
+            {
+                IntPtr handle = IntPtr.Zero;
+                bool took = false;
+                fixed (NativeJobCore.NativeJobBatchDesc* descs = _items)
+                {
+                    took = NativeJobCore.TryScheduleBatchSingle(descs, _count, out handle);
+                }
+                if (took)
+                {
+                    _ended = true;
+                    _handles = null;
+                    _singleHandle = new JobHandle(new NativeJobHandle(handle));
+                    return _singleHandle.Value;
+                }
+            }
+            return JobHandle.CombineDependencies(Submit());
+        }
+
         /// <summary>等待整批完成；未提交（未 Submit）时先提交。</summary>
         public void CompleteAll()
         {
+            if (_singleHandle != null)
+            {
+                _singleHandle.Value.Complete();
+                return;
+            }
             JobHandle[] handles = _ended ? GetSubmittedHandles() : Submit();
             foreach (var h in handles)
             {
-                // 无条件 Complete：JobHandle.Complete() 本身后端无关，空句柄是 no-op。
-                // 曾经用 `h._nativeHandle.IsValid` 守卫 —— 在 Managed 回退后端（NativeDll 缺失/ABI 不匹配时的
-                // 调用方随后 Dispose/读容器就与仍在运行的 worker 竞争（UAF 窗口）。
+                // 无条件 Complete：JobHandle.Complete() 本身后端无关，空句柄是 no-op。按 `h._nativeHandle.IsValid`
+                // 守卫会漏掉 Managed 回退后端（NativeDll 缺失/ABI 不匹配时 _nativeHandle 恒为空），调用方随后
+                // Dispose/读容器就与仍在运行的 worker 竞争（UAF 窗口）。
                 h.Complete();
             }
         }
@@ -210,6 +263,7 @@ namespace EntJoy.JobSystem
             return _handles ?? Array.Empty<JobHandle>();
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         private void EnsureWritable()
         {
             if (_ended) throw new InvalidOperationException("BatchScope already ended.");
@@ -220,13 +274,19 @@ namespace EntJoy.JobSystem
         {
             if (_disposed) return;
             _disposed = true;
+            _slab?.Dispose();
             if (!_ended)
             {
                 // 未提交即销毁：回收已入队 job 的 native context（提交后 context 归 C++ 所有，不能重复清理）
                 for (int i = 0; i < _count; i++)
                 {
                     if (_items[i].Context != IntPtr.Zero)
-                        NativeJobCore.Cleanup(_items[i].Context);
+                    {
+                        if (_items[i].Cleanup == ContextSlab.CleanupPtr)
+                            ContextSlab.ReleaseBlock(_items[i].Context);
+                        else
+                            NativeJobCore.Cleanup(_items[i].Context);
+                    }
                 }
                 if (_depLeases != null)
                 {

@@ -18,8 +18,6 @@ namespace EntJoy.ECS
         // 重入保护：派发回调期间结构变更 API 应提示走 ECB（对齐现有 Job 内禁令风格）
         [ThreadStatic] private static int s_observerDepth;
 
-        internal static int ObserverDepth => s_observerDepth;
-
         // 注册 API
 
         /// <summary>

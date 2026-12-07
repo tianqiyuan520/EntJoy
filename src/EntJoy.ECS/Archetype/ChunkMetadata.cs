@@ -29,6 +29,10 @@ namespace EntJoy.ECS
         public readonly int ChangedBitMaskOffset;
         public readonly int ChangedBitMaskSize;
 
+        /// <summary>列级变更掩码（每列一位，-1 表示不启用）：哪些组件列在本帧被写过。</summary>
+        public readonly int ChangedColumnMaskOffset;
+        public readonly int ChangedColumnMaskSize;
+
         // Shared values 区
 
         /// <summary>
@@ -60,6 +64,8 @@ namespace EntJoy.ECS
             int[] enableStrideBytes,
             int changedBitMaskOffset = -1,
             int changedBitMaskSize = 0,
+            int changedColumnMaskOffset = -1,
+            int changedColumnMaskSize = 0,
             int sharedValuesOffset = -1,
             int[] sharedValueOffsets = null,
             int[] sharedValueSizes = null,
@@ -77,6 +83,8 @@ namespace EntJoy.ECS
             HasEnableables = System.Array.IndexOf(enableBitOffsets, -1) != enableBitOffsets.Length;
             ChangedBitMaskOffset = changedBitMaskOffset;
             ChangedBitMaskSize = changedBitMaskSize;
+            ChangedColumnMaskOffset = changedColumnMaskOffset;
+            ChangedColumnMaskSize = changedColumnMaskSize;
             SharedValuesOffset = sharedValuesOffset;
             SharedValueOffsets = sharedValueOffsets;
             SharedValueSizes = sharedValueSizes;
@@ -113,6 +121,8 @@ namespace EntJoy.ECS
                 enableBitOffsets, enableStrideBytes, offset);
             LayoutChangedBitMask(entityCapacity, lineSize, enableChangeTracking, ref offset,
                 out int changedBitMaskOffset, out int changedBitMaskSize);
+            LayoutChangedColumnMask(componentCount, enableChangeTracking, ref offset,
+                out int changedColumnMaskOffset, out int changedColumnMaskSize);
             int sharedValuesOffset = LayoutSharedValues(componentTypes, lineSize, ref offset,
                 sharedValueOffsets, sharedValueSizes, out int managedSharedCount);
 
@@ -129,6 +139,8 @@ namespace EntJoy.ECS
                 enableStrideBytes,
                 changedBitMaskOffset,
                 changedBitMaskSize,
+                changedColumnMaskOffset,
+                changedColumnMaskSize,
                 sharedValuesOffset,
                 sharedValueOffsets,
                 sharedValueSizes,
@@ -182,6 +194,22 @@ namespace EntJoy.ECS
             offset = (offset + lineSize - 1) & ~(lineSize - 1);
             maskOffset = offset;
             maskSize = (entityCapacity + 63) / 64 * 8;
+            offset += maskSize;
+        }
+
+        // 列级变更掩码：每列一位，紧跟在实体级掩码之后，落在同一段对齐区内。
+        // 768 实体的实体级掩码是 96 字节、区间按 64 字节对齐，多出的 8 字节基本被尾部填充吸收。
+        private static void LayoutChangedColumnMask(int componentCount, bool enabled, ref int offset,
+            out int maskOffset, out int maskSize)
+        {
+            if (!enabled || componentCount <= 0)
+            {
+                maskOffset = -1;
+                maskSize = 0;
+                return;
+            }
+            maskSize = (componentCount + 63) / 64 * 8;
+            maskOffset = offset;
             offset += maskSize;
         }
 

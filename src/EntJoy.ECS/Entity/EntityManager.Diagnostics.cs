@@ -267,8 +267,9 @@ namespace EntJoy.ECS
         public void Restore(WorldSnapshot snapshot) => RestorePreparedSnapshot(snapshot);
 
         /// <summary>
-        /// 设置组件值（泛型版本）。值不经装箱、不拿 GCHandle，直接写列；
-        /// 关系列（走 Add 语义）、有观察者（要派发新值）、原型含可析构列或 shared 列（要先收拾旧值与分组）时退回对象路径。
+        /// 设置组件值（泛型版本）。直写列的快速路径不经装箱、不拿 GCHandle；
+        /// 关系列（走 Add 语义）或存在观察者时退回 <see cref="SetRaw"/>（装箱 + 钉住，慢路径）；
+        /// 原型含可析构列或 shared 列时也要先收拾旧值与分组。
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set<T>(Entity entity, T t) where T : struct
@@ -342,14 +343,12 @@ namespace EntJoy.ECS
 
         /// <summary>读取组件值引用（OOD 稀疏访问面）：ref 在下次结构变更前有效，与 <see cref="EntityIndexInWorld"/> 同一纪律。
         /// 读路径 lock-free 依赖"结构性 API 先 CompleteActiveJobs 且 job 执行中抛异常"，多线程读取可定义
-        /// ENTJOY_SAFE_ENTITY_READS 恢复锁。</summary>
+        /// 结构性变更期间的读一致性由外部结构锁保证。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ref T GetComponent<T>(Entity entity) where T : struct, IComponentData
         {
             CheckDisposed();
-#if ENTJOY_SAFE_ENTITY_READS
-            using (EnterStructural())
-#endif
+
             {
                 ref var entityInfoRef = ref GetAliveInfoRef(entity);
                 var arch = entityInfoRef.Archetype;
@@ -402,9 +401,7 @@ namespace EntJoy.ECS
         public bool IsComponentEnabled<T>(Entity entity) where T : struct, IEnableableComponent
         {
             CheckDisposed();
-#if ENTJOY_SAFE_ENTITY_READS
-            using (EnterStructural())
-#endif
+
             {
                 ref var info = ref GetAliveInfoRef(entity);
                 int componentIndex = RequireComponentIndex<T>(info.Archetype, entity);

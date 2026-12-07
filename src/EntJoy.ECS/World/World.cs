@@ -10,6 +10,9 @@ namespace EntJoy.ECS
     {
         private static readonly object _defaultLock = new();
         [ThreadStatic] private static World _defaultWorld;   // 每线程独立：双 SystemRunner 并行不互踩
+        // 进程内所有存活 World：TempAllocator.Reset 释放的是全进程 Temp，
+        // 只等"调用线程的默认 World"会让别的 World 的在飞 job 写到已释放内存。
+        private static readonly System.Collections.Generic.List<WeakReference<World>> _liveWorlds = new();
         public static World DefaultWorld
         {
             get => _defaultWorld;
@@ -43,6 +46,45 @@ namespace EntJoy.ECS
 
         private bool _disposed;
 
+        private static void RegisterLiveWorld(World world)
+        {
+            lock (_defaultLock)
+            {
+                _liveWorlds.RemoveAll(w => !w.TryGetTarget(out _));
+                _liveWorlds.Add(new WeakReference<World>(world));
+            }
+        }
+
+        private static void UnregisterLiveWorld(World world)
+        {
+            lock (_defaultLock)
+            {
+                for (int i = _liveWorlds.Count - 1; i >= 0; i--)
+                {
+                    if (!_liveWorlds[i].TryGetTarget(out var target) || ReferenceEquals(target, world))
+                        _liveWorlds.RemoveAt(i);
+                }
+            }
+        }
+
+        /// <summary>完成全部存活 World 的在飞 job（TempAllocator 释放前调用）。</summary>
+        private static void CompleteAllLiveWorldsJobs()
+        {
+            World[] snapshot;
+            lock (_defaultLock)
+            {
+                _liveWorlds.RemoveAll(w => !w.TryGetTarget(out _));
+                snapshot = new World[_liveWorlds.Count];
+                int count = 0;
+                for (int i = 0; i < _liveWorlds.Count; i++)
+                    if (_liveWorlds[i].TryGetTarget(out var target)) snapshot[count++] = target;
+                System.Array.Resize(ref snapshot, count);
+            }
+            // 锁外完成：完成过程可能回调用户代码或触发异常，不能持锁。
+            foreach (var world in snapshot)
+                world._entityManager.CompleteActiveJobs();
+        }
+
         // Event Channel
         private readonly ConcurrentDictionary<Type, object> _eventStreams = new();
 
@@ -50,6 +92,7 @@ namespace EntJoy.ECS
         {
             Name = worldName;
             _entityManager = new EntityManager(threadSafe);
+            RegisterLiveWorld(this);
 
             // 线程安全地设置 DefaultWorld：只有第一个 World 会成为默认
             lock (_defaultLock)
@@ -59,15 +102,9 @@ namespace EntJoy.ECS
                     DefaultWorld = this;
 
                     // 注册 TempAllocator 回调：Collections 项目不引用 ECS/Jobs，
-                    // 通过静态回调实现依赖反转。
-                    TempAllocator.OnBeforeReset = () =>
-                    {
-                        DefaultWorld?._entityManager.CompleteActiveJobs();
-                    };
-                    TempAllocator.OnAfterReset = () =>
-                    {
-                        NativeJobScheduler.FlushRecordedExceptions();
-                    };
+                    // 通过静态回调实现依赖反转。回调等的是全部存活 World，不是本线程的默认 World。
+                    TempAllocator.OnBeforeReset ??= CompleteAllLiveWorldsJobs;
+                    TempAllocator.OnAfterReset ??= NativeJobScheduler.FlushRecordedExceptions;
                 }
             }
         }
@@ -126,7 +163,7 @@ namespace EntJoy.ECS
 
         /// <summary>实体级查询（复用已构建的 <see cref="QueryBuilder"/>，避免热路径分配）。</summary>
         public QuerySelection<T0, T1> Query<T0, T1>(QueryBuilder builder) where T0 : struct where T1 : struct
-            => new QuerySelection<T0, T1>(_entityManager, builder);
+            => new QuerySelection<T0, T1>(_entityManager, builder.WithAll<T0, T1>());
 
         /// <summary>单组件查询选择器，支持链式附加过滤条件。</summary>
         /// <example>
@@ -138,11 +175,36 @@ namespace EntJoy.ECS
         /// </code>
         /// </example>
         public QuerySelection<T0> Query<T0>() where T0 : struct
-            => new QuerySelection<T0>(_entityManager);
+            => new QuerySelection<T0>(_entityManager, new QueryBuilder().WithAll<T0>());
+
+        /// <summary>单组件查询（复用已构建的 <see cref="QueryBuilder"/>，避免热路径分配）。</summary>
+        public QuerySelection<T0> Query<T0>(QueryBuilder builder) where T0 : struct
+            => new QuerySelection<T0>(_entityManager, builder.WithAll<T0>());
+
+        /// <summary>Chunk 级查询：一元组件。</summary>
+        public ChunkEnumerable<T0> QueryChunks<T0>() where T0 : struct
+        {
+            var builder = new QueryBuilder().WithAll<T0>();
+            return new ChunkEnumerable<T0>(_entityManager.GetArchetypeQuery(builder), builder);
+        }
+
+        /// <summary>复用已解析查询的一元 Chunk 级遍历。</summary>
+        public ChunkEnumerable<T0> QueryChunks<T0>(EntityQuery query) where T0 : struct
+            => new ChunkEnumerable<T0>(query, new QueryBuilder().WithAll<T0>());
 
         /// <summary>Chunk 级查询（chunk 遍历面，等价原 SystemAPI.QueryChunks）。</summary>
         public ChunkEnumerable<T0, T1> QueryChunks<T0, T1>() where T0 : struct where T1 : struct
-            => new ChunkEnumerable<T0, T1>(_entityManager, new QueryBuilder().WithAll<T0, T1>());
+        {
+            var builder = new QueryBuilder().WithAll<T0, T1>();
+            return new ChunkEnumerable<T0, T1>(_entityManager.GetArchetypeQuery(builder), builder);
+        }
+
+        /// <summary>
+        /// 复用已解析查询的 Chunk 级遍历：每帧少付一次查询解析（QueryKey + 缓存锁 + 字典）。
+        /// <paramref name="query"/> 必须由同一组 <c>WithAll&lt;T0, T1&gt;</c> 规则解析而来。
+        /// </summary>
+        public ChunkEnumerable<T0, T1> QueryChunks<T0, T1>(EntityQuery query) where T0 : struct where T1 : struct
+            => new ChunkEnumerable<T0, T1>(query, new QueryBuilder().WithAll<T0, T1>());
 
         // Event Channel API
 
@@ -214,10 +276,6 @@ namespace EntJoy.ECS
             _entityManager.CompleteActiveJobs();
         }
 
-        public void DrainNativeEvents(Type jobType, IntPtr contextPtr)
-        {
-            JobSystem.ChunkJobScheduler.DrainAndFreeEventBuffers(contextPtr, this, jobType);
-        }
 
         // Observer 门面（注册表在 EntityManager，见 EntityManager.Observer.cs）
 
@@ -233,13 +291,15 @@ namespace EntJoy.ECS
         public void ClearObservers<TComponent>() where TComponent : unmanaged
             => _entityManager.ClearObservers<TComponent>();
 
-        /// <summary>当前是否正在派发 observer 回调（供结构变更 API 做 reentrancy 检测）。</summary>
-        internal bool IsInObserverCallback => EntityManager.ObserverDepth > 0;
-
         public void Dispose()
         {
             if (_disposed) return;
-            _entityManager?.CompleteActiveJobs();
+            UnregisterLiveWorld(this);
+            // 作业异常不能中断释放：先记下来，清理完再抛。
+            // `_disposed` 仍在清理之后置位——它参与关系资源的清理判定，提前置位会漏释放。
+            Exception pending = null;
+            try { _entityManager?.CompleteActiveJobs(); }
+            catch (Exception ex) { pending = ex; }
             _entityManager?.Dispose();
             _disposed = true;
             // 先解除 DefaultWorld：避免 TempAllocator.Reset 的 OnBeforeReset 回调访问已释放的 World
@@ -253,6 +313,9 @@ namespace EntJoy.ECS
                 if (kv.Value is IDisposable d) d.Dispose();
             }
             _eventStreams.Clear();
+
+            if (pending != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(pending).Throw();
         }
 
 

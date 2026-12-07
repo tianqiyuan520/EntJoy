@@ -57,16 +57,15 @@ namespace EntJoy.ECS
                 var notification = CaptureRelationNotification(entity, type, ObserverEvents.Destroyed, value);
                 if (notification.Value != null) (notifications ??= new()).Add(notification);
             }
-            if (_relationListStore.HasRelationshipsForSource(entity))
-                foreach (var entry in _relationListStore.ForSource(entity))
+            foreach (var entry in _relationListStore.ForSource(entity))
+            {
+                var type = ComponentTypeManager.GetComponentType(entry.TypeId);
+                foreach (var target in entry.Targets)
                 {
-                    var type = ComponentTypeManager.GetComponentType(entry.TypeId);
-                    foreach (var target in entry.Targets)
-                    {
-                        var edge = CaptureMultiNotification(entity, type, ObserverEvents.Destroyed, target);
-                        if (edge.Value != null) (notifications ??= new()).Add(edge);
-                    }
+                    var edge = CaptureMultiNotification(entity, type, ObserverEvents.Destroyed, target);
+                    if (edge.Value != null) (notifications ??= new()).Add(edge);
                 }
+            }
             return notifications;
         }
 

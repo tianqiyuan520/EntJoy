@@ -38,6 +38,7 @@ namespace EntJoy.ECS
             chunk.GetComponent<T>(slotInChunk, componentIndex) = value;
             // 同一个块引用上直接标变更，不再按块号重取一次。
             chunk.MarkEntityChanged(slotInChunk);
+            chunk.MarkColumnChanged(componentIndex);
         }
 
         /// <summary>已校验过的实体句柄走这里：省掉块的处置/越界复查与列下标复查，只保留关系列只读判据。</summary>
@@ -47,6 +48,7 @@ namespace EntJoy.ECS
             ref var chunk = ref CollectionsMarshal.AsSpan(_chunkList)[chunkIndex];
             chunk.GetComponentUnchecked<T>(slotInChunk, componentIndex) = value;
             chunk.MarkEntityChanged(slotInChunk);
+            chunk.MarkColumnChanged(componentIndex);
         }
 
         /// <summary>按 boxed 值写入组件槽位；关系列必须走 EntityManager 或 DeferredCommandBuffer。</summary>
@@ -84,6 +86,7 @@ namespace EntJoy.ECS
             {
                 handle.Free();
             }
+            chunk.MarkColumnChanged(componentIndex);
             NotifyComponentChanged(chunkIndex, slotInChunk);
         }
 
@@ -93,6 +96,14 @@ namespace EntJoy.ECS
         {
             ref var chunk = ref CollectionsMarshal.AsSpan(_chunkList)[chunkIndex];
             chunk.MarkEntityChanged(slotInChunk);
+        }
+
+        /// <summary>已知列下标的版本：实体位与列位同时置。</summary>
+        internal void NotifyComponentChanged(int chunkIndex, int slotInChunk, int componentIndex)
+        {
+            ref var chunk = ref CollectionsMarshal.AsSpan(_chunkList)[chunkIndex];
+            chunk.MarkEntityChanged(slotInChunk);
+            chunk.MarkColumnChanged(componentIndex);
         }
 
         /// <summary>把本源型某个槽位的全部非 shared 组件搬到另一个原型；可启用组件的启用位同时搬移。</summary>

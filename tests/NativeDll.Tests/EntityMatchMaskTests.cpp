@@ -1,4 +1,4 @@
-#include "../../src/NativeDll/EntityFilterData.h"
+#include "../../src/NativeDll/ecs/EntityFilterData.h"
 #include <cstdio>
 
 static bool CheckMask(int count)

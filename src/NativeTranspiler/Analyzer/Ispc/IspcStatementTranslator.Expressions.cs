@@ -80,9 +80,9 @@ namespace NativeTranspiler.Analyzer
         protected override void TranslateIdentifier(IdentifierNameSyntax identifier)
         {
             string name = identifier.Identifier.Text;
-            if (_constBoolFields.TryGetValue(name, out bool constValue))
+            if (_constBoolFields.TryGetValue(name, out string constValue))
             {
-                _builder.Append(constValue ? "true" : "false");
+                _builder.Append(constValue);
                 return;
             }
             if (_nativeListNames.Contains(name))
@@ -165,14 +165,14 @@ namespace NativeTranspiler.Analyzer
                 return;
             }
 
-            if (targetIspc == "int2" && IsVectorType(sourceType) && sourceType?.Name == "float2")
+            if (targetIspc == Config.Int2 && IsVectorType(sourceType) && sourceType?.Name == Config.Float2)
             {
                 _builder.Append("int2_from_float2(");
                 TranslateExpression(cast.Expression);
                 _builder.Append(')');
                 return;
             }
-            if (targetIspc == "float2" && IsVectorType(sourceType) && sourceType?.Name == "int2")
+            if (targetIspc == Config.Float2 && IsVectorType(sourceType) && sourceType?.Name == Config.Int2)
             {
                 _builder.Append("float2_from_int2(");
                 TranslateExpression(cast.Expression);
@@ -216,7 +216,9 @@ namespace NativeTranspiler.Analyzer
                 }
                 if (typeName == "int" || typeName == "System.Int32")
                 {
-                    _builder.Append(memberName == "MaxValue" ? "2147483647" : "-2147483647 - 1");
+// int.MinValue 必须自带括号：裸 `-2147483647 - 1` 在乘法上下文里会重结合
+                    //（x % MinValue → (x % -2147483647) - 1），算出错误结果且无任何提示。
+                    _builder.Append(memberName == "MaxValue" ? "2147483647" : "(-2147483647 - 1)");
                     return;
                 }
             }
@@ -357,13 +359,6 @@ namespace NativeTranspiler.Analyzer
 
         protected override void TranslateExpression(ExpressionSyntax expr)
         {
-            if (expr is LiteralExpressionSyntax flatLiteral
-                && flatLiteral.Token.IsKind(SyntaxKind.NumericLiteralToken)
-                && FormatFlatLiteral(flatLiteral) is string flatReplacement)
-            {
-                _builder.Append(flatReplacement);
-                return;
-            }
 
             // `default` / `default(T)`：C++ 生成 T{} 值初始化，ISPC 无该语法（会原样输出
             // EntJoy::Mathematics::float2{} → 语法错）。向量走 make_*，标量走 0/0.0f，
@@ -467,11 +462,14 @@ namespace NativeTranspiler.Analyzer
         {
             if (value is float f)
             {
-                // ISPC accepts "1920f" format (no decimal point needed, unlike C++ which needs "1920.0f")
-                string floatStr = f.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                _builder.Append(floatStr);
-                _builder.Append('f');
-                return;
+                // 非有限值交给基类：那里发 NAN/INFINITY，ISPC 解析不了 "NaNf"/"Infinityf"。
+                if (!float.IsNaN(f) && !float.IsInfinity(f))
+                {
+                    // ISPC accepts "1920f" format (no decimal point needed, unlike C++ which needs "1920.0f")
+                    _builder.Append(f.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    _builder.Append('f');
+                    return;
+                }
             }
             base.AppendConstant(value);
         }

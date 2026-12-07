@@ -1,5 +1,6 @@
-﻿using EntJoy.ECS.JobSystem;
-using EntJoy.ECS;
+// 停用：从唯一入口 05_Algorithms/GridSearch 不可达
+// using EntJoy.ECS.JobSystem;
+// using EntJoy.ECS;
 //using EntJoy.Collections;
 //using EntJoy.Mathematics;
 //using System.Diagnostics;

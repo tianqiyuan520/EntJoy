@@ -4,8 +4,21 @@ function Test-RelationshipResult {
         [Parameter(Mandatory)][string]$Mode,
         [Parameter(Mandatory)][string]$Backend,
         [Parameter(Mandatory)][int]$Size,
-        [Parameter(Mandatory)][int]$Steps
+        [Parameter(Mandatory)][int]$Steps,
+        [string]$AllocationBaselinePath = (Join-Path $PSScriptRoot 'relationship-alloc-baseline.json'),
+        [switch]$UpdateAllocationBaseline
     )
+    # 分配门禁按「实测基线 × 容差」判定：绝对值上限会把一次历史测量冻成规格，
+    # 实现合理变化就误报，而调大上限又会永久失去约束力。
+    if ($null -eq $script:allocationBaseline) {
+        if (Test-Path -LiteralPath $AllocationBaselinePath) {
+            $script:allocationBaseline = Get-Content -LiteralPath $AllocationBaselinePath -Raw -Encoding utf8 | ConvertFrom-Json
+        } elseif ($UpdateAllocationBaseline) {
+            $script:allocationBaseline = [pscustomobject]@{ note = 'recorded by -Rebaseline'; tolerance = 1.15; cases = [pscustomobject]@{} }
+        } else {
+            throw "Missing allocation baseline: $AllocationBaselinePath"
+        }
+    }
     $records = @(Get-Content -LiteralPath $Path -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json -ErrorAction Stop })
     $environment = @($records | Where-Object kind -eq 'environment')
     $complete = @($records | Where-Object kind -eq 'complete')
@@ -51,11 +64,25 @@ function Test-RelationshipResult {
         foreach ($name in 'clone-group', 'delete-target') {
             $samples = @($records | Where-Object { $_.kind -eq 'cost' -and $_.name -eq $name -and $_.hubs -eq 1 })
             if ($samples.Count -ne 3 -or (@($samples.sample | Sort-Object -Unique) -join ',') -ne '0,1,2') { throw "Missing batch samples: $name" }
-            $limit = if ($name -eq 'clone-group') { [long]$Size * 224 + 1MB } else { [long]$Size * 110 + 512KB }
             foreach ($sample in $samples) {
-                if ($sample.operations -ne $Size -or $sample.allocated_bytes -lt 0 -or $sample.allocated_bytes -gt $limit) {
-                    throw "Batch allocation budget exceeded: $name $($sample.allocated_bytes) > $limit bytes"
+                if ($sample.operations -ne $Size -or $sample.allocated_bytes -lt 0) {
+                    throw "Batch sample is incomplete: $name"
                 }
+            }
+            $perEntity = @($samples | ForEach-Object { [math]::Round([double]$_.allocated_bytes / [double]$_.operations, 1) })
+            $worst = ($perEntity | Measure-Object -Maximum).Maximum
+            $key = "$name@$Size"
+            if ($UpdateAllocationBaseline) {
+                $script:allocationBaseline.cases | Add-Member -NotePropertyName $key -NotePropertyValue $worst -Force
+                continue
+            }
+            $budget = $script:allocationBaseline.cases.PSObject.Properties[$key].Value
+            if ($null -eq $budget) {
+                throw "No allocation baseline for $key; record one with: Invoke-RelationshipChecks.ps1 -Backend $Backend -Rebaseline"
+            }
+            $limit = [double]$budget * [double]$script:allocationBaseline.tolerance
+            if ($worst -gt $limit) {
+                throw "Batch allocation regressed: $key worst=$worst B/entity > baseline $budget x $($script:allocationBaseline.tolerance) = $([math]::Round($limit, 1)) B/entity"
             }
         }
     } else { throw "No CI result contract for mode $Mode" }

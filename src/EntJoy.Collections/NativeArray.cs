@@ -112,31 +112,19 @@ namespace EntJoy.Collections
 #endif
         }
 
+
         /// <summary>
-        /// 从外部内存创建非拥有视图（isOwner=false，Dispose 不释放外部内存）。
-        /// 页锁定内存（CUDA cuMemAllocHost 等 CPU 可直写、GPU 可直读）请传 pinned:true ——
-        /// 指针登记进 <see cref="PinnedMemory"/>，GPU 调度（ScheduleCuda 等）识别后
-        /// 上传/回读直连单跳，免 C# 侧拷贝。外部内存生命周期由调用方负责。
+        /// 从外部内存创建非拥有视图（isOwner=false，Dispose 不释放外部内存）；页锁定内存（CUDA cuMemAllocHost
+        /// 等 CPU 可直写、GPU 可直读）的生命周期由调用方负责。本方法用无效安全句柄 index=-1，因此索引器不可用：
+        /// <c>arr[i]</c> 的 get/set 先走 <c>CheckReadAndThrow</c>，它对 <c>index &lt; 0</c> 抛
+        /// <c>"Invalid handle index."</c>；该视图只能用 <see cref="GetUnsafePtr"/> 裸指针访问。
+        /// 需要索引器的外部内存视图（如把 ECS chunk 组件列交给仿真代码）请用 <see cref="CreateView"/>。
         /// </summary>
-        /// <summary>
-        /// 从外部内存创建非拥有视图（isOwner=false，Dispose 不释放外部内存）。
-        /// 页锁定内存（CUDA cuMemAllocHost 等 CPU 可直写、GPU 可直读）请传 pinned:true ——
-        /// 指针登记进 <see cref="PinnedMemory"/>，GPU 调度（ScheduleCuda 等）识别后
-        /// 上传/回读直连单跳，免 C# 侧拷贝。外部内存生命周期由调用方负责。
-        ///
-        /// ⚠ 本方法用无效安全句柄 index=-1，因此索引器不可用：`arr[i]` 的 get/set 会先走
-        /// <c>SafetyHandleManager.CheckReadAndThrow</c>，它对 <c>index &lt; 0</c> 直接抛
-        /// <c>InvalidOperationException("Invalid handle index.")</c>。这个视图只能用
-        /// <see cref="GetUnsafePtr"/> 裸指针访问。
-        /// 需要能走索引器的外部内存视图（例如把 ECS chunk 的组件列交给仿真代码）请用
-        /// <see cref="CreateView"/> —— 它带一个共享的"写跟踪豁免"句柄。
-        /// </summary>
-        public static NativeArray<T> FromExternalPtr(T* ptr, int length, bool pinned = false)
+        public static NativeArray<T> FromExternalPtr(T* ptr, int length)
         {
             if (length < 0) throw new ArgumentOutOfRangeException(nameof(length));
-            if (pinned) PinnedMemory.Register(ptr);
             // 外部内存视图：不分配安全句柄（原实现会 Allocate 却因 isOwner=false 永不 Release → 每次泄漏一个句柄）。
-            // 用无效句柄 index=-1 ⇒ 只可 GetUnsafePtr()，不可索引（见上面的 ⚠）。
+            // 用无效句柄 index=-1 ⇒ 只可 GetUnsafePtr()，不可索引（见 <see cref="FromExternalPtr"/> 的说明）。
             return new NativeArray<T>(ptr, length, Allocator.None, new AtomicSafetyHandle(-1, 1, isReadOnly: false), isOwner: false);
         }
 
@@ -153,14 +141,10 @@ namespace EntJoy.Collections
         }
 
         /// <summary>
-        /// 从外部内存创建非拥有视图，带可用的共享安全句柄（写跟踪豁免）——
-        /// 与 <c>ArchetypeChunk.GetComponentDataNativeArray</c> 读 chunk 组件列的做法同源。
-        ///
-        /// 与 <see cref="FromExternalPtr"/> 的区别：那个用无效句柄（-1），因此不能用索引器
-        /// （`arr[i]` 会走 `CheckWriteAndThrow` 抛 "Invalid handle index."），只能走 `GetUnsafePtr()`；
-        /// 本方法返回的视图可以正常用索引器（本工程百万单位的仿真代码全是索引器访问）。
-        ///
-        /// 生命周期：`Dispose()` 不释放外部内存（isOwner=false）；外部内存必须先于视图失效。
+        /// 从外部内存创建非拥有视图，带可用的共享安全句柄（写跟踪豁免）——与
+        /// <c>ArchetypeChunk.GetComponentDataNativeArray</c> 读 chunk 组件列的做法同源。与
+        /// <see cref="FromExternalPtr"/> 的区别：那个用无效句柄（-1），只能用 <c>GetUnsafePtr()</c>；本方法返回的
+        /// 视图可以正常用索引器。生命周期：`Dispose()` 不释放外部内存（isOwner=false），外部内存必须先于视图失效。
         /// </summary>
         public static NativeArray<T> CreateView(void* buffer, int length)
         {
@@ -180,12 +164,11 @@ namespace EntJoy.Collections
             {
                 // 释放前把关：仍被活动 Job 持有时拒绝释放（否则 Job 的写入会落到复用后的新容器内存上）
                 SafetyHandleManager.CheckDeallocateAndThrow(_safety);
-                // Temp/TempJob 由帧末统一回收（TempAllocator.Reset 会 MarkReleased 并
-                //   归还内存）。若调用方此后仍对陈旧容器 Dispose，绝不能再 Release（index 可能已被新容器
-                //   复用 ⇒ 重复入队）或按地址 Free（那块内存可能已属于别人 ⇒ 释放别人的块）。
+                // 陈旧容器（已释放的副本、或 Temp 已由帧末回收）绝不能再 Release 或按地址 Free：
+                //   index 可能已被新容器复用 ⇒ 重复入队；那块内存可能已属于别人 ⇒ 释放别人的块。
                 //   陈旧判据 = 句柄不再"活着"（状态非 Active 或 version 已变）⇒ 幂等空操作。
-                if ((_allocator == Allocator.Temp || _allocator == Allocator.TempJob) &&
-                    !SafetyHandleManager.IsLive(_safety))
+                //   对全部 allocator 一视同仁：Persistent 的句柄只有自己会释放，正常路径仍然活着。
+                if (!SafetyHandleManager.IsLive(_safety))
                 {
                     _buffer = null;
                     _length = 0;
@@ -252,13 +235,25 @@ namespace EntJoy.Collections
         }
 
         // Span 互操作
+        /// <summary>
+        /// 返回可写 Span 并登记写声明：Span 本身可写，所以按写入对待，跨 job 的写冲突会被检测到。
+        /// 只读用途用 <see cref="AsReadOnlySpan"/>——两个只读方用本方法会互相报冲突。
+        /// </summary>
         public Span<T> AsSpan()
         {
-            SafetyHandleManager.CheckReadAndThrow(_safety);
+            SafetyHandleManager.CheckWriteAndThrow(_safety);
             return new Span<T>(_buffer, _length);
         }
+
+        /// <summary>返回只读 Span 并登记读声明：可与其它读者并行。</summary>
+        public ReadOnlySpan<T> AsReadOnlySpan()
+        {
+            SafetyHandleManager.CheckReadAndThrow(_safety);
+            return new ReadOnlySpan<T>(_buffer, _length);
+        }
+
         public static implicit operator Span<T>(NativeArray<T> arr) => arr.AsSpan();
-        public static implicit operator ReadOnlySpan<T>(NativeArray<T> arr) => new ReadOnlySpan<T>(arr._buffer, arr._length);
+        public static implicit operator ReadOnlySpan<T>(NativeArray<T> arr) => arr.AsReadOnlySpan();
 
         // 只读视图
         public ReadOnly AsReadOnly()
@@ -282,7 +277,11 @@ namespace EntJoy.Collections
             public int Length => _length;
 
             /// <summary>借用原始地址；调用方保证拥有者存活、访问同步并遵守只读约定。</summary>
-            public void* GetUnsafeReadOnlyPtr() => _bufferRO;
+        /// <summary>
+        /// 只读视图的裸指针逃生口：返回的地址可写，安全句柄不参与。
+        /// 与 Unity 的 GetUnsafeReadOnlyPtr 同语义——只读约束靠类型系统与生成代码里的 const，
+        /// 这里绕过去写属调用方责任；需要检测的场景请用索引器（走 CheckWriteAndThrow）。
+        /// </summary>            public void* GetUnsafeReadOnlyPtr() => _bufferRO;
 
             public T this[int index]
             {
@@ -459,25 +458,6 @@ namespace EntJoy.Collections
         }
     }
 
-    // IAtomicHandleProvider 接口实现
-    public unsafe partial struct NativeArray<T> : IAtomicHandleProvider
-    {
-        AtomicSafetyHandle IAtomicHandleProvider.GetSafetyHandle() => _safety;
-
-        void IAtomicHandleProvider.MakeReadOnly()
-        {
-            if (_safety.IsReadOnly) return;
-            var readOnlyHandle = SafetyHandleManager.ToReadOnly(_safety);
-            _safety = readOnlyHandle;
-        }
-
-        void IAtomicHandleProvider.CheckExists()
-        {
-            SafetyHandleManager.CheckExistsAndThrow(_safety);
-        }
-    }
-
-
     public unsafe partial struct NativeArray<T>
     {
         /// <summary>复制此 NativeArray 的内容到目标 NativeArray。</summary>
@@ -493,12 +473,5 @@ namespace EntJoy.Collections
         }
 
         public AtomicSafetyHandle GetAtomicSafetyHandle() => _safety;
-    }
-
-    internal interface IAtomicHandleProvider
-    {
-        AtomicSafetyHandle GetSafetyHandle();
-        void MakeReadOnly();
-        void CheckExists();
     }
 }

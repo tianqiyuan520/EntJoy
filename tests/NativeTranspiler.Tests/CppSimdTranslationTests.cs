@@ -46,11 +46,16 @@ public struct VariantJob : IJobParallelFor {
         foreach (string suffix in new[] { "_false_false", "_true_false", "_false_true", "_true_true" })
         {
             Assert.Contains("VariantJob_Execute_Batch" + suffix, result.Cpp);
-            Assert.Contains("VariantJob_Execute_Batch" + suffix, result.Bindings);
             if (tasks)
             {
+                // MT：`_mt` 变体是托管 thunk 的目标，bindings 必须声明。
                 Assert.Contains(suffix + "_mt_impl", result.Cpp);
-                Assert.Contains(suffix + "_mt", result.Bindings);
+                Assert.Contains("VariantJob_Execute_Batch" + suffix + "_mt", result.Bindings);
+            }
+            else
+            {
+                // 非 MT：批量走 `s_*_BatchFuncPtr` 函数指针，bindings 不再声明这些入口的 extern。
+                Assert.DoesNotContain("VariantJob_Execute_Batch" + suffix, result.Bindings);
             }
         }
         Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", result.Cpp);

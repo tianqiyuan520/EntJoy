@@ -25,17 +25,16 @@ public static unsafe class Access {
  }
 }}");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-        var types = Directory.GetFiles(result.OutputDir, "App_View*.h");
+        // 用户结构体全部合并在一个头文件里：两个封闭泛型实例必须各自给出独立定义
+        var mergedHeader = File.ReadAllText(Path.Combine(result.OutputDir, "EntJoyGeneratedComponents.h"));
         var helpers = Directory.GetFiles(result.OutputDir, "SharpNative_App_Access_At*.h");
-        Assert.Equal(2, types.Length);
         Assert.Equal(2, helpers.Length);
-        var bodies = types.Select(File.ReadAllText).ToArray();
-        Assert.Single(bodies.Where(s => s.Contains("int* Data;")));
-        Assert.Single(bodies.Where(s => s.Contains("long long* Data;")));
+        Assert.Equal(1, System.Text.RegularExpressions.Regex.Matches(mergedHeader, @"int\* Data;").Count);
+        Assert.Equal(1, System.Text.RegularExpressions.Regex.Matches(mergedHeader, @"long long\* Data;").Count);
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(mergedHeader, @"\bData;").Count);
         var functions = helpers.Select(File.ReadAllText).ToArray();
         Assert.Single(functions.Where(s => s.Contains("int* SharpNative_")));
         Assert.Single(functions.Where(s => s.Contains("long long* SharpNative_")));
-        foreach (var type in types)
-            Assert.Contains(Path.GetFileNameWithoutExtension(type).Substring("App_".Length), result.Cpp);
+        Assert.Contains("EntJoyGeneratedComponents.h", result.Cpp);
     }
 }

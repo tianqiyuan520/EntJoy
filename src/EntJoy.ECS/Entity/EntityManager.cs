@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
@@ -168,8 +168,6 @@ namespace EntJoy.ECS
         // 显式延迟作用域：非 null 时结构变更写入该队列，由作用域结束统一回放。
         private DeferredCommandBuffer _deferring;
         private int _deferDepth;
-
-        internal DeferredCommandBuffer Deferring => _deferring;
 
         internal void EnterDeferred(DeferredCommandBuffer buffer)
         {
@@ -370,7 +368,7 @@ namespace EntJoy.ECS
 
         // Native SendEvent 异步 drain 待处理列表（contextPtr, jobType, world）——记录 world 归属，
         // 避免多 World 下依赖全局 DefaultWorld 导致事件写错 EventStream 或丢失。
-        internal readonly List<(IntPtr contextPtr, Type jobType, World world)> _pendingNativeEvents = new();
+        internal readonly List<(IntPtr contextPtr, Type jobType, World world, long version)> _pendingNativeEvents = new();
         // 1 = 队列可能非空：drain 先读它决定要不要取锁；0 = 确定为空。
         internal int _pendingNativeEventsPresent;
         internal readonly object _pendingNativeEventsLock = new();
@@ -449,7 +447,7 @@ namespace EntJoy.ECS
             {
                 Array.Resize(ref allArchetypes, allArchetypes.Length * 2);
             }
-            // Todo: 如果有移除archetype的操作,空白的数组需要被填充
+            // 不变量：只在下标 archetypeCount 追加，数组只在整体销毁时清空 ⇒ 不会出现空洞。
             allArchetypes[archetypeCount] = archetype;
             archetypeCount++;
             archetypeSetVersion++;   // 集合身份变化（见 ArchetypeSetVersion）

@@ -5,6 +5,8 @@ using NativeTranspiler.Analyzer.Common;
 using System.Linq;
 using System.Text;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer
 {
     public static partial class CppJobGenerator
@@ -69,7 +71,7 @@ namespace NativeTranspiler.Analyzer
                     && IsMetadata(receiver.Expression))
                 {
                     var symbol = model.GetSymbolInfo(call).Symbol as IMethodSymbol;
-                    if (symbol == null || !(IsDataView(receiver.Expression) && symbol.Name == "GetUnsafePtr"
+                    if (symbol == null || !(IsDataView(receiver.Expression) && symbol.Name == Config.GetUnsafePtr
                         && symbol.Parameters.Length == 0)) return 0;
                 }
                 if (node is MemberAccessExpressionSyntax member && IsMetadata(member.Expression)
@@ -84,9 +86,9 @@ namespace NativeTranspiler.Analyzer
         private static void AppendReadOnlyContextSnapshot(StringBuilder sb, int size)
         {
             if (size == 0) return;
-            sb.AppendLine($"    alignas(16) unsigned char __jobSnapshot[{size}];");
-            sb.AppendLine($"    std::memcpy(__jobSnapshot, __jobContext, {size});");
-            sb.AppendLine("    __jobContext = reinterpret_cast<char*>(__jobSnapshot);");
+            AppendAt(sb, 1, $"alignas(16) unsigned char __jobSnapshot[{size}];");
+            AppendAt(sb, 1, $"std::memcpy(__jobSnapshot, __jobContext, {size});");
+            AppendAt(sb, 1, "__jobContext = reinterpret_cast<char*>(__jobSnapshot);");
         }
     }
 }

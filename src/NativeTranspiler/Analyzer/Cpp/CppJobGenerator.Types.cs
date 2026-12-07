@@ -135,7 +135,7 @@ namespace NativeTranspiler.Analyzer
                     !NativeTranspiler.IsBuiltinUnmanaged(type) &&
                     !NativeTranspiler.IsEntJoyPredefinedType(type))
                 {
-                    includes.Add(NativeTranspiler.GetStructHeaderFileName(namedType));
+                    includes.Add(NativeTranspiler.GeneratedComponentsBaseName);
                 }
             }
 
@@ -268,8 +268,7 @@ namespace NativeTranspiler.Analyzer
                         return true;
                 }
                 // EntJoy 自己的 unmanaged 类型
-                if (named.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS &&
-                    named.Name == "Entity")
+                if (named.ToDisplayString() == Config.TypeEntity)
                     return true;
                 // EntJoy.Mathematics.* 下所有 blittable 数学类型（float2/int2/uint2 等）
                 if (named.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyMathematics &&

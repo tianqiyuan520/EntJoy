@@ -177,5 +177,8 @@ namespace NativeTranspiler.Analyzer.Common
 
             return defaultValue;
         }
-    }
+
+        /// <summary>这个符号是否走 ISPC 后端（未标注即按 C++ 处理）。</summary>
+        public static bool IsIspcBackend(ISymbol symbol, INamedTypeSymbol? attrSymbol)
+            => attrSymbol != null && GetBackendTarget(symbol, attrSymbol) == NativeTranspiler.BackendTarget.Ispc;    }
 }

@@ -6,25 +6,24 @@ namespace EntJoy.ECS
     public unsafe ref struct ChunkEnumerator<T0> where T0 : struct
     {
         private static readonly ComponentType[] Columns = { typeof(T0) };
-        private QueryTraversalCursor _cursor;
+        private ChunkIterationState _state;
         private readonly QueryReadState _readState;
-        private readonly EntityManager.QueryIterationLease _iterationLease;
         private ChunkResult<T0> _current;
-        private bool _hasCurrent;
-        private bool _completed;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal ChunkEnumerator(EntityManager manager, QueryBuilder builder)
+            : this(manager.GetArchetypeQuery(builder), builder) { }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ChunkEnumerator(EntityQuery query, QueryBuilder builder)
         {
+            var manager = query.EntityManager;
             var lease = manager.EnterQueryIteration();
             try
             {
-                _cursor = new QueryTraversalCursor(manager, builder, Columns);
+                _state = new ChunkIterationState(new QueryTraversalCursor(query, builder, Columns), lease);
                 _readState = new QueryReadState(manager, builder.HasRelationshipFilter || ComponentTypeManager.IsRelationType<T0>());
-                _iterationLease = lease;
                 _current = default;
-                _hasCurrent = false;
-                _completed = false;
             }
             catch
             {
@@ -34,38 +33,21 @@ namespace EntJoy.ECS
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool MoveNext()
-        {
-            if (_completed) return false;
-            _iterationLease.Validate();
-            QueryTraversalCursor.Next(ref _cursor);
-            if (_cursor.HasChunk)
-            {
-                _hasCurrent = true;
-                return true;
-            }
-            Dispose();
-            return false;
-        }
+        public bool MoveNext() => _state.TryMoveNext();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void SetCurrent()
-            => _current = new ChunkResult<T0>(in _cursor.ChunkReference, _cursor.ComponentBase(0), _cursor.Slot, _cursor.RangeEnd - _cursor.Slot, _readState);
+            => _current = new ChunkResult<T0>(in _state.Cursor.ChunkReference, _state.Cursor.ComponentBase(0), _state.Cursor.Slot, _state.Cursor.RangeEnd - _state.Cursor.Slot, _readState);
 
-        public void Dispose()
-        {
-            _completed = true;
-            _hasCurrent = false;
-            _iterationLease.Dispose();
-        }
+        public void Dispose() => _state.Dispose();
 
         public ref readonly ChunkResult<T0> Current
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
-                if (!_hasCurrent) throw new InvalidOperationException("The enumerator is not positioned on a chunk.");
-                _iterationLease.Validate();
+                if (!_state.HasCurrent) throw new InvalidOperationException("The enumerator is not positioned on a chunk.");
+                _state.Validate();
                 SetCurrent();
                 return ref _current;
             }
@@ -140,20 +122,50 @@ namespace EntJoy.ECS
         }
     }
 
-    public unsafe ref struct ChunkEnumerable<T0, T1> where T0 : struct where T1 : struct
+    public unsafe ref struct ChunkEnumerable<T0> where T0 : struct
     {
-        private readonly EntityManager _entityManager;
+        private readonly EntityQuery _query;
         private readonly QueryBuilder _builder;
 
-        internal ChunkEnumerable(EntityManager em, QueryBuilder builder)
+        internal ChunkEnumerable(EntityQuery query, QueryBuilder builder)
         {
-            _entityManager = em;
+            _query = query;
+            _builder = builder;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ChunkEnumerator<T0> GetEnumerator()
+            => new ChunkEnumerator<T0>(_query, _builder);
+
+        /// <summary>按块推进、逐实体回调：不构造查询结果，循环体在块循环里展开。</summary>
+        public void ForEach<TIter>(ref TIter body) where TIter : struct, IEntityForEach<T0>
+        {
+            foreach (var chunk in this)
+            {
+                var c0 = chunk.GetSpan0();
+                for (int i = 0; i < c0.Length; i++) body.Execute(ref c0[i]);
+            }
+        }
+    }
+
+    public unsafe ref struct ChunkEnumerable<T0, T1> where T0 : struct where T1 : struct
+    {
+        private readonly EntityQuery _query;
+        private readonly QueryBuilder _builder;
+
+        // 解析只在这里发生一次；枚举器始终拿到已解析的查询，不再区分两种模式。
+        internal ChunkEnumerable(EntityManager manager, QueryBuilder builder)
+            : this(manager.GetArchetypeQuery(builder), builder) { }
+
+        internal ChunkEnumerable(EntityQuery query, QueryBuilder builder)
+        {
+            _query = query;
             _builder = builder;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ChunkEnumerator<T0, T1> GetEnumerator()
-            => new ChunkEnumerator<T0, T1>(_entityManager, _builder);
+            => new ChunkEnumerator<T0, T1>(_query, _builder);
 
         /// <summary>按块推进、逐实体回调：不构造查询结果，循环体在块循环里展开。</summary>
         public void ForEach<TIter>(ref TIter body) where TIter : struct, IEntityForEach<T0, T1>
@@ -178,25 +190,30 @@ namespace EntJoy.ECS
     public unsafe ref struct ChunkEnumerator<T0, T1> where T0 : struct where T1 : struct
     {
         private static readonly ComponentType[] Columns = ComponentTypes<T0, T1>.Share;
-        private QueryTraversalCursor _cursor;
+        private ChunkIterationState _state;
         private readonly QueryReadState _readState;
-        private readonly EntityManager.QueryIterationLease _iterationLease;
         private ChunkResult<T0, T1> _current;
-        private bool _hasCurrent;
-        private bool _completed;
+        // 同一块内的多段命中只换起止位置，块级信息（块体、两列基址）复用。
+        private int _currentChunkIndex = -1;
+        private Chunk _chunkRef;
+        private nint _base0;
+        private nint _base1;
 
+        // 生成器与 QuerySelection 用这个入口；解析后转交给查询版本，只有一条枚举路径。
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal ChunkEnumerator(EntityManager manager, QueryBuilder builder)
+            : this(manager.GetArchetypeQuery(builder), builder) { }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ChunkEnumerator(EntityQuery query, QueryBuilder builder)
         {
+            var manager = query.EntityManager;
             var lease = manager.EnterQueryIteration();
             try
             {
-                _cursor = new QueryTraversalCursor(manager, builder, Columns);
+                _state = new ChunkIterationState(new QueryTraversalCursor(query, builder, Columns), lease);
                 _readState = new QueryReadState(manager, builder.HasRelationshipFilter || ComponentTypeManager.IsRelationType<T0>() || ComponentTypeManager.IsRelationType<T1>());
-                _iterationLease = lease;
                 _current = default;
-                _hasCurrent = false;
-                _completed = false;
             }
             catch
             {
@@ -206,38 +223,32 @@ namespace EntJoy.ECS
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool MoveNext()
-        {
-            if (_completed) return false;
-            _iterationLease.Validate();
-            QueryTraversalCursor.Next(ref _cursor);
-            if (_cursor.HasChunk)
-            {
-                _hasCurrent = true;
-                return true;
-            }
-            Dispose();
-            return false;
-        }
+        public bool MoveNext() => _state.TryMoveNext();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void SetCurrent()
-            => _current = new ChunkResult<T0, T1>(in _cursor.ChunkReference, _cursor.ComponentBase(0), _cursor.ComponentBase(1), _cursor.Slot, _cursor.RangeEnd - _cursor.Slot, _readState);
-
-        public void Dispose()
         {
-            _completed = true;
-            _hasCurrent = false;
-            _iterationLease.Dispose();
+            var cursor = _state.Cursor;
+            int chunkIndex = cursor.ChunkIndex;
+            if (chunkIndex != _currentChunkIndex)
+            {
+                _currentChunkIndex = chunkIndex;
+                _chunkRef = cursor.ChunkReference;
+                _base0 = cursor.ComponentBase(0);
+                _base1 = cursor.ComponentBase(1);
+            }
+            _current = new ChunkResult<T0, T1>(in _chunkRef, _base0, _base1, cursor.Slot, cursor.RangeEnd - cursor.Slot, _readState);
         }
+
+        public void Dispose() => _state.Dispose();
 
         public ref readonly ChunkResult<T0, T1> Current
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
-                if (!_hasCurrent) throw new InvalidOperationException("The enumerator is not positioned on a chunk.");
-                _iterationLease.Validate();
+                if (!_state.HasCurrent) throw new InvalidOperationException("The enumerator is not positioned on a chunk.");
+                _state.Validate();
                 SetCurrent();
                 return ref _current;
             }

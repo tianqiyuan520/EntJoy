@@ -13,15 +13,8 @@ namespace EntJoy.ECS
         private readonly ScheduleGraph _graph = new();
         private readonly Dictionary<Type, ISystem> _systemInstances = new();
         private readonly EventCounter _eventCounter = new();
-        private readonly Dictionary<Type, SystemTiming> _timings = new();
         private long _currentFrame;
-        private double _lastFrameSystemMs;
 
-        /// <summary>上一帧各 system <c>OnUpdate</c> 自身跨度的耗时之和（ms）。
-        /// 诊断口径：<c>Update()</c> 的整步墙钟 − 本值 = 运行器簿记（层遍历、<c>[RunWhen]</c> 反射、
-        /// 入站依赖合并、<c>[Write]</c> 表写回、读依赖表维护、入站组合句柄释放、计时字典，
-        /// 取证必须在 <c>Update()</c> 返回后同帧读取（跨线程读 <c>_timings</c> 会与窗口边界错配）。</summary>
-        public double LastFrameSystemMsSum => _lastFrameSystemMs;
 
         // 系统间"读→写"依赖。默认开启：读系统结束后把 outgoing 写进读依赖表，
         //   写系统入站时合并读表 ， [Read(X)] 的 Job 仍在飞时，后续 [Write(X)] 的 Job 必须等它
@@ -65,7 +58,6 @@ namespace EntJoy.ECS
         {
             _currentFrame++;
             _world.CurrentFrame = _currentFrame;
-            _lastFrameSystemMs = 0.0;
 
             var layers = _graph.GetLayers();
             foreach (var layer in layers)
@@ -97,12 +89,9 @@ namespace EntJoy.ECS
             // 每帧重建 SystemState：Dependency 由系统可改写（ISystemWithState），无跨帧字段。
             var state = new SystemState { Dependency = incoming };
 
-            long start = Stopwatch.GetTimestamp();
             InvokeOnUpdate(system, ref state, incoming);
-            long end = Stopwatch.GetTimestamp();
 
             PublishDependencies(slot, incoming, incomingIsCombined);
-            RecordTiming(slot, (end - start) * 1000.0 / Stopwatch.Frequency);
         }
 
         // 多 World 隔离：临时指向所属 World（ThreadStatic 的 DefaultWorld 每线程独立，执行后恢复）。
@@ -154,17 +143,6 @@ namespace EntJoy.ECS
                 NativeJobScheduler.Release(incoming._nativeHandle);
         }
 
-        private void RecordTiming(SystemSlot slot, double ms)
-        {
-            _lastFrameSystemMs += ms;
-            if (!_timings.TryGetValue(slot.SystemType, out var timing))
-                timing = new SystemTiming { SystemName = slot.SystemType.Name };
-            timing.TotalMs += ms;
-            timing.FrameCount++;
-            if (ms > timing.MaxMs) timing.MaxMs = ms;
-            timing.AvgMs = timing.TotalMs / timing.FrameCount;
-            _timings[slot.SystemType] = timing;
-        }
 
         private JobHandle ComputeIncomingDependency(SystemSlot slot, out bool combined)
         {
@@ -214,24 +192,6 @@ namespace EntJoy.ECS
             }
         }
 
-        /// <summary>生成性能分析报告（System 耗时 + Job 调度 + slab 复用 + 内存布局）。</summary>
-        public PerformanceReport GetPerformanceReport()
-        {
-            var (allocs, frees, hits, misses) = ChunkMemoryPool.GetStats();
-            var report = new PerformanceReport
-            {
-                SystemTimings = new List<SystemTiming>(),
-                JobStats = JobScheduler.IsNative ? NativeJobScheduler.GetStats() : default,
-                ChunkPoolAllocs = allocs,
-                ChunkPoolFrees = frees,
-                ChunkPoolHits = hits,
-                ChunkPoolMisses = misses,
-                Memory = _world.GetMemoryReport(),
-            };
-            foreach (var kv in _timings)
-                report.SystemTimings.Add(kv.Value);
-            report.SystemTimings.Sort((a, b) => string.CompareOrdinal(a.SystemName, b.SystemName));
-            return report;
-        }
+
     }
 }

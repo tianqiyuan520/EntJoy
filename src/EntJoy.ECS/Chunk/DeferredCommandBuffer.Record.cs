@@ -29,10 +29,14 @@ namespace EntJoy.ECS
         }
 
         /// <summary>批量创建：一次记录 N 个同原型实体，回放期走零分配批量路径。
-        /// 返回 batchId，供 <see cref="SetComponentRange{T}"/> 引用本批实体。</summary>
+        /// 返回 batchId，供 <see cref="SetComponentRange{T}"/> 引用本批实体。
+        /// <paramref name="count"/> 为 0 时是合法的空操作并返回 -1；负数或无组件类型属于调用方错误，直接抛出。</summary>
         public int CreateEntitiesRange(int count, params ComponentType[] types)
         {
-            if (count <= 0 || types == null || types.Length == 0) return -1;
+            if (count < 0) throw new ArgumentOutOfRangeException(nameof(count), count, "Entity count must not be negative.");
+            if (count == 0) return -1;
+            if (types == null || types.Length == 0)
+                throw new ArgumentException("At least one component type is required.", nameof(types));
             lock (_sync)
             {
                 CloseDestroyRun();
@@ -112,23 +116,7 @@ namespace EntJoy.ECS
         }
 
         private unsafe void EnsureCreatedEntityCapacity(int needed)
-        {
-            if (needed <= _createdEntityCapacity) return;
-            int newCapacity = _createdEntityCapacity > 0 ? _createdEntityCapacity : 1024;
-            while (newCapacity < needed)
-            {
-                if (newCapacity > int.MaxValue / 2) throw new OverflowException("ECB entity capacity exceeds Int32.MaxValue.");
-                newCapacity *= 2;
-            }
-            var next = (Entity*)Marshal.AllocHGlobal(CheckedSize((long)newCapacity * sizeof(Entity)));
-            if (_createdEntities != null)
-            {
-                Buffer.MemoryCopy(_createdEntities, next, (long)newCapacity * sizeof(Entity), (long)_createdEntityCount * sizeof(Entity));
-                Marshal.FreeHGlobal((IntPtr)_createdEntities);
-            }
-            _createdEntities = next;
-            _createdEntityCapacity = newCapacity;
-        }
+            => GrowEntityTable(ref _createdEntities, ref _createdEntityCapacity, _createdEntityCount, needed, 1024);
 
         /// <summary>
         /// 记录 DestroyEntity 命令。连续的 destroy 会在回放期合并成一次批量销毁：
@@ -190,40 +178,56 @@ namespace EntJoy.ECS
         public void AddComponent<T>(Entity entity, T value) where T : struct
         {
             int typeId = GetComponentTypeId<T>();
-            lock (_sync)
-            {
-                CloseDestroyRun();
-                int compSize = Unsafe.SizeOf<T>();
-                int totalSize = CheckedSize((long)sizeof(int) * 3 + sizeof(Entity) + compSize);
-                EnsureCapacity(totalSize);
+            // 单条命令的字节数是编译期常量，直接折叠，不必逐条做溢出检查。
+            int compSize = Unsafe.SizeOf<T>();
+            int totalSize = sizeof(int) * 3 + sizeof(Entity) + compSize;
+            lock (_sync) RecordAddComponentCore(entity, typeId, &value, compSize, totalSize);
+        }
 
-                WriteInt(OP_ADD_COMPONENT);
-                *(Entity*)(_staging + _stagingOffset) = entity;
-                _stagingOffset += sizeof(Entity);
-                WriteInt(typeId);
-                WriteInt(compSize);
-                Unsafe.CopyBlock(_staging + _stagingOffset, &value, (uint)compSize);
-                _stagingOffset += compSize;
-                CommandCount++;
-            }
+        private unsafe void RecordAddComponentCore(Entity entity, int typeId, void* value, int compSize, int totalSize)
+        {
+            CloseDestroyRun();
+            // 绝大多数命令落在已预留区间内，先做一次比较，满时才走扩容路径。
+            // 比较写成"剩余空间 - 命令字节数"，两者都非负，不会在加法上溢出。
+            if (totalSize > _stagingCapacity - _stagingOffset) EnsureCapacity(totalSize);
+
+            int offset = _stagingOffset;
+            *(int*)(_staging + offset) = OP_ADD_COMPONENT;
+            offset += sizeof(int);
+            *(Entity*)(_staging + offset) = entity;
+            offset += sizeof(Entity);
+            *(int*)(_staging + offset) = typeId;
+            offset += sizeof(int);
+            *(int*)(_staging + offset) = compSize;
+            offset += sizeof(int);
+            Unsafe.CopyBlock(_staging + offset, value, (uint)compSize);
+            offset += compSize;
+            _stagingOffset = offset;
+            CommandCount++;
         }
 
         /// <summary>记录 RemoveComponent 命令</summary>
         public void RemoveComponent<T>(Entity entity) where T : struct
         {
             int typeId = GetComponentTypeId<T>();
-            lock (_sync)
-            {
-                CloseDestroyRun();
-                int totalSize = sizeof(int) + sizeof(Entity) + sizeof(int);
-                EnsureCapacity(totalSize);
+            lock (_sync) RecordRemoveComponentCore(entity, typeId);
+        }
 
-                WriteInt(OP_REMOVE_COMPONENT);
-                *(Entity*)(_staging + _stagingOffset) = entity;
-                _stagingOffset += sizeof(Entity);
-                WriteInt(typeId);
-                CommandCount++;
-            }
+        private void RecordRemoveComponentCore(Entity entity, int typeId)
+        {
+            CloseDestroyRun();
+            if (_stagingOffset + sizeof(int) + sizeof(Entity) + sizeof(int) > _stagingCapacity)
+                EnsureCapacity(sizeof(int) + sizeof(Entity) + sizeof(int));
+
+            int offset = _stagingOffset;
+            *(int*)(_staging + offset) = OP_REMOVE_COMPONENT;
+            offset += sizeof(int);
+            *(Entity*)(_staging + offset) = entity;
+            offset += sizeof(Entity);
+            *(int*)(_staging + offset) = typeId;
+            offset += sizeof(int);
+            _stagingOffset = offset;
+            CommandCount++;
         }
 
     }

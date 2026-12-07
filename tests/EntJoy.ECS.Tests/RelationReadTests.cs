@@ -209,7 +209,7 @@ namespace EntJoy.ECS.Tests
         public void ChunkQuery_WritableSpanRejectsRelationshipColumns()
         {
             using var f = new Fixture();
-            foreach (var chunk in f.World.Query<LifecycleRelation>().Chunks())
+            foreach (var chunk in f.World.Query<LifecycleRelation>())
             {
                 chunk.Span<Position>()[0].X = 21;
                 bool rejected = false;

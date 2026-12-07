@@ -25,7 +25,9 @@ public struct ReadSnapshot : IJobParallelFor {
             Assert.DoesNotContain("Input[index].Id", result.Cpp);
             Assert.DoesNotContain("ReadOnly__", result.Cpp);
             Assert.Contains("Input.GetUnsafeReadOnlyPtr()", result.Bindings);
-            Assert.Contains("_InputValue.h", result.Cpp);
+            // 用户结构体合并在一个头文件里：定义可见即可
+            Assert.Contains("EntJoyGeneratedComponents.h", result.Cpp);
+            Assert.Contains("struct InputValue", result.Cpp);
         }
     }
 }

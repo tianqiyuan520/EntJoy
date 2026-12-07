@@ -52,6 +52,7 @@ namespace EntJoy.ECS.JobSystem
             if (data.componentTypeIndices != null) Marshal.FreeHGlobal((IntPtr)data.componentTypeIndices);
             if (data.requiredComponentArrays != null) Marshal.FreeHGlobal((IntPtr)data.requiredComponentArrays);
             if (data.requiredEnableBitMaps != null) Marshal.FreeHGlobal((IntPtr)data.requiredEnableBitMaps);
+            if (data.requiredColumnIndices != null) Marshal.FreeHGlobal((IntPtr)data.requiredColumnIndices);
             if (data.sharedValuePtrs != null) Marshal.FreeHGlobal((IntPtr)data.sharedValuePtrs);
         }
     }

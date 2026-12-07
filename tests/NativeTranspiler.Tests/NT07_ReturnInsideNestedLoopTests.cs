@@ -135,7 +135,7 @@ public struct PlainEarlyExitEntityJob : IJobEntity
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
             // 定位**函数定义**（CMakeLists/头文件里也含函数名，不能用裸 IndexOf）
-            const string def = "GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__PlainEarlyExitEntityJob_Execute(";
+            const string def = "GENERATED_API void CALLINGCONVENTION SharpNative_Job_g_PlainEarlyExitEntityJob_Execute(";
             int fn = text.IndexOf(def, StringComparison.Ordinal);
             Assert.True(fn >= 0, GeneratorHarness.Fail(result, "找不到产物函数定义"));
             int end = text.IndexOf("\n}", fn, StringComparison.Ordinal);

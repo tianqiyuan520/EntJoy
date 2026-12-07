@@ -15,7 +15,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
  public void Execute(int index) { " + body + @" }
 }");
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-            return File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__GuardJob_Execute.cpp"));
+            return File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_GuardJob_Execute.cpp"));
         }
 
         [Theory]

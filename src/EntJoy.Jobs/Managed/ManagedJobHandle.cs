@@ -185,13 +185,6 @@ namespace EntJoy.JobSystem.Managed
         /// <summary>当前是否已完成</summary>
         internal bool IsCompleted => Volatile.Read(ref Remaining) == 0 && Volatile.Read(ref _declReleased) == 1;
 
-        /// <summary>阻塞等待完成。使用 ManualResetEventSlim，零 CPU 自旋。</summary>
-        internal void Wait()
-        {
-            if (IsCompleted) return;
-            _done.Wait();
-        }
-
         /// <summary>带超时阻塞等待完成；超时返回 false（供 Complete 周期协助使用：完成即真，超时则由调用方协助推进）。</summary>
         internal bool Wait(TimeSpan timeout)
         {

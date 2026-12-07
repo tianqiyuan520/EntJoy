@@ -5,6 +5,8 @@ using System.Linq;
 using System.Text;
 using NativeTranspiler.Analyzer.Common;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer
 {
     public static partial class NativeTranspiler
@@ -65,9 +67,7 @@ namespace NativeTranspiler.Analyzer
         /// 该参数不是组件列，需在组件数组收集/参数映射中跳过。
         /// </summary>
         public static bool IsEntityType(ITypeSymbol type) =>
-            type != null &&
-            type.Name == "Entity" &&
-            type.ContainingNamespace?.ToDisplayString() == "EntJoy.ECS";
+            type != null && type.ToDisplayString() == Config.TypeEntity;
 
         public static string MapCSharpTypeToCpp(ITypeSymbol type)
         {
@@ -209,8 +209,9 @@ namespace NativeTranspiler.Analyzer
         }
 
         /// <summary>
-        /// 获取用户结构体对应的 C++ 头文件名（不含 .h 扩展名）。
-        /// 对于嵌套类型，会包含外部类型名称，例如 NativeColletionStructTest_Particle。
+        /// 单个结构体的基名（不含扩展名），例如 EntJoySample_ECS_Position。
+        /// 只用于定义顺序的稳定排序键，以及删除合并布局之前的遗留文件；实际发射统一走
+        /// <see cref="GeneratedComponentsBaseName"/>。
         /// </summary>
         public static string GetStructHeaderFileName(INamedTypeSymbol structSymbol)
         {
@@ -220,6 +221,58 @@ namespace NativeTranspiler.Analyzer
             var safeTypePath = SymbolHelper.Sanitize(typePath);
             var suffix = structSymbol.IsGenericType ? SymbolHelper.GetSpecializationSuffix(structSymbol) : "";
             return $"{safeNamespace}_{safeTypePath}{suffix}";
+        }
+
+        /// <summary>全部用户结构体合并在这一基名下的 .h / .ispc（每 struct 一个文件会随组件数线性膨胀）。</summary>
+        public const string GeneratedComponentsBaseName = "EntJoyGeneratedComponents";
+
+        /// <summary>
+        /// 结构体定义顺序：被字段引用的类型必须先定义（合并成一个文件后，不再有 per-file include 兜底）。
+        /// 同层按基名排序，保证发射确定。
+        /// </summary>
+        public static List<INamedTypeSymbol> OrderStructsForDefinition(IEnumerable<INamedTypeSymbol> structs)
+        {
+            var all = structs.ToList();
+            var known = new HashSet<INamedTypeSymbol>(all, SymbolEqualityComparer.Default);
+            string Key(INamedTypeSymbol s) => GetStructHeaderFileName(s);
+
+            var deps = new Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>>(SymbolEqualityComparer.Default);
+            foreach (var s in all)
+            {
+                var list = new List<INamedTypeSymbol>();
+                var seen = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+                void Walk(ITypeSymbol type)
+                {
+                    if (type is IPointerTypeSymbol ptr) { Walk(ptr.PointedAtType); return; }
+                    if (type is INamedTypeSymbol generic && generic.IsGenericType && IsEntJoyNativeContainerType(type))
+                    {
+                        foreach (var arg in generic.TypeArguments) Walk(arg);
+                        return;
+                    }
+                    if (type is INamedTypeSymbol named && named.TypeKind == TypeKind.Struct)
+                    {
+                        if (SymbolEqualityComparer.Default.Equals(named, s) || !known.Contains(named)) return;
+                        if (seen.Add(named)) list.Add(named);
+                    }
+                }
+                foreach (var field in s.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
+                    Walk(field.Type);
+                deps[s] = list;
+            }
+
+            var ordered = new List<INamedTypeSymbol>();
+            var state = new Dictionary<INamedTypeSymbol, int>(SymbolEqualityComparer.Default); // 0=未访问 1=访问中 2=完成
+            void Visit(INamedTypeSymbol s)
+            {
+                if (state.TryGetValue(s, out int st) && st != 0) return;
+                state[s] = 1;
+                if (deps.TryGetValue(s, out var list))
+                    foreach (var d in list.OrderBy(Key, StringComparer.Ordinal)) Visit(d);
+                state[s] = 2;
+                ordered.Add(s);
+            }
+            foreach (var s in all.OrderBy(Key, StringComparer.Ordinal)) Visit(s);
+            return ordered;
         }
 
         /// <summary>判断是否为内置非托管类型（基础类型或数学类型）</summary>
@@ -301,78 +354,47 @@ namespace NativeTranspiler.Analyzer
             return false;
         }
 
-        public static string GenerateIspcStructDefinition(INamedTypeSymbol structSymbol)
+        /// <summary>全部用户结构体的 ISPC 定义（单文件单 guard）。顺序由 OrderStructsForDefinition 保证字段类型先定义。</summary>
+        public static string GenerateIspcStructDefinitions(IReadOnlyList<INamedTypeSymbol> ordered)
         {
             var sb = new StringBuilder();
-            // Include guard：ISPC #include 是文本包含，struct 定义文件可能被多个 job .ispc 重复包含
-            // （如 DamageSignal.ispc include Entity.ispc，job .ispc 又直接 include Entity.ispc）。
-            // 无 guard 会 "Ignoring redefinition of type" 报错。
-            string guard = $"__ENTJOY_ISPC_{structSymbol.Name.ToUpperInvariant()}_DEFINED";
-            sb.AppendLine($"#ifndef {guard}");
-            sb.AppendLine($"#define {guard}");
+            // ISPC #include 是文本包含，多个 job .ispc 会重复包含本文件，guard 必须只有一层。
+            sb.AppendLine("#ifndef __ENTJOY_ISPC_GENERATED_COMPONENTS_DEFINED");
+            sb.AppendLine("#define __ENTJOY_ISPC_GENERATED_COMPONENTS_DEFINED");
             sb.AppendLine();
 
-            // 嵌套值类型字段（自定义 struct）的 include：ISPC include 是文本包含，
-            // 本文件被 job .ispc include 后，嵌套类型定义必须可见（DamageSignal → Coord）。
-            // 递归收集（与 C++ 侧 CollectNestedFieldIncludes 一致），防止深层嵌套缺定义。
-            var nestedIncludes = new SortedSet<string>();
-            var visited = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
-            void AddNested(ITypeSymbol type)
+            // ISPC 没有命名空间与泛型：按简单名去重，同名类型（含泛型的不同实例）只发一份定义。
+            var emitted = new HashSet<string>();
+            foreach (var structSymbol in ordered)
             {
-                if (type is IPointerTypeSymbol ptr)
-                {
-                    AddNested(ptr.PointedAtType);
-                    return;
-                }
-                if (type is INamedTypeSymbol named && named.IsGenericType && IsEntJoyNativeContainerType(type))
-                {
-                    foreach (var arg in named.TypeArguments)
-                        AddNested(arg);
-                    return;
-                }
-                if (type is INamedTypeSymbol nested &&
-                    nested.TypeKind == TypeKind.Struct &&
-                    !IsBuiltinUnmanaged(nested) &&
-                    !IsEntJoyPredefinedType(nested) &&
-                    !SymbolEqualityComparer.Default.Equals(nested, structSymbol) &&
-                    visited.Add(nested))
-                {
-                    nestedIncludes.Add(GetStructHeaderFileName(nested));
-                    foreach (var sub in nested.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
-                        AddNested(sub.Type);
-                }
-            }
-            foreach (var f in structSymbol.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
-                AddNested(f.Type);
-            foreach (var inc in nestedIncludes)
-                sb.AppendLine($"#include \"{inc}.ispc\"");
-            if (nestedIncludes.Count > 0)
+                if (!emitted.Add(structSymbol.Name)) continue;
+                // 容器字段（如 NativeArray<T>）只在 C++ 侧有定义，ISPC 无法表示；整个结构体只有容器字段时跳过。
+                var fields = structSymbol.GetMembers().OfType<IFieldSymbol>()
+                    .Where(f => !f.IsStatic)
+                    .Where(f => !(f.Type is INamedTypeSymbol fieldType && fieldType.IsGenericType))
+                    .ToList();
+                if (fields.Count == 0) continue;
+
+                // 前置声明（用于自引用指针）
+                sb.AppendLine($"struct {structSymbol.Name};");
+                sb.AppendLine($"struct {structSymbol.Name} {{");
+                foreach (var f in fields)
+                    AppendAt(sb, 1, $"{MapCSharpTypeToIspc(f.Type)} {f.Name};");
+                sb.AppendLine("};");
                 sb.AppendLine();
 
-            // 前置声明（用于自引用指针）
-            sb.AppendLine($"struct {structSymbol.Name};");
-            sb.AppendLine($"struct {structSymbol.Name} {{");
-            foreach (var f in structSymbol.GetMembers().OfType<IFieldSymbol>()
-                .Where(f => !f.IsStatic))
-            {
-                string ispcType = MapCSharpTypeToIspc(f.Type);
-                sb.AppendLine($"    {ispcType} {f.Name};");
+                // 零值构造：C# `default` / `new T()` 的 ISPC 等价物。
+                // ISPC 不支持 `T{}` / `(T){...}` 复合字面量（ispc 1.30 语法错），只能逐字段赋零后整体返回。
+                sb.AppendLine($"static struct {structSymbol.Name} make_zero_{structSymbol.Name}() {{");
+                AppendAt(sb, 1, $"struct {structSymbol.Name} r;");
+                foreach (var f in fields)
+                    AppendAt(sb, 1, $"r.{f.Name} = {ZeroValueExpr(f.Type)};");
+                AppendAt(sb, 1, "return r;");
+                sb.AppendLine("}");
+                sb.AppendLine();
             }
-            sb.AppendLine("};");
-            sb.AppendLine();
 
-            // 零值构造：C# `default` / `new T()` 的 ISPC 等价物。
-            // ISPC 不支持 `T{}` / `(T){...}` 复合字面量（ispc 1.30 语法错），
-            // 只能逐字段赋零后整体返回。
-            sb.AppendLine($"static struct {structSymbol.Name} make_zero_{structSymbol.Name}() {{");
-            sb.AppendLine($"    struct {structSymbol.Name} r;");
-            foreach (var f in structSymbol.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
-                sb.AppendLine($"    r.{f.Name} = {ZeroValueExpr(f.Type)};");
-            sb.AppendLine("    return r;");
-            sb.AppendLine("}");
-            sb.AppendLine();
-
-            sb.AppendLine($"#endif // {guard}");
+            sb.AppendLine("#endif // __ENTJOY_ISPC_GENERATED_COMPONENTS_DEFINED");
             return sb.ToString();
         }
 
@@ -399,7 +421,8 @@ namespace NativeTranspiler.Analyzer
             return type.SpecialType == SpecialType.System_Boolean ? "false" : "0";
         }
 
-        public static string GenerateCppStructDefinition(INamedTypeSymbol structSymbol)
+        /// <summary>全部用户结构体的 C++ 定义（单头文件）。顺序由 OrderStructsForDefinition 保证字段类型先定义。</summary>
+        public static string GenerateCppStructDefinitions(IReadOnlyList<INamedTypeSymbol> ordered)
         {
             var sb = new StringBuilder();
             sb.AppendLine("#pragma once");
@@ -407,94 +430,45 @@ namespace NativeTranspiler.Analyzer
             sb.AppendLine("#include \"NativeContainers.h\"");
             sb.AppendLine("#include \"NativeMath.h\"");
             sb.AppendLine("#include <cstddef>");
-
-            // 收集嵌套字段类型的头文件 include（如 ChildOf.Target: RelationSlot → EntJoy_ECS_RelationSlot.h）。
-            // 字段类型可能是用户 struct 或框架 struct（Entity/RelationSlot），均需前置定义。
-            foreach (var include in CollectNestedFieldIncludes(structSymbol))
-                sb.AppendLine($"#include \"{include}.h\"");
-
             sb.AppendLine();
 
-            // 自动计算结构体总大小并生成 static_assert 验证，
-            // 无需用户手动添加 [StructLayout(LayoutKind.Sequential)]
-            int totalSize = ComputeStructSize(structSymbol);
-
-            var ns = structSymbol.ContainingNamespace?.ToDisplayString() ?? "";
-            bool hasNs = !string.IsNullOrEmpty(ns) && ns != "<global namespace>";
-            if (hasNs)
-                sb.AppendLine($"namespace {ns.Replace(".", "::")} {{");
-
-            // 嵌套类型需要额外的外层类作用域 namespace（如 NativeEventJobTest）
-            var containerParts = new Stack<string>();
-            var containingType = structSymbol.ContainingType;
-            while (containingType != null)
+            var emittedCpp = new HashSet<string>();
+            foreach (var structSymbol in ordered)
             {
-                containerParts.Push(containingType.Name);
-                containingType = containingType.ContainingType;
-            }
-            foreach (var part in containerParts)
-                sb.AppendLine($"namespace {part} {{");
+                if (!emittedCpp.Add(structSymbol.ToDisplayString())) continue;
+                // 自动计算总大小并生成 static_assert 验证，无需用户手写 [StructLayout(LayoutKind.Sequential)]
+                int totalSize = ComputeStructSize(structSymbol);
 
-            var cppStructName = SymbolHelper.GetCppStructName(structSymbol);
-            sb.AppendLine($"struct {cppStructName} {{");
-            foreach (var f in structSymbol.GetMembers().OfType<IFieldSymbol>()
-                .Where(f => !f.IsStatic))
-            {
-                string cppType = MapCSharpTypeToCpp(f.Type);
-                sb.AppendLine($"    {cppType} {f.Name};");
-            }
-            sb.AppendLine("};");
-            // static_assert 确保 C++ 布局与 C# 计算大小一致
-            sb.AppendLine($"static_assert(sizeof({cppStructName}) == {totalSize}, \"Size mismatch for {structSymbol.Name}: check struct layout\");");
+                var ns = structSymbol.ContainingNamespace?.ToDisplayString() ?? "";
+                bool hasNs = !string.IsNullOrEmpty(ns) && ns != "<global namespace>";
+                if (hasNs)
+                    sb.AppendLine($"namespace {ns.Replace(".", "::")} {{");
 
-            // 关闭嵌套类 namespace
-            foreach (var part in containerParts)
-                sb.AppendLine("}");
-            if (hasNs)
-                sb.AppendLine("}");
+                // 嵌套类型需要额外的外层类作用域 namespace（如 NativeEventJobTest）
+                var containerParts = new Stack<string>();
+                var containingType = structSymbol.ContainingType;
+                while (containingType != null)
+                {
+                    containerParts.Push(containingType.Name);
+                    containingType = containingType.ContainingType;
+                }
+                foreach (var part in containerParts)
+                    sb.AppendLine($"namespace {part} {{");
+
+                var cppStructName = SymbolHelper.GetCppStructName(structSymbol);
+                sb.AppendLine($"struct {cppStructName} {{");
+                foreach (var f in structSymbol.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
+                    AppendAt(sb, 1, $"{MapCSharpTypeToCpp(f.Type)} {f.Name};");
+                sb.AppendLine("};");
+                sb.AppendLine($"static_assert(sizeof({cppStructName}) == {totalSize}, \"Size mismatch for {structSymbol.Name}: check struct layout\");");
+
+                foreach (var part in containerParts)
+                    sb.AppendLine("}");
+                if (hasNs)
+                    sb.AppendLine("}");
+                sb.AppendLine();
+            }
             return sb.ToString();
-        }
-
-        /// <summary>
-        /// 递归收集 struct 字段引用的值类型头文件（不含自身、内建、预定义）。
-        /// 用于组件 struct 定义的前置 include：字段类型（Entity/RelationSlot/嵌套用户 struct）
-        /// 必须在该组件头文件之前定义。
-        /// </summary>
-        private static IEnumerable<string> CollectNestedFieldIncludes(INamedTypeSymbol structSymbol)
-        {
-            var includes = new SortedSet<string>();
-            var visited = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
-
-            void AddType(ITypeSymbol type)
-            {
-                if (type is IPointerTypeSymbol ptr)
-                {
-                    AddType(ptr.PointedAtType);
-                    return;
-                }
-                if (type is INamedTypeSymbol named && named.IsGenericType && IsEntJoyNativeContainerType(type))
-                {
-                    foreach (var arg in named.TypeArguments)
-                        AddType(arg);
-                    return;
-                }
-                if (type is INamedTypeSymbol namedType &&
-                    type.TypeKind == TypeKind.Struct &&
-                    !IsBuiltinUnmanaged(type) &&
-                    !IsEntJoyPredefinedType(type) &&
-                    !SymbolEqualityComparer.Default.Equals(namedType, structSymbol) &&
-                    visited.Add(namedType))
-                {
-                    includes.Add(GetStructHeaderFileName(namedType));
-                    // 递归：嵌套 struct 的字段也可能引用其他 struct
-                    foreach (var field in namedType.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
-                        AddType(field.Type);
-                }
-            }
-
-            foreach (var field in structSymbol.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
-                AddType(field.Type);
-            return includes;
         }
 
         /// <summary>

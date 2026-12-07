@@ -7,14 +7,8 @@ namespace EntJoy.ECS
     /// <summary>查询和只读 lookup 的借用版本；由生成代码与运行时共用。</summary>
     public readonly struct QueryReadState
     {
-        internal static readonly QueryReadState Untracked = new(new QueryBorrowVersion());
         private readonly QueryBorrowToken _token;
         internal bool IsCurrent => _token != null && !_token.Invalidated;
-
-        private QueryReadState(QueryBorrowVersion source)
-        {
-            _token = source.Borrow();
-        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public QueryReadState(EntityManager manager, bool trackRelationships)

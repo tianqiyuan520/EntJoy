@@ -87,7 +87,7 @@ namespace EntJoy.ECS
             }
             DeferredCommandBuffer.WriteRelationship(state.Staging + offset, opcode, sortKey, typeId, source, target);
             state.HasRelationshipCommands = true;
-            state.DestroyRunOpen = false;
+            state.CloseDestroyRun();
         }
 
         /// <summary>记录一次销毁（同一 writer 内连续的销毁会在回放期合并成一次批量销毁）。
@@ -138,7 +138,7 @@ namespace EntJoy.ECS
             WriteInlineComponentCommand(st.Staging + st.Offset, entity, typeId, value);
             st.Offset += size;
             // 销毁段需闭合：SetComponent 之后的 DestroyEntity 要另起一段（staging 里命令序 = 回放序）
-            st.DestroyRunOpen = false;
+            st.CloseDestroyRun();
         }
 
         // 命令布局：opcode | entity | typeId | elemSize | 值。
@@ -190,6 +190,9 @@ namespace EntJoy.ECS
             st.Capacity = newCapacity;
         }
 
+        // 关闭当前 destroy 连续段。任何非 destroy 命令都必须经此关闭，
+        // 不要直接写 DestroyRunOpen = false：漏写会让后续 destroy 被并进旧段，回放时按错的实体销毁。
+        public static void CloseDestroyRun(this ref EcbWriterState st) => st.DestroyRunOpen = false;
         public static void EnsureDestroyCapacity(this ref EcbWriterState st, int needed)
         {
             if (needed < 0) throw new ArgumentOutOfRangeException(nameof(needed));

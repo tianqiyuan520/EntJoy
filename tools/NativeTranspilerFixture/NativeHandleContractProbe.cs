@@ -39,6 +39,7 @@ public static unsafe class NativeHandleContractProbe
         }
 
         var handles = new JobHandle[1024];
+        WarmWorkerThreads();
         Check("serial", [MethodImpl(MethodImplOptions.AggressiveOptimization)] () => new DispatchSerialJob { Proof = proof }.Schedule().Complete(), 1);
         Check("parallel_direct", [MethodImpl(MethodImplOptions.AggressiveOptimization)] () => new DispatchParallelJob { Proof = proof }.Schedule(1, 1).Complete(), 1);
         Check("parallel_adapter", [MethodImpl(MethodImplOptions.AggressiveOptimization)] () =>
@@ -234,11 +235,90 @@ public static unsafe class NativeHandleContractProbe
                 throw new Exception($"Unreclaimed handles after draining {name}: {live()}");
         }
 
+        // worker 线程首次执行 job 回调时初始化线程本地状态（一次性分配）。测量前让每个 worker 线程各执行
+        // 一次回调：之后任何 job 都不再触碰尚未初始化的线程本地状态，稳态每次调用的分配恒为 0。
+        // gate 里的 tile 自旋不返回，占住一个 worker ⇒ workers 个 tile 必须由 workers 个不同线程认领。
+        void WarmWorkerThreads()
+        {
+            int workers = NativeJobScheduler.JobWorkerCount;
+            if (workers <= 0) return;
+            var seen = new HashSet<int>();
+            int* gate = (int*)NativeMemory.AllocZeroed(2 * sizeof(int));
+            int* ids = (int*)NativeMemory.AllocZeroed((nuint)workers * sizeof(int));
+            try
+            {
+                // assist 会让主线程顶掉一个 worker 的 tile，留下未预热的 worker：预热期间关掉，结束后复原。
+                bool assist = MainThreadAssistConfigured();
+                NativeJobScheduler.SetMainThreadAssistEnabled(false);
+                try
+                {
+                    // 每轮让 workers 个 tile 各占一个线程；轮数上界就是 worker 数，
+                    // 出现「本轮没有新线程」即说明线程池已被全部覆盖，提前结束。
+                    // 不要求一轮凑满 workers：实际线程数可能少于请求值，凑满会永久等下去。
+                    for (int round = 0; round < workers; round++)
+                    {
+                        Volatile.Write(ref *gate, 0);
+                        Volatile.Write(ref *(gate + 1), 0);
+                        for (int i = 0; i < workers; i++) ids[i] = 0;
+                        var warmJob = new WorkerWarmGate { Started = gate, Allow = gate + 1, Threads = ids };
+                        var warmHandle = NativeJobScheduler.ScheduleParallelFor(ref warmJob, workers, 1);
+                        SpinWait.SpinUntil(() => Volatile.Read(ref *gate) >= workers, 2000);
+                        int entered = Volatile.Read(ref *gate);
+                        Volatile.Write(ref *(gate + 1), 1);
+                        NativeJobScheduler.Complete(ref warmHandle);
+                        int before = seen.Count;
+                        for (int i = 0; i < entered && i < workers; i++)
+                            if (ids[i] != 0) seen.Add(ids[i]);
+                        if (entered == 0 || seen.Count == before) break;
+                    }
+
+                    // 小作业有物理核上限（smalljobPhysCap）：只有部分 worker 会被派到，
+                    // 剩下的线程要等到大作业才第一次执行 job。这里跑一个大跨度并行作业把
+                    // 它们也带上来，使「线程首次执行」全部发生在测量之前。
+                    var wideJob = new WideWarmJob();
+                    var wideHandle = NativeJobScheduler.ScheduleParallelFor(ref wideJob, workers * 4096, 8);
+                    NativeJobScheduler.Complete(ref wideHandle);
+                }
+                finally { NativeJobScheduler.SetMainThreadAssistEnabled(assist); }
+            }
+            finally { NativeMemory.Free(gate); NativeMemory.Free(ids); }
+        }
+
         long Sum() { long total = 0; for (int i = 0; i < proof.Length; i++) total += proof[i]; return total; }
         Console.WriteLine("PASS: native ownership, stale copies, concurrency, dependency cleanup and zero allocations.");
     }
 
     private struct GateContext { public int Started, Allow, Cleaned; }
+
+    // 预热闸门：Execute 只登记并自旋，直到主线程放行。
+    private struct WorkerWarmGate : IJobParallelFor
+    {
+        public int* Started;
+        public int* Allow;
+        public int* Threads;   // 按 tile 序号记录执行线程，用于判断「这一轮是否带来新线程」
+
+        public void Execute(int index)
+        {
+            if (Threads != null) Threads[index] = Environment.CurrentManagedThreadId;
+            Interlocked.Increment(ref *Started);
+            while (Volatile.Read(ref *Allow) == 0) Thread.SpinWait(64);
+        }
+    }
+
+    // 大跨度预热作业：只做累加，用来让被小作业物理核上限挡住的线程也执行一次 job。
+    private struct WideWarmJob : IJobParallelFor
+    {
+        public long Touched;
+
+        public void Execute(int index) { Touched += index & 1; }
+    }
+
+    // 与原生侧同一判定：ENTJOY_MAIN_ASSIST 以 '0' 开头即关闭主线程 assist，未设置时为开启。
+    private static bool MainThreadAssistConfigured()
+    {
+        string value = Environment.GetEnvironmentVariable("ENTJOY_MAIN_ASSIST");
+        return string.IsNullOrEmpty(value) || value[0] != '0';
+    }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void WaitForGate(GateContext* context)

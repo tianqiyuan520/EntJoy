@@ -13,6 +13,19 @@ namespace EntJoy.ECS.JobSystem
     /// </summary>
     public static unsafe class ChunkJobCallbacks
     {
+        // 区间回调 thunk 的静态泛型缓存：per T 一个字段 + 代次校验（换 DLL 后惰性重建），
+        // 与 NativeJobCore 的其它委托缓存共用同一个槽位；工厂在本程序集，工厂结构体也放这里。
+        internal readonly struct ChunkRangeFactory<T> : NativeJobCore.IDelegateCacheFactory<T>
+            where T : struct, IJobChunk
+        {
+            public static NativeJobCore.DelegateCache Create() => new(CreateChunkRangeCallback<T>());
+        }
+
+        internal static class ChunkRangeDelegateCacheFor<T> where T : struct, IJobChunk
+        {
+            public static NativeJobCore.DelegateCache Cache => NativeJobCore.DelegateCacheSlot<T, ChunkRangeFactory<T>>.Get();
+        }
+
         [SkipLocalsInit]
         internal unsafe static ChunkRangeJobFuncDelegate CreateChunkRangeCallback<T>() where T : struct, IJobChunk
         {
@@ -29,7 +42,18 @@ namespace EntJoy.ECS.JobSystem
                     ref var job = ref ResolveJob<T>(ctx, header);
                     var query = header->jobIsBoxed != 0 ? GetJobBox<T>(ctx, header).Query : default;
                     if (!ChunkJobScheduler.ChunkArrayTable.TryGetValue(ctx, out var chunkTable)) return;
-                    RunChunkRange(chunks, chunkTable, startIndex, count, ref job, header, query);
+                    // 绑定 job 所属 World：worker 线程上的 SystemAPI.SendEvent/DefaultWorld 不应串写到其它 World。
+                    World? prevWorld = null;
+                    bool hasWorld = NativeChunkJobs.ChunkContextWorlds.TryGetValue(ctx, out var jobWorld);
+                    if (hasWorld) { prevWorld = World.DefaultWorld; World.DefaultWorld = jobWorld; }
+                    try
+                    {
+                        RunChunkRange(chunks, chunkTable, startIndex, count, ref job, header, query);
+                    }
+                    finally
+                    {
+                        if (hasWorld) World.DefaultWorld = prevWorld;
+                    }
                 }
                 catch (Exception exception)
                 {
@@ -38,8 +62,8 @@ namespace EntJoy.ECS.JobSystem
                 finally
                 {
                     NativeJobCore.ExitJobExecution();
-                    SafetyHandleManager.ReleaseWritesForContext(ctx);
-                    SafetyHandleManager.ReleaseReadsForContext(ctx);
+                    // 读写声明按 job（context block）计：一个 job 会被切成多段并发派发，
+                    // 逐段释放会让另一段仍在写时被认定"无人写"。释放点在 ChunkCleanup。
                     JobIdentity.SetCurrentContext(prevCtx);
                 }
             };
@@ -78,9 +102,8 @@ namespace EntJoy.ECS.JobSystem
 
         private unsafe static ManagedJobBox<T> GetJobBox<T>(IntPtr ctx, ChunkContextHeader* header) where T : struct
         {
-            int typesDataSize = header->allEnabledCount * sizeof(int);
-            int requiredTypesDataSize = header->requiredComponentTypeIdCount * sizeof(int);
-            byte* jobPtr = (byte*)ctx + Unsafe.SizeOf<ChunkContextHeader>() + typesDataSize + requiredTypesDataSize;
+            byte* jobPtr = (byte*)ctx + NativeChunkJobs.JobPayloadOffset(header);
+
             return (ManagedJobBox<T>)GCHandle.FromIntPtr(*(IntPtr*)jobPtr).Target;
         }
 
@@ -89,9 +112,8 @@ namespace EntJoy.ECS.JobSystem
         private unsafe static ref T ResolveJobFromContext<T>(IntPtr ctx, out ChunkContextHeader* header) where T : struct
         {
             header = (ChunkContextHeader*)ctx;
-            int typesDataSize = header->allEnabledCount * sizeof(int);
-            int requiredTypesDataSize = header->requiredComponentTypeIdCount * sizeof(int);
-            byte* jobPtr = (byte*)ctx + Unsafe.SizeOf<ChunkContextHeader>() + typesDataSize + requiredTypesDataSize;
+            byte* jobPtr = (byte*)ctx + NativeChunkJobs.JobPayloadOffset(header);
+
             return ref Unsafe.AsRef<T>(jobPtr);
         }
     }

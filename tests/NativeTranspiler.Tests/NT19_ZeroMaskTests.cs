@@ -30,7 +30,7 @@ public struct Value : IComponentData { public int Number; }
  }
 }");
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-            var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__ChunkMask_Execute.cpp"));
+            var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_ChunkMask_Execute.cpp"));
             Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(cpp, "template<bool __ejZeroMask>").Count);
             Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(cpp, "_MaskImpl<true>").Count);
             Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(cpp, "_MaskImpl<false>").Count);
@@ -57,7 +57,7 @@ public struct Value : IComponentData { public int Number; }
   }
  }
 }");
-            var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__ChunkMask_Execute.cpp"));
+            var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_ChunkMask_Execute.cpp"));
             Assert.DoesNotContain("template<bool __ejZeroMask>", cpp);
         }
 
@@ -87,7 +87,7 @@ public struct MaskJob : IJobParallelFor {
         private static string Job(EmitResult result)
         {
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-            return File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job__global_namespace__MaskJob_Execute.cpp"));
+            return File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_MaskJob_Execute.cpp"));
         }
 
         [Fact]
@@ -97,7 +97,7 @@ public struct MaskJob : IJobParallelFor {
             var cpp = Job(result);
             Assert.Contains("template<bool __ejZeroMask>", cpp);
             Assert.Contains("const int Flags = __ejZeroMask ? __ejZeroMaskValue : *Flags_ptr;", cpp);
-            Assert.Contains("if (*(int*)((char*)__job + 16) == 0)", cpp);
+            Assert.Contains("if (*(int*)((char*)__job + kOff_Flags) == 0)", cpp);
             Assert.Contains("_MaskImpl<true>(__job, __startIndex, __count);", cpp);
             Assert.Contains("_MaskImpl<false>(__job, __startIndex, __count);", cpp);
             Assert.Contains("MaskJob_Execute_Batch(void* __job, int __startIndex, int __count)", cpp);
@@ -205,7 +205,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
             Assert.Contains("template<bool __ejZeroMask>", cpp);
             Assert.Contains($"static constexpr {cppType} __ejZeroMaskValue = 0;", cpp);
             Assert.Contains($"const {cppType} Flags = __ejZeroMask ? __ejZeroMaskValue : *Flags_ptr;", cpp);
-            Assert.Contains($"if (*({cppType}*)((char*)__job + {offset}) == 0)", cpp);
+            Assert.Contains($"if (*({cppType}*)((char*)__job + kOff_Flags) == 0)", cpp);
         }
 
         [Theory]
@@ -215,7 +215,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
         {
             var cpp = Job(GeneratorHarness.EmitForJob(TypedMaskSource(type, first, second, third, "Flags = default;")));
             Assert.DoesNotContain("template<bool __ejZeroMask>", cpp);
-            Assert.Contains($"{cppType}* Flags_ptr = ({cppType}*)((char*)__job + {offset});", cpp);
+            Assert.Contains($"{cppType}* Flags_ptr = &__ctx->Flags;", cpp);
         }
 
         public static IEnumerable<object[]> EnumMasks()
@@ -233,7 +233,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
             var cpp = Job(GeneratorHarness.EmitForJob(TypedMaskSource("Mode", "Mode.A", "Mode.B", "Mode.C", declarations: declaration)));
             Assert.Contains("template<bool __ejZeroMask>", cpp);
             Assert.Contains($"static constexpr {cppType} __ejZeroMaskValue = 0;", cpp);
-            Assert.Contains($"if (*({cppType}*)((char*)__job + {offset}) == 0)", cpp);
+            Assert.Contains($"if (*({cppType}*)((char*)__job + kOff_Flags) == 0)", cpp);
         }
 
         [Theory]
@@ -244,7 +244,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
             string declaration = $"public enum Mode : {type} {{ A={first}, B={second}, C={third} }}";
             var cpp = Job(GeneratorHarness.EmitForJob(TypedMaskSource("Mode", "Mode.A", "Mode.B", "Mode.C", "Flags = default;", declaration)));
             Assert.DoesNotContain("template<bool __ejZeroMask>", cpp);
-            Assert.Contains($"{cppType}* Flags_ptr = ({cppType}*)((char*)__job + {offset});", cpp);
+            Assert.Contains($"{cppType}* Flags_ptr = &__ctx->Flags;", cpp);
         }
 
         [Theory]
@@ -256,7 +256,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
             var cpp = Job(GeneratorHarness.EmitForJob(TypedMaskSource("Mode", "Mode.A", "Mode.B", "Mode.C",
                 "if ((~Flags) == 0) Values[index] = -1;", declaration)));
             Assert.Contains($"({cppType})(~(Flags))", cpp);
-            Assert.Contains($"if (*({cppType}*)((char*)__job + {offset}) == 0)", cpp);
+            Assert.Contains($"if (*({cppType}*)((char*)__job + kOff_Flags) == 0)", cpp);
         }
 
         [Fact]

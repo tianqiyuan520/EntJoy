@@ -6,6 +6,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer.Common
 {
     public static partial class IspcGenerator
@@ -209,13 +211,13 @@ namespace NativeTranspiler.Analyzer.Common
 
             string ispcCallArgs = BuildIspcCallArgsForWrapper(fields, false);
             if (isVoid)
-                sb.AppendLine($"    ispc::{baseName}_impl({ispcCallArgs});");
+                AppendAt(sb, 1, $"ispc::{baseName}_impl({ispcCallArgs});");
             else
             {
-                sb.AppendLine($"    {cppReturnType} __result_temp;");
+                AppendAt(sb, 1, $"{cppReturnType} __result_temp;");
                 // ISPC _impl 函数签名中需要 __result_ptr 输出参数
                 string resultArg = string.IsNullOrEmpty(ispcCallArgs) ? "&__result_temp" : $", &__result_temp";
-                sb.AppendLine($"    ispc::{baseName}_impl({ispcCallArgs}{resultArg});");
+                AppendAt(sb, 1, $"ispc::{baseName}_impl({ispcCallArgs}{resultArg});");
             }
 
             sb.Append(GenerateContextFillCode(fields, isFill: false));
@@ -248,7 +250,7 @@ namespace NativeTranspiler.Analyzer.Common
 
             string ispcCallArgs = BuildIspcCallArgsForWrapper(fields, false);
             string launchArgs = string.IsNullOrEmpty(ispcCallArgs) ? "numTasks" : ispcCallArgs + ", numTasks";
-            sb.AppendLine($"    ispc::{baseName}_mt_impl({launchArgs});");
+            AppendAt(sb, 1, $"ispc::{baseName}_mt_impl({launchArgs});");
             sb.Append(GenerateContextFillCode(fields, isFill: false));
             sb.AppendLine("}");
             return sb.ToString();
@@ -347,7 +349,8 @@ namespace NativeTranspiler.Analyzer.Common
                     "Abs" => "abs", "Acos" => "acos", "Asin" => "asin", "Atan" => "atan", "Atan2" => "atan2",
                     "Ceiling" => "ceil", "Cos" => "cos", "Cosh" => "cosh", "Exp" => "exp", "Floor" => "floor",
                     "Log" => "log", "Log10" => "log10", "Max" => "max", "Min" => "min", "Pow" => "pow",
-                    "Round" => "round", "Sin" => "sin", "Sinh" => "sinh", "Sqrt" => "sqrt", "Tan" => "tan",
+                  // C# Math.Round(double) 是银行家舍入（中点取偶）；ISPC 的 round() 是远离零舍入。
+                 "Round" => "rint", "Sin" => "sin", "Sinh" => "sinh", "Sqrt" => "sqrt", "Tan" => "tan",
                     "Tanh" => "tanh", "Truncate" => "trunc", _ => null
                 };
                 if (func != null)

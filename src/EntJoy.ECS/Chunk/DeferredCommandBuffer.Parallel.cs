@@ -144,7 +144,10 @@ namespace EntJoy.ECS
             if (new ComponentType(typeId).IsRelation)
                 entityManager.WriteComponentRange(typeId, elemSize, &entity, payload, 1);
             else if (entityManager.TryGetComponentPointer(entity, typeId, elemSize, out void* dst))
+            {
                 Buffer.MemoryCopy(payload, dst, elemSize, elemSize);
+                entityManager.MarkComponentWritten(entity, typeId);
+            }
             offset += elemSize;
             completed++;
         }

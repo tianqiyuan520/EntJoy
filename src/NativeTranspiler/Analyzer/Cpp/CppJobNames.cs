@@ -13,12 +13,10 @@ namespace NativeTranspiler.Analyzer
     {
         public static string GetCppJobFunctionName(INamedTypeSymbol jobStruct, bool isBatch = false)
         {
-            var containingNamespace = jobStruct.ContainingNamespace?.ToDisplayString() ?? "";
-            var typePath = SymbolHelper.BuildFullTypePath(jobStruct);
-            var safeNamespace = SymbolHelper.Sanitize(containingNamespace);
-            var safeTypePath = SymbolHelper.Sanitize(typePath);
+            var safeNamespace = SymbolHelper.NamespaceToken(jobStruct.ContainingNamespace);
+            var safeTypePath = SymbolHelper.Sanitize(SymbolHelper.BuildFullTypePath(jobStruct));
             string suffix = isBatch ? "_Batch" : "";
-            return $"SharpNative_Job_{safeNamespace}_{safeTypePath}_Execute{suffix}";
+            return SymbolHelper.CollapseUnderscores($"SharpNative_Job_{safeNamespace}_{safeTypePath}_Execute{suffix}");
         }
 
         public static bool IsParallelForJob(INamedTypeSymbol jobStruct) =>

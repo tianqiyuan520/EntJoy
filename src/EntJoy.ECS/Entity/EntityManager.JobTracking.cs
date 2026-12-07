@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -21,33 +21,42 @@ namespace EntJoy.ECS
         internal void CompleteActiveJobs()
         {
             EnsureStructuralChangeAllowed();
-            // 无在册 job、无原生事件时，下面的锁与三趟清理都是空操作；与 CompleteEntityJobs 走同一条短路。
-            if (JobBookkeepingIdle()) return;
-            EnsureNoJobExecuting();
-
-            JobHandle[] jobs;
-            lock (_activeJobLock)
+            // 整个「清记账 + 等 Job + 排空事件」必须串行：记账被提前清空后，另一线程会读到
+            // 「全部空闲」并开始结构变更，而在飞的 Job 仍在写同一块内存。
+            lock (_completionGate)
             {
-                if (_activeJobs.Count == 0)
+                // 无在册 job、无原生事件时，下面的锁与三趟清理都是空操作；与 CompleteEntityJobs 走同一条短路。
+                if (JobBookkeepingIdle()) return;
+                EnsureNoJobExecuting();
+
+                JobHandle[] jobs;
+                lock (_activeJobLock)
                 {
-                    ClearJobTrackingNoLock();
-                    ReleaseLastWritersAndClear();
-                    DrainPendingNativeEvents();
-                    return;
+                    if (_activeJobs.Count == 0)
+                    {
+                        ClearJobTrackingNoLock();
+                        ReleaseLastWritersAndClear();
+                        DrainPendingNativeEvents();
+                        return;
+                    }
+                    jobs = _activeJobs.ToArray();
+                    _activeJobs.Clear();
+                    // 记账表不在这里清：清空会让 JobBookkeepingIdle() 在下面的 CompleteAll 之前
+                    // 就报告"空闲"，并发的结构变更随即与仍在写的 job 撞车。等 CompleteAll 之后再清。
                 }
-                jobs = _activeJobs.ToArray();
-                _activeJobs.Clear();
-                // 下面会 Complete 全部 Job，记账表随之整体失效。
-                ClearJobTrackingNoLock();
+
+                CompleteAll(jobs);
+
+                lock (_activeJobLock) ClearJobTrackingNoLock();
+
+                // Complete 消费过的依赖句柄已 detach，Release 是空操作；未完成的留给句柄自身回收。
+                ReleaseLastWritersAndClear();
+                // 顺序要求：Job 全部完成后才能 drain 事件 buffer，否则 worker 仍在写时主线程已释放。
+                DrainPendingNativeEvents();
             }
-
-            CompleteAll(jobs);
-
-            // Complete 消费过的依赖句柄已 detach，Release 是空操作；未完成的留给句柄自身回收。
-            ReleaseLastWritersAndClear();
-            // 顺序要求：Job 全部完成后才能 drain 事件 buffer，否则 worker 仍在写时主线程已释放。
-            DrainPendingNativeEvents();
         }
+
+        private readonly object _completionGate = new();
 
         // 结构变更禁止发生在组件拷贝钩子、组件析构、观察者回调内部：前两者会破坏正在复制的数据，
         // 后者持有指向块内组件列的指针。需要时改用 DeferredCommandBuffer。
@@ -93,18 +102,18 @@ namespace EntJoy.ECS
             // 标志只在持锁入队后置 1、持锁清空时置 0，所以为空时可以不取锁。
             if (Volatile.Read(ref _pendingNativeEventsPresent) == 0) return;
 
-            List<(IntPtr contextPtr, Type jobType, World world)> pending;
+            List<(IntPtr contextPtr, Type jobType, World world, long version)> pending;
             lock (_pendingNativeEventsLock)
             {
-                pending = new List<(IntPtr contextPtr, Type jobType, World world)>(_pendingNativeEvents);
+                pending = new List<(IntPtr contextPtr, Type jobType, World world, long version)>(_pendingNativeEvents);
                 _pendingNativeEvents.Clear();
                 Volatile.Write(ref _pendingNativeEventsPresent, 0);
             }
 
             Exception first = null;
-            foreach (var (contextPtr, jobType, world) in pending)
+            foreach (var (contextPtr, jobType, world, version) in pending)
             {
-                try { ChunkJobScheduler.DrainAndFreeEventBuffers(contextPtr, world, jobType); }
+                try { ChunkJobScheduler.DrainAndFreeEventBuffers(contextPtr, world, jobType, version); }
                 catch (Exception ex) { first ??= ex; }
             }
             if (first != null) throw first;

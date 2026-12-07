@@ -44,8 +44,15 @@
 
     <!-- 链接套件：仅 [NativeTranspile] 消费者本地编译 NativeTranspiled.dll 时需要 -->
     <None Include="$(EntJoyNativeStageDir)NativeDll.lib" Pack="true" PackagePath="build/native/" Visible="false" />
-    <None Include="$(_EntJoyNativeSrc)tasksys.cpp" Pack="true" PackagePath="build/native/" Visible="false" />
-    <None Include="$(_EntJoyNativeSrc)*.h" Pack="true" PackagePath="build/native/" Visible="false" />
+    <None Include="$(_EntJoyNativeSrc)runtime\tasksys.cpp" Pack="true" PackagePath="build/native/runtime/" Visible="false" />
+    <None Include="$(_EntJoyNativeSrc)api\*.h" Pack="true" PackagePath="build/native/api/" Visible="false" />
+    <None Include="$(_EntJoyNativeSrc)debug\*.h" Pack="true" PackagePath="build/native/debug/" Visible="false" />
+    <None Include="$(_EntJoyNativeSrc)ecs\*.h" Pack="true" PackagePath="build/native/ecs/" Visible="false" />
+    <None Include="$(_EntJoyNativeSrc)include\*.h" Pack="true" PackagePath="build/native/include/" Visible="false" />
+    <None Include="$(_EntJoyNativeSrc)jobsystem\*.h" Pack="true" PackagePath="build/native/jobsystem/" Visible="false" />
+    <None Include="$(_EntJoyNativeSrc)runtime\*.h" Pack="true" PackagePath="build/native/runtime/" Visible="false" />
+    <None Include="$(_EntJoyNativeSrc)scheduler\*.h" Pack="true" PackagePath="build/native/scheduler/" Visible="false" />
+    <None Include="$(_EntJoyNativeSrc)simd\*.h" Pack="true" PackagePath="build/native/simd/" Visible="false" />
 
     <!-- 分析器与 MSBuild 任务（放 tools\，由 buildTransitive 的 props 显式挂接，避免重复加载） -->
     <None Include="$(_EntJoyAnalyzerBin)NativeTranspiler.dll" Pack="true" PackagePath="tools/" Visible="false" />

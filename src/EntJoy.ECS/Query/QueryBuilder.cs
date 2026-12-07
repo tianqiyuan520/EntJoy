@@ -8,15 +8,17 @@ namespace EntJoy.ECS
     /// </summary>
     public partial struct QueryBuilder
     {
-        public int LimitCount; //限制选择的数量
         public ComponentType[] All;
         public ComponentType[] Any;
         public ComponentType[] None;
         public ComponentType[] AllEnabled;   // 必须存在且启用的组件
 
         // 变更追踪过滤
-        public ComponentType[] ChangedComponents;  // 需要检查变更的组件类型
-        public int MinChangedVersion;              // 最小版本号（用于帧级过滤）
+
+        /// <summary>chunk 内任一实体本帧被写过就匹配；变更位按实体记，不区分是哪个组件写的。</summary>
+        public bool RequiresChanged;
+        /// <summary>按列过滤：列出的组件中任一列本帧被写过就匹配（与 <see cref="RequiresChanged"/> 取或）。</summary>
+        public ComponentType[] ChangedColumns;
 
         // Shared Component 过滤
         public ComponentType SharedFilterType;     // 要过滤的 shared 组件类型（default = 无过滤）
@@ -30,19 +32,13 @@ namespace EntJoy.ECS
 
         public QueryBuilder()
         {
-            LimitCount = -1;
             AllEnabled = [];
-            ChangedComponents = null;
-            MinChangedVersion = -1;
+            RequiresChanged = false;
+            ChangedColumns = null;
             HasSharedFilter = false;
             HasRelationshipFilter = false;
         }
 
-        public QueryBuilder SetLimit(int count)
-        {
-            LimitCount = count;
-            return this;
-        }
 
         public QueryBuilder WithEnabled<T>() where T : struct, IEnableableComponent
         {
@@ -87,10 +83,37 @@ namespace EntJoy.ECS
 
         // 变更追踪过滤
 
-        /// <summary>只返回指定组件被修改过的实体。</summary>
+        /// <summary>只返回本帧有实体被改过的 chunk。要按实体判断用 <c>EntityManager.HasChanged&lt;T&gt;(entity)</c>。</summary>
+        public QueryBuilder WithChanged()
+        {
+            RequiresChanged = true;
+            return this;
+        }
+
+        /// <summary>
+        /// 把作业体要求的列并入 All：生成的适配器按类型 id 直接解引用这些列，
+        /// 让 Archetype.IsMatch 先排除不含该列的原型，比在提交时逐个校验更早。
+        /// </summary>
+        internal QueryBuilder WithRequiredColumns(int[] requiredComponentTypeIds)
+        {
+            if (requiredComponentTypeIds == null || requiredComponentTypeIds.Length == 0) return this;
+            var result = this;
+            for (int i = 0; i < requiredComponentTypeIds.Length; i++)
+            {
+                var type = ComponentTypeManager.GetComponentType(requiredComponentTypeIds[i]);
+                bool present = false;
+                if (result.All != null)
+                    for (int c = 0; c < result.All.Length; c++)
+                        if (result.All[c].Id == type.Id) { present = true; break; }
+                if (!present) Append(ref result.All, new[] { type });
+            }
+            return result;
+        }
+
+        /// <summary>只返回 T 这一列本帧被写过的 chunk；叠加多个时任一列命中即匹配。</summary>
         public QueryBuilder WithChanged<T>() where T : struct
         {
-            Append(ref ChangedComponents, new[] { ComponentTypeManager.GetComponentType(typeof(T)) });
+            Append(ref ChangedColumns, new[] { ComponentTypeManager.GetComponentType(typeof(T)) });
             return this;
         }
 

@@ -1,3 +1,4 @@
+using EntJoy.Collections;
 using EntJoy.JobSystem;
 using System;
 using System.Collections.Concurrent;
@@ -41,6 +42,8 @@ namespace EntJoy.ECS.JobSystem
         public void** sharedValuePtrs;          // SharedComponent blittable 值指针 [sharedValueCount]
         public int sharedValueCount;            // sharedValuePtrs 数量，0 = 无 shared 组件
         public void** requiredEnableBitMaps;    // 与 requiredComponentArrays 同序的逐组件 enable 位图（元素可为 null）
+        public int* requiredColumnIndices;      // 与 requiredComponentArrays 同序的块内列下标（-1 = 该原型无此列）
+        public ulong* changedColumnMask;        // 本块的列级变更掩码基址（null = 未启用变更追踪）
         public EntityFilterData filter;
     }
 
@@ -69,6 +72,8 @@ namespace EntJoy.ECS.JobSystem
         public int entityCount;
         public int enableBitmapCount;
         public EntityFilterData filter;
+        public ulong* changedColumnMask;       // 该块（批次）的列级变更掩码基址，null = 未启用变更追踪
+        public int* requiredColumnIndices;     // 与 required 序对应的块内列下标（-1 = 该原型无此列）
     }
 
     /// <summary>
@@ -132,6 +137,8 @@ namespace EntJoy.ECS.JobSystem
         internal static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, ChunkJobData*, int, IntPtr, int, int, int, uint, IntPtr> _jobSystem_ScheduleChunkRangeJobEx;
         internal static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, EntityBatchData*, int, IntPtr, int, int, int, int, uint, IntPtr> _jobSystem_ScheduleEntityBatchJobEx;
         internal static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, EntityBatchData*, int, IntPtr, int, int, int, int, uint, IntPtr> _jobSystem_ScheduleAndCompleteEntityBatchJobEx;
+        internal static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, EntityBatchData*, int, int, uint, IntPtr> _jobSystem_RunEntityBatchSyncEx;
+        internal static delegate* unmanaged[Cdecl]<IntPtr> _jobSystem_GetSyncRunError;
         private static delegate* unmanaged[Cdecl]<int> _getChunkContextHeaderSize;
 
         private static readonly object _chunkPointerLoadLock = new();
@@ -152,6 +159,10 @@ namespace EntJoy.ECS.JobSystem
                 NativeLibrary.GetExport(dllHandle, "JobSystem_ScheduleEntityBatchJobEx");
             _jobSystem_ScheduleAndCompleteEntityBatchJobEx = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, EntityBatchData*, int, IntPtr, int, int, int, int, uint, IntPtr>)
                 NativeLibrary.GetExport(dllHandle, "JobSystem_ScheduleAndCompleteEntityBatchJobEx");
+            _jobSystem_RunEntityBatchSyncEx = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, EntityBatchData*, int, int, uint, IntPtr>)
+                NativeLibrary.GetExport(dllHandle, "JobSystem_RunEntityBatchSyncEx");
+            _jobSystem_GetSyncRunError = (delegate* unmanaged[Cdecl]<IntPtr>)
+                NativeLibrary.GetExport(dllHandle, "JobSystem_GetSyncRunError");
             ValidateChunkContextHeaderLayout();
         }
 
@@ -238,6 +249,8 @@ namespace EntJoy.ECS.JobSystem
             _ => type.Name.ToLowerInvariant()
         };
 
+        // 布局指纹常量：与 NativeJobCore.LayoutFnvBasis、C++ 侧 Exports.h 的 kLayoutFnvBasis 同值，
+        // 是跨语言校验的约定值，不是标准 FNV-1a 偏移基（14695981039346656037）；不得按标准值"统一"。
         private const ulong LayoutFnvBasis = 1469598103934665603UL;
         private const ulong LayoutFnvPrime = 1099511628211UL;
         private const ulong LayoutSalt = 0x9e3779b97f4a7c15UL;
@@ -285,6 +298,17 @@ namespace EntJoy.ECS.JobSystem
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static IntPtr JobSystem_RunEntityBatchSyncEx(IntPtr funcPtr, IntPtr context, EntityBatchData* batches, int batchCount, NativeEcsJobKind jobKind = NativeEcsJobKind.Entity, uint unitGeneration = 0)
+        {
+            return _jobSystem_RunEntityBatchSyncEx(funcPtr, context, batches, batchCount, (int)jobKind, unitGeneration);
+        }
+
+        internal static string GetSyncRunError()
+        {
+            IntPtr text = _jobSystem_GetSyncRunError();
+            return text == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(text);
+        }
+
         internal static IntPtr JobSystem_ScheduleAndCompleteEntityBatchJobEx(IntPtr funcPtr, IntPtr context, IntPtr cleanupPtr, EntityBatchData* batches, int batchCount, IntPtr dependency, ChunkScheduleMode mode = ChunkScheduleMode.PublishAssist, int workerCap = 0, int rangeSize = 0, NativeEcsJobKind jobKind = NativeEcsJobKind.Entity, uint unitGeneration = 0)
         {
             NativeJobCore.EnsureNativeLoaded();
@@ -294,8 +318,7 @@ namespace EntJoy.ECS.JobSystem
 
         // 共享状态（chunk 表保活 / 上下文租赁 / 清理回调）
         internal static readonly ConcurrentDictionary<IntPtr, GCHandle> ChunkContextLeases = new();
-        internal static readonly object ChunkGCHandlesLock = new();
-        internal static readonly List<GCHandle> ChunkGCHandles = new();
+        internal static readonly ConcurrentDictionary<IntPtr, World> ChunkContextWorlds = new();
 
         private static readonly NativeJobCore.CleanupFunc _chunkCleanup = ChunkCleanup;
         internal static readonly IntPtr ChunkCleanupPtr = Marshal.GetFunctionPointerForDelegate(_chunkCleanup);
@@ -311,14 +334,12 @@ namespace EntJoy.ECS.JobSystem
             var header = (ChunkContextHeader*)contextBlock;
             if (Interlocked.CompareExchange(ref header->cleanupInProgress, 1, 0) != 0) return;
             int chunkCount = header->chunkCount;
-            int gcHandleStartIndex = header->gcHandleStartIndex;
             var chunksPtr = (ChunkJobData*)header->chunksPtr;
             bool ownsChunkData = header->ownsChunkData != 0;
 
             try
             {
                 ReleaseEventBuffers(header);
-                ReleaseChunkGCHandles(gcHandleStartIndex, chunkCount);
                 if (ownsChunkData)
                 {
                     for (int i = 0; i < chunkCount; i++)
@@ -330,7 +351,12 @@ namespace EntJoy.ECS.JobSystem
             }
             finally
             {
-                ChunkJobScheduler.ChunkArrayTable.TryRemove(contextBlock, out _);
+                // 读写声明按 job（= 本 context block）计：一个 job 会被切成多段并发派发，
+                // 只有全部 tile 结束后才能撤销，否则另一段仍在写时会被判定"无人写"。
+                SafetyHandleManager.ReleaseWritesForContext(contextBlock);
+                SafetyHandleManager.ReleaseReadsForContext(contextBlock);
+                ChunkContextWorlds.TryRemove(contextBlock, out _);
+                if (header->chunkArrayHandle != IntPtr.Zero) ChunkJobScheduler.ChunkArrayTable.TryRemove(contextBlock, out _);
                 ReleaseJobBoxHandle(header, contextBlock);
                 ReleaseLease(contextBlock);
                 Interlocked.Exchange(ref header->cleanupInProgress, 0);
@@ -338,13 +364,16 @@ namespace EntJoy.ECS.JobSystem
             }
         }
 
-        // 把缓冲里的事件 drain 进 World.EventStream，再释放缓冲头指针数组与 World 的 GCHandle。
         private static unsafe void ReleaseEventBuffers(ChunkContextHeader* header)
         {
-            if (header->eventBufferCount <= 0 || header->eventWorldHandle == IntPtr.Zero) return;
+            if (header->eventBufferCount <= 0) return;
 
-            var world = (World)GCHandle.FromIntPtr(header->eventWorldHandle).Target!;
-            ChunkJobScheduler.DrainEventBuffersFromCleanup((IntPtr)header, world);
+            // world 句柄为空（未绑定 World 或 World 已销毁）时事件无处可去，但每个事件类型的
+            // dataPtr/countPtr 只有 drain 入口会释放：这里必须照常进入 drain，由它以 null world 只释放不写流。
+            var eventWorld = header->eventWorldHandle != IntPtr.Zero
+                ? (World)GCHandle.FromIntPtr(header->eventWorldHandle).Target!
+                : null;
+            ChunkJobScheduler.DrainEventBuffersFromCleanup((IntPtr)header, eventWorld);
 
             if (header->eventBufferHeaders != IntPtr.Zero)
             {
@@ -355,42 +384,33 @@ namespace EntJoy.ECS.JobSystem
                 }
                 Marshal.FreeHGlobal(header->eventBufferHeaders);
             }
-            GCHandle.FromIntPtr(header->eventWorldHandle).Free();
-        }
+            if (header->eventWorldHandle != IntPtr.Zero)
+                GCHandle.FromIntPtr(header->eventWorldHandle).Free();
 
-        // 释放本批占用的 Chunk 保活句柄，并把表尾的空洞回收掉。
-        private static void ReleaseChunkGCHandles(int startIndex, int count)
-        {
-            if (startIndex < 0) return;
-            lock (ChunkGCHandlesLock)
-            {
-                for (int i = 0; i < count && (startIndex + i) < ChunkGCHandles.Count; i++)
-                {
-                    int index = startIndex + i;
-                    if (!ChunkGCHandles[index].IsAllocated) continue;
-                    ChunkGCHandles[index].Free();
-                    ChunkGCHandles[index] = default;
-                }
-                while (ChunkGCHandles.Count > 0 && !ChunkGCHandles[ChunkGCHandles.Count - 1].IsAllocated)
-                    ChunkGCHandles.RemoveAt(ChunkGCHandles.Count - 1);
-                if (ChunkGCHandles.Capacity > 8192 && ChunkGCHandles.Capacity > ChunkGCHandles.Count * 4)
-                    ChunkGCHandles.TrimExcess();
-            }
+            // 清零后才幂等：字段留着会让第二次清理对已释放的句柄/块再操作一次。
+            header->eventBufferHeaders = IntPtr.Zero;
+            header->eventWorldHandle = IntPtr.Zero;
+            header->eventBufferCount = 0;
         }
 
         // 托管 job 以 box 形式存放在上下文尾部：跳过类型 id 数据后取出释放。
+        // job 载荷起点按 8 字节对齐：header 是 8 的倍数，但类型 id 表是裸 int[]，
+        // 奇数个 int 会让载荷落在 4 mod 8，Unsafe.AsRef<T> 需要自然对齐。
+        // 生成的 C++/ISPC 侧用同一公式（见 CppJobGenerator 的 __jobContext 处）。
+        internal static unsafe int JobPayloadOffset(ChunkContextHeader* header)
+            => (sizeof(ChunkContextHeader) + header->allEnabledCount * sizeof(int)
+                + header->requiredComponentTypeIdCount * sizeof(int) + 7) & ~7;
         private static unsafe void ReleaseJobBoxHandle(ChunkContextHeader* header, IntPtr contextBlock)
         {
             if (header->jobIsBoxed == 0) return;
             try
             {
-                int typesSize = header->allEnabledCount * sizeof(int);
-                int requiredSize = header->requiredComponentTypeIdCount * sizeof(int);
-                byte* jobPtr = (byte*)contextBlock + sizeof(ChunkContextHeader) + typesSize + requiredSize;
+                byte* jobPtr = (byte*)contextBlock + JobPayloadOffset(header);
                 var handle = GCHandle.FromIntPtr(*(IntPtr*)jobPtr);
                 if (handle.IsAllocated) handle.Free();
             }
             catch { }
+            finally { header->jobIsBoxed = 0; }
         }
 
         private static void ReleaseLease(IntPtr contextBlock)

@@ -18,6 +18,7 @@ namespace EntJoy.ECS.JobSystem
             where T : struct, IJobChunk
             => ScheduleChunkCore(ref job, entityManager, query, IntPtr.Zero, null, dependsOn, workerCap: workerCap, writtenComponents: writtenComponents);
 
+        // 生成代码的入口（消费方程序集调用）：可见性由绑定模板决定，收紧会让消费方无法编译。
         public static NativeJobHandle ScheduleChunkRangeRaw<T>(ref T job, EntityManager entityManager, QueryBuilder query, IntPtr rangeFuncPtr, int[] requiredComponentTypeIds, NativeJobHandle? dependsOn = null, World world = null)
             where T : struct
             => ScheduleNativeChunkRangeRawCore(
@@ -47,6 +48,9 @@ namespace EntJoy.ECS.JobSystem
         private static JobHandle ScheduleChunkCore<T>(ref T job, EntityManager entityManager, QueryBuilder query, IntPtr funcPtr, int[] requiredComponentTypeIds, JobHandle dependsOn, ChunkScheduleMode? forcedMode = null, int workerCap = 0, int rangeSize = 0, ComponentType[]? writtenComponents = null, World world = null)
             where T : struct, IJobChunk
         {
+            // 异步提交需要 worker：未初始化时先启动，否则作业会静默不执行。
+            JobScheduler.EnsureInitialized();
+
             // Managed fallback（NativeDll 不可用时）：纯 C# 路径，无回调
             if (NativeJobScheduler.UseFallback)
             {
@@ -63,6 +67,8 @@ namespace EntJoy.ECS.JobSystem
         private static NativeJobHandle ScheduleChunkNativeCore<T>(ref T job, EntityManager entityManager, QueryBuilder query, IntPtr funcPtr, int[] requiredComponentTypeIds, NativeJobHandle? dependsOn, ChunkScheduleMode? forcedMode = null, int workerCap = 0, int rangeSize = 0, ComponentType[]? writtenComponents = null, World world = null)
             where T : struct, IJobChunk
         {
+            // 异步提交需要 worker：未初始化时先启动，否则作业静默不执行。
+            JobScheduler.EnsureInitialized();
             using var queryLease = entityManager.EnterScheduledQueryIteration();
             ChunkJobCollector.ValidateJobQuery(query);
             // 多 World 支持：绑定本次调度的 World
@@ -84,15 +90,16 @@ namespace EntJoy.ECS.JobSystem
                 var rawContextBlock = CreateChunkContextBlock(ref job, rawCache.ChunksPtr, rawCache.ChunkCount, false, null, -1, false, requiredComponentTypeIds, rawCacheLease, eventBufferHeaders: evtHeaders, world: world);
                 if (evtHeaders != null) StoreLiveEventBuffers(rawContextBlock, evtHeaders,
                     EventMetaCache.TryGetValue(jobType, out var rawMeta) ? rawMeta.EventTypes : null);
+                // catch 只覆盖原生提交本身：提交成功后句柄已归原生所有，再回收上下文会让 worker 写到已归还的内存。
+                IntPtr handle;
                 try
                 {
-                    using var dependencyLease = new NativeJobCore.RetainedNativeDependency(dependsOn);
-                    IntPtr handle = NativeChunkJobs.JobSystem_ScheduleChunkJobEx(funcPtr, rawContextBlock, NativeChunkJobs.ChunkCleanupPtr, rawCache.ChunksPtr, rawCache.ChunkCount, dependencyLease.Handle, mode, workerCap, rangeSize, (uint)rawCache.StructuralVersion);
-                    if (handle == IntPtr.Zero) { NativeChunkJobs.ChunkCleanup(rawContextBlock); return default; }
-                    NativeJobCore.RegisterScheduledJobName(handle, typeof(T).Name);
-                    return TrackEntityJob(entityManager, FromNative(handle), query.HasRelationshipFilter ? null : rawCache.MatchingArchetypes, writtenComponents);
+                    using var dependencyLease = NativeJobCore.RetainedNativeDependency.RequireForSchedule(dependsOn);
+                    handle = NativeChunkJobs.JobSystem_ScheduleChunkJobEx(funcPtr, rawContextBlock, NativeChunkJobs.ChunkCleanupPtr, rawCache.ChunksPtr, rawCache.ChunkCount, dependencyLease.Handle, mode, workerCap, rangeSize, (uint)rawCache.StructuralVersion);
                 }
                 catch { NativeChunkJobs.ChunkCleanup(rawContextBlock); throw; }
+                return FinishChunkSubmission(handle, typeof(T), entityManager,
+                    query.HasRelationshipFilter ? null : rawCache.MatchingArchetypes, writtenComponents, rawContextBlock);
             }
 
             bool jobIsBoxed = NativeJobCore.JobHasManagedReferences<T>() || query.HasRelationshipFilter;
@@ -102,27 +109,50 @@ namespace EntJoy.ECS.JobSystem
                 TryGetManagedChunkScheduleCache(entityManager, query, out var managedCache, out var managedCacheLease) &&
                 managedCache.ChunkCount > 0)
             {
-                var managedContextBlock = CreateChunkContextBlock(ref job, managedCache.ChunksPtr, managedCache.ChunkCount, hasEnabledFilter, allEnabledTypes, -1, false, null, managedCacheLease, jobBoxed: jobIsBoxed, chunkArray: managedCache.ManagedChunkArray, query: query);
+                var managedContextBlock = CreateChunkContextBlock(ref job, managedCache.ChunksPtr, managedCache.ChunkCount, hasEnabledFilter, allEnabledTypes, -1, false, null, managedCacheLease, jobBoxed: jobIsBoxed, chunkArray: managedCache.ManagedChunkArray, world: world, query: query);
+                IntPtr handle;
                 try
                 {
-                    var cache = NativeJobCore.GetOrCreateDelegateCache<T, ChunkRangeJobFuncDelegate>(() => ChunkJobCallbacks.CreateChunkRangeCallback<T>());
-                    using var dependencyLease = new NativeJobCore.RetainedNativeDependency(dependsOn);
-                    IntPtr handle = NativeChunkJobs.JobSystem_ScheduleChunkRangeJobEx(cache.FuncPtr, managedContextBlock, NativeChunkJobs.ChunkCleanupPtr, managedCache.ChunksPtr, managedCache.ChunkCount, dependencyLease.Handle, ChunkScheduleMode.PublishAssist, workerCap, rangeSize, (uint)managedCache.StructuralVersion);
-                    if (handle == IntPtr.Zero) { NativeChunkJobs.ChunkCleanup(managedContextBlock); return default; }
-                    NativeJobCore.RegisterScheduledJobName(handle, typeof(T).Name);
-                    return TrackEntityJob(entityManager, FromNative(handle), query.HasRelationshipFilter ? null : managedCache.MatchingArchetypes, writtenComponents);
+                    var cache = ChunkJobCallbacks.ChunkRangeDelegateCacheFor<T>.Cache;
+                    using var dependencyLease = NativeJobCore.RetainedNativeDependency.RequireForSchedule(dependsOn);
+                    handle = NativeChunkJobs.JobSystem_ScheduleChunkRangeJobEx(cache.FuncPtr, managedContextBlock, NativeChunkJobs.ChunkCleanupPtr, managedCache.ChunksPtr, managedCache.ChunkCount, dependencyLease.Handle, ChunkScheduleMode.PublishAssist, workerCap, rangeSize, (uint)managedCache.StructuralVersion);
                 }
                 catch { NativeChunkJobs.ChunkCleanup(managedContextBlock); throw; }
+                return FinishChunkSubmission(handle, typeof(T), entityManager,
+                    query.HasRelationshipFilter ? null : managedCache.MatchingArchetypes, writtenComponents, managedContextBlock);
             }
 
-            // 无匹配 Chunk：释放提前分配但未接管的事件 buffer（否则 dataPtr/countPtr 泄漏）
+            // 无匹配 Chunk：释放提前分配但未接管的事件 buffer（否则 dataPtr/countPtr 泄漏）。
+            // 返回入参依赖而不是 default：default 在"最后写者"表里表示"删除"，会把整条系统依赖链清空。
             FreeEventBuffers(evtHeaders);
-            return default;
+            return dependsOn ?? default;
+        }
+
+        // 提交被拒（调度器未启动/正在关闭/句柄耗尽）时报错。提交被拒 ⇒ 原生未接管上下文，
+        // 这里回收它再抛；提交成功之后的调用点不得再回收上下文（作业仍在写同一批缓冲）。
+        private static void ThrowIfSubmissionRejected(IntPtr handle, IntPtr contextBlock)
+        {
+            if (handle != IntPtr.Zero) return;
+            NativeChunkJobs.ChunkCleanup(contextBlock);
+            throw new InvalidOperationException(
+                "Native chunk job submission was rejected (scheduler not started, shutting down, or handle allocation failed).");
+        }
+        // 原生提交的统一收尾：接受后登记作业名并挂上依赖追踪。
+        // 提交之后的记账失败不再回收上下文：句柄已归原生所有，回收会让在飞作业写到已归还的内存。
+        private static NativeJobHandle FinishChunkSubmission(IntPtr handle, Type jobType,
+            EntityManager entityManager, Archetype[]? archetypes, ComponentType[]? writtenComponents, IntPtr contextBlock)
+        {
+            ThrowIfSubmissionRejected(handle, contextBlock);
+
+            NativeJobCore.RegisterScheduledJobName(handle, jobType.Name);
+            return TrackEntityJob(entityManager, FromNative(handle), archetypes, writtenComponents);
         }
 
         private static NativeJobHandle ScheduleNativeChunkRawCore<T>(ref T job, EntityManager entityManager, QueryBuilder query, IntPtr funcPtr, int[] requiredComponentTypeIds, NativeJobHandle? dependsOn, int workerCap, int rangeSize, World world = null)
             where T : struct
         {
+            // 异步提交需要 worker：未初始化时先启动，否则作业静默不执行。
+            JobScheduler.EnsureInitialized();
             using var queryLease = entityManager.EnterScheduledQueryIteration();
             ChunkJobCollector.ValidateJobQuery(query);
             if (funcPtr == IntPtr.Zero)
@@ -133,141 +163,51 @@ namespace EntJoy.ECS.JobSystem
             if (TryGetRawChunkScheduleCache(entityManager, query, requiredComponentTypeIds, out var rawCache, out var rawCacheLease) &&
                 rawCache.ChunkCount > 0)
             {
-                var rawContextBlock = CreateChunkContextBlock(ref job, rawCache.ChunksPtr, rawCache.ChunkCount, false, null, -1, false, requiredComponentTypeIds, rawCacheLease);
+                var rawContextBlock = CreateChunkContextBlock(ref job, rawCache.ChunksPtr, rawCache.ChunkCount, false, null, -1, false, requiredComponentTypeIds, rawCacheLease, world: world);
+                IntPtr handle;
                 try
                 {
-                    using var dependencyLease = new NativeJobCore.RetainedNativeDependency(dependsOn);
-                    IntPtr handle = NativeChunkJobs.JobSystem_ScheduleChunkJobEx(funcPtr, rawContextBlock, NativeChunkJobs.ChunkCleanupPtr, rawCache.ChunksPtr, rawCache.ChunkCount, dependencyLease.Handle, ChunkScheduleMode.PublishAssist, workerCap, rangeSize, (uint)rawCache.StructuralVersion);
-                    if (handle == IntPtr.Zero) { NativeChunkJobs.ChunkCleanup(rawContextBlock); return default; }
-                    NativeJobCore.RegisterScheduledJobName(handle, typeof(T).Name);
-                    return TrackEntityJob(entityManager, FromNative(handle), query.HasRelationshipFilter ? null : rawCache.MatchingArchetypes);
+                    using var dependencyLease = NativeJobCore.RetainedNativeDependency.RequireForSchedule(dependsOn);
+                    handle = NativeChunkJobs.JobSystem_ScheduleChunkJobEx(funcPtr, rawContextBlock, NativeChunkJobs.ChunkCleanupPtr, rawCache.ChunksPtr, rawCache.ChunkCount, dependencyLease.Handle, ChunkScheduleMode.PublishAssist, workerCap, rangeSize, (uint)rawCache.StructuralVersion);
                 }
                 catch { NativeChunkJobs.ChunkCleanup(rawContextBlock); throw; }
+                return FinishChunkSubmission(handle, typeof(T), entityManager, query.HasRelationshipFilter ? null : rawCache.MatchingArchetypes, null, rawContextBlock);
             }
 
-            var chunkList = new List<Chunk>(128);
             var fallbackMatchingArchetypes = new List<Archetype>(8);
-            CollectMatchingChunks(entityManager, query, chunkList, fallbackMatchingArchetypes);
-
-            int chunkCount = chunkList.Count;
-            if (chunkCount == 0) return default;
+            int chunkCount = ChunkJobCollector.CollectMatchingChunks(entityManager, query, fallbackMatchingArchetypes);
+            if (chunkCount == 0) return dependsOn ?? default;   // 断链会清空依赖：零匹配必须原样传递
 
             var chunksPtr = (ChunkJobData*)Marshal.AllocHGlobal(chunkCount * sizeof(ChunkJobData));
             const int gcHandleStartIndex = -1;
 
-            FillChunkJobDataList(chunksPtr, chunkList, requiredComponentTypeIds, gcHandles: null, query: query);
+            FillChunkJobDataList(chunksPtr, ChunkJobCollector.ChunkBuffer(chunkCount), requiredComponentTypeIds, gcHandles: null, query: query);
 
-            var contextBlock = CreateChunkContextBlock(ref job, chunksPtr, chunkCount, hasEnabledFilter, allEnabledTypes, gcHandleStartIndex, true, requiredComponentTypeIds);
+            var contextBlock = CreateChunkContextBlock(ref job, chunksPtr, chunkCount, hasEnabledFilter, allEnabledTypes, gcHandleStartIndex, true, requiredComponentTypeIds, world: world);
+            IntPtr fallbackHandle;
             try
             {
-                using var dependencyLease = new NativeJobCore.RetainedNativeDependency(dependsOn);
-                IntPtr handle = NativeChunkJobs.JobSystem_ScheduleChunkJobEx(funcPtr, contextBlock, NativeChunkJobs.ChunkCleanupPtr, chunksPtr, chunkCount, dependencyLease.Handle, ChunkScheduleMode.PublishAssist, workerCap, rangeSize, 0);
-                if (handle == IntPtr.Zero) { NativeChunkJobs.ChunkCleanup(contextBlock); return default; }
-                NativeJobCore.RegisterScheduledJobName(handle, typeof(T).Name);
-                return TrackEntityJob(entityManager, FromNative(handle), fallbackMatchingArchetypes.ToArray());
+                using var dependencyLease = NativeJobCore.RetainedNativeDependency.RequireForSchedule(dependsOn);
+                fallbackHandle = NativeChunkJobs.JobSystem_ScheduleChunkJobEx(funcPtr, contextBlock, NativeChunkJobs.ChunkCleanupPtr, chunksPtr, chunkCount, dependencyLease.Handle, ChunkScheduleMode.PublishAssist, workerCap, rangeSize, 0);
             }
             catch { NativeChunkJobs.ChunkCleanup(contextBlock); throw; }
+            return FinishChunkSubmission(fallbackHandle, typeof(T), entityManager, fallbackMatchingArchetypes.ToArray(), null, contextBlock);
         }
 
-        /// <summary>
-        /// Chunk 级过滤：<c>Archetype.IsMatch</c> 只覆盖 All/Any/None/AllEnabled，Shared 与 Changed 必须在这里再应用，
-        /// 否则 <c>WithShared(v)</c> 的 job 会处理不匹配的块（静默错值）。
-        /// 与 EntityQuery / ChunkJobCollector 共用同一对判定函数，保证四条路径一致。
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static bool MatchesChunkFilters(EntityManager entityManager, QueryBuilder query, Chunk chunk)
-            => entityManager.MatchesSharedFilter(query, chunk) && entityManager.MatchesChangedFilter(query, chunk);
 
-        private static void CollectMatchingChunks(EntityManager entityManager, QueryBuilder query, List<Chunk> chunkList, List<Archetype> matchingArchetypes)
-        {
-            for (int i = 0; i < entityManager.ArchetypeCount; i++)
-            {
-                var arch = entityManager.Archetypes[i];
-                if (arch != null && arch.IsMatch(query))
-                {
-                    matchingArchetypes.Add(arch);
-                    foreach (var c in arch.ChunkSpan)
-                        if (c.EntityCount > 0 && MatchesChunkFilters(entityManager, query, c)) chunkList.Add(c);
-                }
-            }
-        }
 
         /// <summary>
         /// 填充 ChunkJobData 数组：组件指针、大小/位图/类型索引 + requiredComponentTypeIds 对应指针。
         /// gcHandles 为 null 时 chunkHandle 为 IntPtr.Zero（纯原生回调）；否则从 GCHandle[] 取句柄（托管回调）。
         /// 调用方负责释放各 chunk 分配的 compPtrs/compSizes/bitmaps/typeIndices/requiredArrays。
         /// </summary>
-        private unsafe static void FillChunkJobDataList(ChunkJobData* chunksPtr, List<Chunk> chunkList, int[]? requiredComponentTypeIds, GCHandle[]? gcHandles, QueryBuilder query = default)
+        private unsafe static void FillChunkJobDataList(ChunkJobData* chunksPtr, ReadOnlySpan<Chunk> chunkList, int[]? requiredComponentTypeIds, GCHandle[]? gcHandles, QueryBuilder query = default)
         {
-            for (int ci = 0; ci < chunkList.Count; ci++)
+            if (requiredComponentTypeIds != null) ValidateRequiredColumns(chunkList, requiredComponentTypeIds);
+            for (int ci = 0; ci < chunkList.Length; ci++)
             {
                 IntPtr handle = gcHandles != null ? (IntPtr)gcHandles[ci] : IntPtr.Zero;
-                chunksPtr[ci] = BuildChunkJobDataEntry(chunkList[ci], requiredComponentTypeIds, handle, query);
-            }
-        }
-
-        // 单块的裸数据：逐列指针/大小/位图/类型 id，required 子集，shared 值指针与过滤条件。
-        private unsafe static ChunkJobData BuildChunkJobDataEntry(Chunk chunk, int[]? requiredComponentTypeIds, IntPtr chunkHandle, QueryBuilder query)
-        {
-            var arch = chunk.Archetype;
-            int compCount = chunk.ComponentCount;
-            var compPtrs = (void**)Marshal.AllocHGlobal(compCount * sizeof(void*));
-            var compSizes = (int*)Marshal.AllocHGlobal(compCount * sizeof(int));
-            var bitmaps = (void**)Marshal.AllocHGlobal(compCount * sizeof(void*));
-            var typeIndices = (int*)Marshal.AllocHGlobal(compCount * sizeof(int));
-            for (int c = 0; c < compCount; c++)
-            {
-                compPtrs[c] = (void*)chunk.GetComponentArrayPointer(c);
-                compSizes[c] = arch.Types[c].Size;
-                bitmaps[c] = chunk.GetEnableBitMapPointer(c);
-                typeIndices[c] = arch.Types[c].Id;
-            }
-
-            int requiredCount = requiredComponentTypeIds?.Length ?? 0;
-            ResolveRequiredSubset(requiredComponentTypeIds, requiredCount, compPtrs, bitmaps, typeIndices, compCount,
-                out void** requiredArrays, out void** requiredBitmaps);
-
-            return new ChunkJobData
-            {
-                entityArray = (void*)chunk.GetEntityPointer(),
-                entityCount = chunk.EntityCount,
-                componentCount = compCount,
-                componentArrays = compPtrs,
-                componentSizes = compSizes,
-                enableBitMaps = bitmaps,
-                componentTypeIndices = typeIndices,
-                chunkHandle = chunkHandle,
-                requiredComponentArrays = requiredArrays,
-                requiredComponentCount = requiredCount,
-                sharedValuePtrs = FillSharedValuePtrs(chunk, arch, compCount),
-                sharedValueCount = chunk.HasSharedValues ? CountBlittableShared(arch, compCount) : 0,
-                requiredEnableBitMaps = requiredBitmaps,
-                filter = BuildNativeFilter(chunk, query)
-            };
-        }
-
-        // required 类型 id 对应的列指针与位图子集；该块没有这一列时留 null。
-        private unsafe static void ResolveRequiredSubset(int[]? requiredComponentTypeIds, int requiredCount,
-            void** compPtrs, void** bitmaps, int* typeIndices, int compCount,
-            out void** requiredArrays, out void** requiredBitmaps)
-        {
-            requiredArrays = null;
-            requiredBitmaps = null;
-            if (requiredCount <= 0) return;
-            requiredArrays = (void**)Marshal.AllocHGlobal(requiredCount * sizeof(void*));
-            requiredBitmaps = (void**)Marshal.AllocHGlobal(requiredCount * sizeof(void*));
-            for (int r = 0; r < requiredCount; r++)
-            {
-                requiredArrays[r] = null;
-                requiredBitmaps[r] = null;
-                int requiredTypeId = requiredComponentTypeIds![r];
-                for (int c = 0; c < compCount; c++)
-                {
-                    if (typeIndices[c] != requiredTypeId) continue;
-                    requiredArrays[r] = compPtrs[c];
-                    requiredBitmaps[r] = bitmaps[c];
-                    break;
-                }
+                chunksPtr[ci] = BuildChunkJobData(chunkList[ci], requiredComponentTypeIds, requiredComponentTypeIds?.Length ?? 0, handle, query, withComponentSizes: true);
             }
         }
 
@@ -305,6 +245,8 @@ namespace EntJoy.ECS.JobSystem
         private static NativeJobHandle ScheduleNativeChunkRangeRawCore<T>(ref T job, EntityManager entityManager, QueryBuilder query, IntPtr funcPtr, int[] requiredComponentTypeIds, NativeJobHandle? dependsOn, int workerCap, int rangeSize, ChunkScheduleMode? forcedMode = null, World world = null)
             where T : struct
         {
+            // 异步提交需要 worker：未初始化时先启动，否则作业静默不执行。
+            JobScheduler.EnsureInitialized();
             using var queryLease = entityManager.EnterScheduledQueryIteration();
             ChunkJobCollector.ValidateJobQuery(query);
             if (funcPtr == IntPtr.Zero)
@@ -326,6 +268,7 @@ namespace EntJoy.ECS.JobSystem
             if (TryGetRawChunkScheduleCache(entityManager, query, requiredComponentTypeIds, out var rawCache, out var rawCacheLease, synchronousLease) &&
                 rawCache.ChunkCount > 0)
             {
+                IntPtr handle;
                 try
                 {
                     var rawContextBlock = CreateChunkContextBlock(ref job, rawCache.ChunksPtr, rawCache.ChunkCount, false, null, -1, false, requiredComponentTypeIds, rawCacheLease, eventBufferHeaders: evtHeaders, world: world);
@@ -333,49 +276,47 @@ namespace EntJoy.ECS.JobSystem
                         EventMetaCache.TryGetValue(evtJobType, out var rawMeta) ? rawMeta.EventTypes : null);
                     try
                     {
-                        using var dependencyLease = new NativeJobCore.RetainedNativeDependency(dependsOn);
-                        IntPtr handle = NativeChunkJobs.JobSystem_ScheduleChunkRangeJobEx(funcPtr, rawContextBlock, NativeChunkJobs.ChunkCleanupPtr, rawCache.ChunksPtr, rawCache.ChunkCount, dependencyLease.Handle, mode, workerCap, rangeSize, (uint)rawCache.StructuralVersion);
-                        if (handle == IntPtr.Zero) { NativeChunkJobs.ChunkCleanup(rawContextBlock); return default; }
-                        return TrackEntityJob(entityManager, FromNative(handle), query.HasRelationshipFilter ? null : rawCache.MatchingArchetypes);
+                        using var dependencyLease = NativeJobCore.RetainedNativeDependency.RequireForSchedule(dependsOn);
+                        handle = NativeChunkJobs.JobSystem_ScheduleChunkRangeJobEx(funcPtr, rawContextBlock, NativeChunkJobs.ChunkCleanupPtr, rawCache.ChunksPtr, rawCache.ChunkCount, dependencyLease.Handle, mode, workerCap, rangeSize, (uint)rawCache.StructuralVersion);
                     }
                     catch { NativeChunkJobs.ChunkCleanup(rawContextBlock); throw; }
+                    return FinishChunkSubmission(handle, typeof(T), entityManager, query.HasRelationshipFilter ? null : rawCache.MatchingArchetypes, null, rawContextBlock);
                 }
                 finally { if (synchronousLease) rawCache.ReleaseLease(); }
             }
 
             var chunkList = new List<Chunk>(128);
             var fallbackMatchingArchetypes = new List<Archetype>(8);
-            CollectMatchingChunks(entityManager, query, chunkList, fallbackMatchingArchetypes);
-
-            int chunkCount = chunkList.Count;
+            int chunkCount = ChunkJobCollector.CollectMatchingChunks(entityManager, query, fallbackMatchingArchetypes);
             if (chunkCount == 0)
             {
                 // 无匹配 Chunk：释放提前分配但未接管的事件 buffer
                 FreeEventBuffers(evtHeaders);
-                return default;
+                return dependsOn ?? default;
             }
 
             var chunksPtr = (ChunkJobData*)Marshal.AllocHGlobal(chunkCount * sizeof(ChunkJobData));
             const int gcHandleStartIndex = -1;
 
-            FillChunkJobDataList(chunksPtr, chunkList, requiredComponentTypeIds, gcHandles: null, query: query);
+            FillChunkJobDataList(chunksPtr, ChunkJobCollector.ChunkBuffer(chunkCount), requiredComponentTypeIds, gcHandles: null, query: query);
 
             var contextBlock = CreateChunkContextBlock(ref job, chunksPtr, chunkCount, hasEnabledFilter, allEnabledTypes, gcHandleStartIndex, true, requiredComponentTypeIds, eventBufferHeaders: evtHeaders, world: world);
             if (evtHeaders != null) StoreLiveEventBuffers(contextBlock, evtHeaders,
                 EventMetaCache.TryGetValue(evtJobType, out var fbMeta) ? fbMeta.EventTypes : null);
+            IntPtr fallbackHandle;
             try
             {
-                using var dependencyLease = new NativeJobCore.RetainedNativeDependency(dependsOn);
-                IntPtr handle = NativeChunkJobs.JobSystem_ScheduleChunkRangeJobEx(funcPtr, contextBlock, NativeChunkJobs.ChunkCleanupPtr, chunksPtr, chunkCount, dependencyLease.Handle, mode, workerCap, rangeSize, 0);
-                if (handle == IntPtr.Zero) { NativeChunkJobs.ChunkCleanup(contextBlock); return default; }
-                return TrackEntityJob(entityManager, FromNative(handle), fallbackMatchingArchetypes.ToArray());
+                using var dependencyLease = NativeJobCore.RetainedNativeDependency.RequireForSchedule(dependsOn);
+                fallbackHandle = NativeChunkJobs.JobSystem_ScheduleChunkRangeJobEx(funcPtr, contextBlock, NativeChunkJobs.ChunkCleanupPtr, chunksPtr, chunkCount, dependencyLease.Handle, mode, workerCap, rangeSize, 0);
             }
             catch { NativeChunkJobs.ChunkCleanup(contextBlock); throw; }
+            return FinishChunkSubmission(fallbackHandle, typeof(T), entityManager, fallbackMatchingArchetypes.ToArray(), null, contextBlock);
         }
 
         private static NativeJobHandle ScheduleNativeEntityBatchRawCore<T>(ref T job, EntityManager entityManager, QueryBuilder query, IntPtr funcPtr, int[] requiredComponentTypeIds, NativeJobHandle? dependsOn, int workerCap, int rangeSize, bool useScheduleAndComplete = false, ChunkScheduleMode? forcedMode = null, NativeEcsJobKind jobKind = NativeEcsJobKind.Entity, World world = null)
             where T : struct
         {
+            JobScheduler.EnsureInitialized();
             using var queryLease = entityManager.EnterScheduledQueryIteration();
             ChunkJobCollector.ValidateJobQuery(query);
             if (funcPtr == IntPtr.Zero)
@@ -386,7 +327,7 @@ namespace EntJoy.ECS.JobSystem
 
             // 诊断（ENTJOY_DIAG_CSHARP_PHASE=1）：C# 调度侧四段细分计时。
             //    采样窗口关闭后连时间戳都不取（Sampling=false）， 诊断对稳态零影响。
-            bool cDiag = s_csharpPhaseDiag && CSharpPhaseDiag.Sampling("chunk.cache+hash");
+            bool cDiag = CSharpPhaseDiag.Sampling("chunk.cache+hash");   // Sampling 内部已含 Enabled
             long d0 = cDiag ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             long d1 = 0, d2 = 0, d3 = 0;
 
@@ -394,7 +335,12 @@ namespace EntJoy.ECS.JobSystem
             bool synchronousLease = useScheduleAndComplete && mode == ChunkScheduleMode.ImmediateNative && !dependsOn.HasValue;
             if (!TryGetEntityBatchScheduleCache(entityManager, query, requiredComponentTypeIds, out var cache, out var cacheLease, synchronousLease) ||
                 cache.BatchCount == 0)
+            {
+                cacheLease?.Dispose();
+                // 空批次没有工作可做，直接返回已完成句柄。把 dependsOn 交回去会让调用方
+                // 与前置共享同一槽位，任一方 Complete 之后另一方必然失效。
                 return default;
+            }
             try
             {
                 d1 = cDiag ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -406,61 +352,75 @@ namespace EntJoy.ECS.JobSystem
                     evtHeaders = AllocateEventBuffers(evtJobType);
 
                 var contextBlock = CreateChunkContextBlock(ref job, null, cache.BatchCount, false, null, -1, false, requiredComponentTypeIds, cacheLease, eventBufferHeaders: evtHeaders, world: world);
-                if (evtHeaders != null) StoreLiveEventBuffers(contextBlock, evtHeaders,
+                // 版本号必须在登记时拿到：块地址会被池复用，事后按地址回读可能读到别的 job 的版本。
+                long evtVersion = 0;
+                if (evtHeaders != null) evtVersion = StoreLiveEventBuffers(contextBlock, evtHeaders,
                         EventMetaCache.TryGetValue(evtJobType, out var batchMeta) ? batchMeta.EventTypes : null);
                 d2 = cDiag ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                // 同步 Run：不建状态、不发布句柄、不跟踪，直接执行并由托管清理。
+                if (useScheduleAndComplete && mode == ChunkScheduleMode.ImmediateNative && !dependsOn.HasValue && jobKind != NativeEcsJobKind.Chunk)
+                {
+                    IntPtr syncResult = NativeChunkJobs.JobSystem_RunEntityBatchSyncEx(
+                        funcPtr, contextBlock, cache.BatchesPtr, cache.BatchCount, jobKind, (uint)cache.StructuralVersion);
+                    // 同步路径同样走完整清理：精简回收会跳过 World 绑定与安全声明的撤销。
+                    NativeChunkJobs.ChunkCleanup(contextBlock);
+                    if (syncResult == IntPtr.Zero)
+                        throw new InvalidOperationException("同步执行失败：" + NativeChunkJobs.GetSyncRunError());
+                    if (evtHeaders != null) DrainAndFreeEventBuffers(contextBlock, world, evtJobType, evtVersion);
+                    return default;
+                }
+                IntPtr handle;
                 try
                 {
-                    using var dependencyLease = new NativeJobCore.RetainedNativeDependency(dependsOn);
-                    var handle = useScheduleAndComplete
-                        ? NativeChunkJobs.JobSystem_ScheduleAndCompleteEntityBatchJobEx(funcPtr, contextBlock, NativeChunkJobs.ChunkCleanupPtr, cache.BatchesPtr, cache.BatchCount, dependencyLease.Handle, mode, workerCap, rangeSize, jobKind, (uint)cache.StructuralVersion)
+                    using var dependencyLease = NativeJobCore.RetainedNativeDependency.RequireForSchedule(dependsOn);
+                    handle = useScheduleAndComplete
+                        // 同步路径：清理回调留给托管侧直接调用，免去一次原生→托管的 interop 过渡。
+                        ? NativeChunkJobs.JobSystem_ScheduleAndCompleteEntityBatchJobEx(funcPtr, contextBlock, IntPtr.Zero, cache.BatchesPtr, cache.BatchCount, dependencyLease.Handle, mode, workerCap, rangeSize, jobKind, (uint)cache.StructuralVersion)
                         : NativeChunkJobs.JobSystem_ScheduleEntityBatchJobEx(funcPtr, contextBlock, NativeChunkJobs.ChunkCleanupPtr, cache.BatchesPtr, cache.BatchCount, dependencyLease.Handle, mode, workerCap, rangeSize, jobKind, (uint)cache.StructuralVersion);
-                    if (handle == IntPtr.Zero && !useScheduleAndComplete)
-                    {
-                        NativeChunkJobs.ChunkCleanup(contextBlock);
-                        return default;
-                    }
-                    d3 = cDiag ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    NativeJobCore.RegisterScheduledJobName(handle, typeof(T).Name);
-                    // Event Buffer Drain
-                    if (useScheduleAndComplete && evtHeaders != null)
-                    {
-                        // 同步路径：执行完成后立即 drain
-                        DrainAndFreeEventBuffers(contextBlock, world, evtJobType);
-                    }
-                    else if (evtHeaders != null)
-                    {
-                        // 异步路径：注册到本 World 的 EntityManager，Complete 时统一 drain（记录 world 归属）
-                        lock (entityManager._pendingNativeEventsLock)
-                        {
-                            entityManager._pendingNativeEvents.Add((contextBlock, evtJobType, world));
-                            System.Threading.Volatile.Write(ref entityManager._pendingNativeEventsPresent, 1);
-                        }
-                    }
-                    // 注意：这里故意不传 matchingArchetypes（entity-batch 缓存只持有 ptr/count，
-                    // 每调度 ToArray 一遍 MatchingArchetypes 会在热路径上产生分配）。
-                    // 由 CompleteArchetypeJobs 保守等待，结构变更不会与它并发写同一 chunk。
-                    var ret = TrackEntityJob(entityManager, FromNative(handle));
-                    if (cDiag)
-                    {
-                        // 必须经 CSharpPhaseDiag 攒窗口输出：直接 Console.WriteLine 会落进外层计时区，
-                        // 把派发读数放大一个量级。
-                        CSharpPhaseDiag.Add("chunk.cache+hash", us(d1 - d0));
-                        CSharpPhaseDiag.Add("chunk.contextBlock", us(d2 - d1));
-                        CSharpPhaseDiag.Add("chunk.PInvoke", us(d3 - d2));
-                        CSharpPhaseDiag.Add("chunk.track+return", us(CSharpPhaseDiag.Now() - d3));
-                    }
-                    return ret;
                 }
                 catch { NativeChunkJobs.ChunkCleanup(contextBlock); throw; }
+                // 同步路径：执行已结束，清理由托管侧在这里直接做（提交成功之后不再回滚任何缓冲）。
+                if (useScheduleAndComplete) NativeChunkJobs.ChunkCleanup(contextBlock);
+                // 异步路径被拒（关停/句柄分配失败）时原生未接管上下文，由 ThrowIfSubmissionRejected 回收并显式失败。
+                if (!useScheduleAndComplete) ThrowIfSubmissionRejected(handle, contextBlock);
+                d3 = cDiag ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                NativeJobCore.RegisterScheduledJobName(handle, typeof(T).Name);
+                // 先在册再登记事件缓冲：只有"登记了事件却没有在册作业"时，主线程的 drain 才会在作业仍在写缓冲时取走它。
+                // 注意：这里故意不传 matchingArchetypes（entity-batch 缓存只持有 ptr/count，
+                // 每调度 ToArray 一遍 MatchingArchetypes 会在热路径上产生分配）。
+                // 由 CompleteArchetypeJobs 保守等待，结构变更不会与它并发写同一 chunk。
+                var ret = TrackEntityJob(entityManager, FromNative(handle));
+                // Event Buffer Drain
+                if (useScheduleAndComplete && evtHeaders != null)
+                {
+                    // 同步路径：执行完成后立即 drain
+                    DrainAndFreeEventBuffers(contextBlock, world, evtJobType, evtVersion);
+                }
+                else if (evtHeaders != null)
+                {
+                    // 异步路径：注册到本 World 的 EntityManager，Complete 时统一 drain（记录 world 归属）
+                    lock (entityManager._pendingNativeEventsLock)
+                    {
+                        entityManager._pendingNativeEvents.Add((contextBlock, evtJobType, world, evtVersion));
+                        System.Threading.Volatile.Write(ref entityManager._pendingNativeEventsPresent, 1);
+                    }
+                }
+                if (cDiag)
+                {
+                    // 必须经 CSharpPhaseDiag 攒窗口输出：直接 Console.WriteLine 会落进外层计时区，
+                    // 把派发读数放大一个量级。
+                    CSharpPhaseDiag.Add("chunk.cache+hash", us(d1 - d0));
+                    CSharpPhaseDiag.Add("chunk.contextBlock", us(d2 - d1));
+                    CSharpPhaseDiag.Add("chunk.PInvoke", us(d3 - d2));
+                    CSharpPhaseDiag.Add("chunk.track+return", us(CSharpPhaseDiag.Now() - d3));
+                }
+                return ret;
             }
             finally { if (synchronousLease) cache.ReleaseLease(); }
 
             static double us(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         }
 
-        private static readonly bool s_csharpPhaseDiag =
-            Environment.GetEnvironmentVariable("ENTJOY_DIAG_CSHARP_PHASE") == "1";
 
         /// <summary>
         /// 同步执行 [NativeTranspile] IJobChunk：以 ImmediateNative 模式提交（C++ 侧主线程直接执行，

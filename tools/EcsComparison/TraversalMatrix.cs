@@ -27,6 +27,40 @@ public struct EntChunkThree : IJobChunk
     }
 }
 
+// 与生成的 IJobEntity 适配器同形的逐实体写法：逐次 Span 索引，用于分离「体写法」与「适配器装配」。
+public struct EntChunkTwoIndexed : IJobChunk
+{
+    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask)
+    {
+        var a = chunk.GetComponentDataSpan<A>();
+        var b = chunk.GetComponentDataSpan<B>();
+        for (int i = 0; i < a.Length; i++) a[i].Value += b[i].Value;
+    }
+}
+
+// 计算型块作业：每实体一条 8 级依赖整数链，用于测长作业在超订池与物理核池下的差。
+public struct EntChunkHeavy : IJobChunk
+{
+    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask)
+    {
+        var a = chunk.GetComponentDataSpan<A>();
+        var b = chunk.GetComponentDataSpan<B>();
+        for (int i = 0; i < a.Length; i++)
+        {
+            int v = a[i].Value;
+            int w = b[i].Value;
+            for (int k = 0; k < EntChunkHeavy.Taps; k++)
+            {
+                v = v * 31 + w;
+                w ^= v >> 3;
+            }
+            a[i].Value = v;
+        }
+    }
+
+    public const int Taps = 8;
+}
+
 // 空 Execute：测 Job 逐 Chunk 调度的基础开销。
 public struct EntChunkNoop : IJobChunk
 {
@@ -47,6 +81,58 @@ public struct EntChunkTwoCpp : IJobChunk
     }
 }
 
+// 与 ISPC 作业同形的读写栈（读-改-写），用于分离「后端」与「体写法」两个因素。
+[NativeTranspile(Target = BackendTarget.Cpp)]
+public struct EntChunkTwoCppRmw : IJobChunk
+{
+    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask)
+    {
+        var a = chunk.GetComponentDataNativeArray<A>();
+        var b = chunk.GetComponentDataNativeArray<B>();
+        for (int i = 0; i < a.Length; i++)
+        {
+            A av = a[i];
+            B bv = b[i];
+            av.Value += bv.Value;
+            a[i] = av;
+        }
+    }
+}
+[NativeTranspile(Target = BackendTarget.Ispc)]
+public struct EntChunkTwoIspc : IJobChunk
+{
+    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask)
+    {
+        var a = chunk.GetComponentDataNativeArray<A>();
+        var b = chunk.GetComponentDataNativeArray<B>();
+        for (int i = 0; i < a.Length; i++)
+        {
+            A av = a[i];
+            B bv = b[i];
+            av.Value += bv.Value;
+            a[i] = av;
+        }
+    }
+}
+
+[NativeTranspile(Target = BackendTarget.Ispc)]
+public struct EntChunkThreeIspc : IJobChunk
+{
+    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask)
+    {
+        var a = chunk.GetComponentDataNativeArray<A>();
+        var b = chunk.GetComponentDataNativeArray<B>();
+        var c = chunk.GetComponentDataNativeArray<C>();
+        for (int i = 0; i < a.Length; i++)
+        {
+            A av = a[i];
+            B bv = b[i];
+            C cv = c[i];
+            av.Value += bv.Value + cv.Value;
+            a[i] = av;
+        }
+    }
+}
 [NativeTranspile(Target = BackendTarget.Cpp)]
 public struct EntChunkThreeCpp : IJobChunk
 {
@@ -70,7 +156,7 @@ public static class TraversalMatrix
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
         Console.WriteLine($"MATRIX_ENV framework=dotnet runtime={RuntimeInformation.FrameworkDescription.Replace(' ', '_')} os={RuntimeInformation.OSDescription.Replace(' ', '_')} arch_package=1.2.8.1-alpha chunk_override={Archetype.ChunkCapacityOverride} tiered_compilation={Environment.GetEnvironmentVariable("DOTNET_TieredCompilation") ?? "default"} gc_before_measure=full managed_vector_width={System.Numerics.Vector<int>.Count}");
         foreach (string name in new[] { nameof(EntChunkTwoCpp), nameof(EntChunkThreeCpp) })
-            if (NativeJobScheduler.GetNativeExportPtr($"Get_SharpNative_Job__global_namespace__{name}_Execute_AdapterPtr") == IntPtr.Zero)
+            if (NativeJobScheduler.GetNativeExportPtr($"Get_SharpNative_Job_g_{name}_Execute_AdapterPtr") == IntPtr.Zero)
                 throw new InvalidOperationException("Native chunk job export missing: " + name);
 
         int rounds = verifyOnly ? 1 : TraversalProtocol.Rounds;
@@ -87,6 +173,8 @@ public static class TraversalMatrix
     {
         // Chunks 目前只有两组件形态；10 号臂（内联回调）已随接口删除，编号保留不复用。
         if (method == 10) return;
+        // 11 号臂（无泛型 Chunks 视图）随该类型删除，编号保留不复用。
+        if (method == 11) return;
         if (method == 11 && components != 2) return;
         var probe = new SystemComparison { Components = components, EntityCount = count };
         try
@@ -105,7 +193,6 @@ public static class TraversalMatrix
                 case 6: run = probe.EntJoyChunkJobCSharp; layer = "Chunk"; name = "IJobChunk.Run"; break;
                 case 7: run = probe.EntJoyChunkJobCpp; layer = "Chunk"; name = "IJobChunk.Run"; backend = "Cpp"; break;
                 case 8: run = probe.EntJoyRawChunks; layer = "Chunk"; name = "Archetype.ChunkSpan"; break;
-                case 11: run = probe.EntJoyChunksTwo; layer = "Chunk"; name = "Chunks"; break;
                 default: run = probe.ArchCachedChunks; layer = "Chunk"; framework = "Arch"; name = "CachedQuery.foreach"; break;
             }
             bool entJoy = framework == "EntJoy";
@@ -129,7 +216,7 @@ public static class TraversalMatrix
             long before = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < TraversalProtocol.AllocationCalls; i++) run();
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-            Verify(1 + TraversalProtocol.Warmup + ComparisonTiming.Samples * TraversalProtocol.Repetitions + TraversalProtocol.AllocationCalls);
+            Verify(1 + ComparisonTiming.LastTotalRuns + TraversalProtocol.AllocationCalls);
             Console.WriteLine($"MATRIX_RESULT {metadata} warmup={TraversalProtocol.Warmup} bytes_per_call={allocated / (double)TraversalProtocol.AllocationCalls:F3} verified=true {ComparisonTiming.Describe(times, TraversalProtocol.Repetitions)}");
             if (method == 7 && allocated != 0)
                 throw new InvalidOperationException($"Native chunk Run allocated {allocated} managed bytes after warmup: {metadata}");

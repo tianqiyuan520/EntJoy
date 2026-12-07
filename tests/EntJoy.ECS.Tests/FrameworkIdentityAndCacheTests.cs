@@ -127,7 +127,7 @@ namespace EntJoy.ECS.Tests
 
         [Fact]
         public void VersionChangeFilter_IsExplicitlyUnsupported()
-            => Assert.Throws<NotSupportedException>(() => new QueryBuilder().WithChanged<Position>().ChangedSince(1));
+            => Assert.Throws<NotSupportedException>(() => new QueryBuilder().WithChanged().ChangedSince(1));
 
         [Fact]
         public void ChangedFilter_HasItsOwnEntityQueryIdentity()
@@ -136,7 +136,7 @@ namespace EntJoy.ECS.Tests
             world.EntityManager.NewEntity(typeof(Position));
             world.EntityManager.ClearAllChangedBitMasks();
             var all = world.GetOrCreateEntityQuery(new QueryBuilder().WithAll<Position>());
-            var changed = world.GetOrCreateEntityQuery(new QueryBuilder().WithAll<Position>().WithChanged<Position>());
+            var changed = world.GetOrCreateEntityQuery(new QueryBuilder().WithAll<Position>().WithChanged());
             Assert.NotSame(all, changed);
             Assert.Equal(1, all.CalculateEntityCount());
             Assert.Equal(0, changed.CalculateEntityCount());
@@ -150,7 +150,7 @@ namespace EntJoy.ECS.Tests
             World.DefaultWorld = world;
             var entity = world.EntityManager.NewEntity(typeof(Position));
             world.EntityManager.Set(entity, new Position { X = 1 });
-            var query = new QueryBuilder().WithAll<Position>().WithChanged<Position>();
+            var query = new QueryBuilder().WithAll<Position>().WithChanged();
             SharedFilterProbeJob.Visited = 0;
             new SharedFilterProbeJob().Schedule(query).Complete();
             Assert.Equal(1, SharedFilterProbeJob.Visited);
@@ -217,7 +217,7 @@ namespace EntJoy.ECS.Tests
             using var world = new World("FastWriteChanges");
             var em = world.EntityManager;
             var entity = em.NewEntity(typeof(Position));
-            var changed = world.GetOrCreateEntityQuery(new QueryBuilder().WithAll<Position>().WithChanged<Position>());
+            var changed = world.GetOrCreateEntityQuery(new QueryBuilder().WithAll<Position>().WithChanged());
             em.ClearAllChangedBitMasks();
             em.SetComponent(entity, new Position { X = 1 });
             Assert.Equal(1, changed.CalculateEntityCount());

@@ -90,5 +90,29 @@ namespace EntJoy.ECS.Tests
             Assert.True(growth <= 8,
                 $"Temp 句柄索引未随帧末回收：{Frames} 帧后 _nextIndex 增长 {growth}（应接近 0；否则约 100 万帧后所有容器创建都会抛 Out of safety handles）");
         }
+
+        [Fact]
+        public unsafe void StaleCopyOfDisposedContainer_AfterAddressReuse_MustNotFreeLiveBlock()
+        {
+            // 陈旧释放的危险形态：块回到 free list → 同一地址交给新容器 → 旧副本 Dispose 若照常 Free，
+            // 释放的是别人的活块。判据用分配器计数：陈旧 Dispose 根本没走到 PersistentAllocator.Free。
+            var first = new NativeArray<int>(16, Allocator.Persistent);
+            IntPtr reusedAddress = (IntPtr)first.GetUnsafePtr();
+            var stale = first;                    // 结构体副本：句柄指向同一个 index/version
+
+            first.Dispose();
+
+            var second = new NativeArray<int>(16, Allocator.Persistent);
+            second[0] = 42;
+            Assert.Equal(reusedAddress, (IntPtr)second.GetUnsafePtr());   // 地址确实被复用，否则本用例没有意义
+
+            int freesBefore = PersistentAllocator.GetStats().Frees;
+            stale.Dispose();                       // 陈旧副本：必须幂等空操作
+            Assert.Equal(freesBefore, PersistentAllocator.GetStats().Frees);
+
+            Assert.Equal(42, second[0]);           // 活块未被释放
+            Assert.Equal(16, second.Length);
+            second.Dispose();
+        }
     }
 }

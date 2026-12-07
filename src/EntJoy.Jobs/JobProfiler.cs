@@ -108,12 +108,6 @@ public static class JobProfiler
         }
     }
 
-    internal static void RegisterJobName(string name)
-    {
-        ulong hash = StableHash.Compute(name);
-        _jobNameMap.TryAdd(hash, name);
-    }
-
     internal static void RegisterJobName(ulong hash, string name)
     {
         _jobNameMap.TryAdd(hash, name);
@@ -124,18 +118,6 @@ public static class JobProfiler
         return _jobNameMap.TryGetValue(hash, out var name) ? name : $"0x{hash:X16}";
     }
 
-    public static string GetJobTypeName(int jobType)
-    {
-        return jobType switch
-        {
-            0 => "IJob",
-            1 => "IJobFor",
-            2 => "ParallelFor",
-            3 => "ParallelForBatch",
-            4 => "Chunk",
-            _ => "Unknown"
-        };
-    }
 
     /// <summary>
     /// 当前数据代际。每次 PullFrameData 刷新到新数据时递增（仅用于面板去重）。

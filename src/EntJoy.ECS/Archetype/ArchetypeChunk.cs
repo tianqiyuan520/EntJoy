@@ -50,7 +50,10 @@ namespace EntJoy.ECS
         }
 
         // 安全句柄在应用域生命周期内持续有效，无需显式释放。
-        // 共享句柄（多 chunk view 复用同一句柄）豁免并行写冲突检测——chunk 并行 tile 写不同 chunk 同列是合法场景。
+        // chunk 视图不做运行期写冲突检测：句柄表是全局固定上限（SafetyHandleManager.MaxHandles），
+        // 按 (chunk × 列) 分配会撞上限；Unity 能这么做是因为它的句柄生命周期跟着 job 走。
+        // 正确性由系统依赖图保证：同一组件的两个 [Write] 系统串行（SystemReadWriteOrderTests.TwoWriterSystems_Serialize）。
+        // 前置条件：chunk job 必须经由系统调度并串上依赖；手工 Schedule 时必须显式传 dependsOn。
         private static readonly AtomicSafetyHandle s_chunkViewSafety = CreateChunkViewSafety();
 
         private static AtomicSafetyHandle CreateChunkViewSafety()

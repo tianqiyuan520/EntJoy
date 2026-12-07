@@ -101,12 +101,12 @@ namespace NativeTranspiler.Analyzer.Common
             // NativeArray<T>/NativeList<T> 自身是 EntJoy 预定义类型（无头文件），
             // 但元素类型 T 是用户结构体，必须递归收集，否则 ISPC 侧 T 未声明。
             if (type is INamedTypeSymbol view && view.ContainingNamespace.ToDisplayString() == Config.NamespaceSystem
-                && (view.Name == Config.Span || view.Name == "ReadOnlySpan"))
+                && (view.Name == Config.Span || view.Name == Config.ReadOnlySpan))
             {
                 foreach (var argument in view.TypeArguments) CollectTypeInclude(argument, includes);
                 return;
             }
-            if (type.Name == "ReadOnly" && type.ContainingType is INamedTypeSymbol container
+            if (type.Name == Config.ReadOnly && type.ContainingType is INamedTypeSymbol container
                 && NativeTranspiler.IsEntJoyContainerNamed(container, Config.NativeArray))
             {
                 foreach (var argument in container.TypeArguments) CollectTypeInclude(argument, includes);
@@ -120,7 +120,7 @@ namespace NativeTranspiler.Analyzer.Common
             }
             if (NativeTranspiler.IsEntJoyPredefinedType(type)) return;
             if (type.IsValueType && !NativeTranspiler.IsBuiltinUnmanaged(type))
-                includes.Add(NativeTranspiler.GetStructHeaderFileName((INamedTypeSymbol)type));
+                includes.Add(NativeTranspiler.GeneratedComponentsBaseName);
         }
 
         private static void AppendIspcBody(StringBuilder output, string code, int depth = 1)

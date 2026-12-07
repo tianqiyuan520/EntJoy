@@ -15,66 +15,66 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="Native.h">
+    <ClInclude Include="api\Native.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="JobSystem.h">
+    <ClInclude Include="jobsystem\JobSystem.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="Exports.h">
+    <ClInclude Include="api\Exports.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="NativeContainers.h">
+    <ClInclude Include="include\NativeContainers.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="NativeMath.h">
+    <ClInclude Include="simd\NativeMath.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="ChunkJobData.h">
+    <ClInclude Include="ecs\ChunkJobData.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="JobProfiler.h">
+    <ClInclude Include="jobsystem\JobProfiler.h">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="ChunkNativeArray.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="EntityBatchData.h">
+    <ClInclude Include="ecs\EntityBatchData.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="NativeSIMD.h">
+    <ClInclude Include="simd\NativeSIMD.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="SimdValue.h">
+    <ClInclude Include="simd\SimdValue.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="JobSystemInternal.h">
+    <ClInclude Include="jobsystem\JobSystemInternal.h">
       <Filter>头文件</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="Native.cpp">
+    <ClCompile Include="api\Native.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="JobSystem.cpp">
+    <ClCompile Include="jobsystem\JobSystem.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="Exports.cpp">
+    <ClCompile Include="api\Exports.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="tasksys.cpp">
+    <ClCompile Include="runtime\tasksys.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="JobProfiler.cpp">
+    <ClCompile Include="jobsystem\JobProfiler.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="JobSystem_Tiles.cpp">
+    <ClCompile Include="jobsystem\JobSystem_Tiles.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="JobSystem_Scheduler.cpp">
+    <ClCompile Include="jobsystem\JobSystem_Scheduler.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="JobSystem_State.cpp">
+    <ClCompile Include="jobsystem\JobSystem_State.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
   </ItemGroup>

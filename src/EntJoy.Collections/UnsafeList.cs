@@ -42,9 +42,8 @@ namespace EntJoy.Collections
 
         public void EnsureCapacity(int min)
         {
-            if (Capacity >= min) return;
-
             if (min < 0) throw new ArgumentOutOfRangeException(nameof(min));
+            if (Capacity >= min) return;
             int doubled = Capacity > int.MaxValue / 2 ? int.MaxValue : Capacity * 2;
             int newCapacity = Math.Max(min, doubled);
             if (newCapacity < 4) newCapacity = 4;

@@ -25,7 +25,7 @@ namespace EntJoy.ECS.Tests
             em.SetSharedComponent(one, new Material(1));
 
             var seen = new System.Collections.Generic.List<float>();
-            foreach (var chunk in world.Query<ChunkFilterPos, ChunkFilterVel>().WithShared(new Material(1)).Chunks())
+            foreach (var chunk in world.Query<ChunkFilterPos, ChunkFilterVel>().WithShared(new Material(1)))
             {
                 // shared 组件没有逐实体列，取 Span 必须明确拒绝而不是读出别的内存。
                 bool rejected = false;
@@ -48,7 +48,7 @@ namespace EntJoy.ECS.Tests
             em.NewEntity(typeof(ChunkFilterPos), typeof(ChunkFilterVel), typeof(ChunkFilterFlag));
 
             int visited = 0;
-            foreach (var chunk in world.Query<ChunkFilterPos, ChunkFilterVel>().WithEnabled<ChunkFilterFlag>().Chunks())
+            foreach (var chunk in world.Query<ChunkFilterPos, ChunkFilterVel>().WithEnabled<ChunkFilterFlag>())
             {
                 visited += chunk.Count;
             }
@@ -68,7 +68,7 @@ namespace EntJoy.ECS.Tests
             em.SetComponentEnabled<ChunkFilterFlag>(off, false);
 
             int visitedEnabled = 0;
-            foreach (var chunk in world.Query<ChunkFilterPos, ChunkFilterVel>().Chunks())
+            foreach (var chunk in world.Query<ChunkFilterPos, ChunkFilterVel>())
             {
                 var positions = chunk.Span<ChunkFilterPos>();
                 for (int i = 0; i < positions.Length; i++)

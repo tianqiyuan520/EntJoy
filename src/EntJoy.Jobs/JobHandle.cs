@@ -10,6 +10,7 @@ namespace EntJoy.JobSystem
 /// </summary>
 public struct JobHandle : IEquatable<JobHandle>
 {
+    // 由 NativeTranspiler 生成的绑定代码直接读取；IVT 覆盖不到未知消费方程序集，不得收紧为 internal。
     public NativeJobHandle _nativeHandle;
     internal ManagedJobHandle _managedHandle;
 
@@ -50,8 +51,6 @@ public struct JobHandle : IEquatable<JobHandle>
         if (!_nativeHandle.IsValid) return;
         NativeJobScheduler.Complete(ref _nativeHandle);
     }
-
-    internal NativeJobHandle GetNativeDependency() => _nativeHandle;
 
     public static JobHandle CombineDependencies(params JobHandle[] handles)
         => CombineDependencies((ReadOnlySpan<JobHandle>)handles);

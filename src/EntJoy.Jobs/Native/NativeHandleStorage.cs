@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -30,6 +31,9 @@ namespace EntJoy.JobSystem
         private static bool _accepting = true;
         private static Slot* _free;
         private static Page* _pages;
+        // 尚未完成、不能立即释放的子句柄：直接丢弃会抬高 refCount 造成永久泄漏，
+        // 这里留存到它们完成后在后续 Release 里补释放（只释放已完成的句柄）。
+        private static readonly List<NativeJobHandle> _deferredChildren = new();
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private static void Enter()
@@ -66,10 +70,19 @@ namespace EntJoy.JobSystem
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         internal static NativeJobHandle Create(IntPtr handle, DependencyBlock* dependencies = null)
         {
+            NativeJobHandle created = default;
+            bool accepted = false;
+            bool drainDeferred = false;
             try
             {
                 Enter();
-                try { if (_accepting) return CreateLocked(handle, dependencies); }
+                try
+                {
+                    // 槽位复用点顺带排空一次补释放表：它只在 Release 与这里排空，
+                    // 最后一个 owner 之后若再无 Release，未完成子句柄的引用就永远不会归还。
+                    drainDeferred = _deferredChildren.Count != 0;
+                    if (_accepting) { created = CreateLocked(handle, dependencies); accepted = true; }
+                }
                 finally { Exit(); }
             }
             catch
@@ -78,9 +91,18 @@ namespace EntJoy.JobSystem
                 if (dependencies != null) ReturnDependencies(dependencies);
                 throw;
             }
+            if (accepted)
+            {
+                if (drainDeferred) DrainDeferredChildren();
+                return created;
+            }
+            // 调度器已关停：原生侧受理过的句柄在这里释放，作业不会执行。
+            // 返回 default 会让调用方拿到 IsCompleted==true 的假句柄，必须显式失败。
             NativeJobCore.JobSystem_ReleaseHandle(handle);
             if (dependencies != null) ReturnDependencies(dependencies);
-            return default;
+            throw new ObjectDisposedException(
+                nameof(JobScheduler),
+                "The job scheduler has been shut down; the job was not submitted.");
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -102,6 +124,27 @@ namespace EntJoy.JobSystem
                 IntPtr handle = GetHandle(token);
                 if (handle != IntPtr.Zero) NativeJobCore.JobSystem_RetainHandle(handle);
                 return handle;
+            }
+            finally { Exit(); }
+        }
+
+        /// <summary>
+        /// 取本句柄的子句柄（Combine 出来的依赖块），仅复制原生句柄值，不改变所有权。
+        /// 用于 Complete 时把子批的异常一并取走 —— 只按本句柄的 batchId 取，会漏掉子批记录。
+        /// </summary>
+        internal static int GetChildHandles(NativeJobHandle token, Span<IntPtr> buffer)
+        {
+            if (token.Slot == IntPtr.Zero || buffer.IsEmpty) return 0;
+            Enter();
+            try
+            {
+                var slot = (Slot*)token.Slot;
+                if (slot->Generation != token.Generation || slot->Dependencies == null) return 0;
+                DependencyBlock* block = slot->Dependencies;
+                IntPtr* handles = Handles(block);
+                int count = Math.Min(block->Count, buffer.Length);
+                for (int i = 0; i < count; i++) buffer[i] = handles[i];
+                return count;
             }
             finally { Exit(); }
         }
@@ -150,7 +193,12 @@ namespace EntJoy.JobSystem
                 Enter();
                 try
                 {
-                    if (!_accepting) return default;
+                    // 关停期必须显式失败：返回 default 会让调用方拿到"无依赖"的假句柄，
+                    // 依赖被静默丢弃、下游作业越过依赖提前执行（与 Create 的关停语义一致）。
+                    if (!_accepting)
+                        throw new ObjectDisposedException(
+                            nameof(JobScheduler),
+                            "The job scheduler has been shut down; the dependencies were not combined.");
                     for (int i = 0; i < length; i++)
                     {
                         NativeJobHandle token = jobs.IsEmpty ? native[i] : jobs[i]._nativeHandle;
@@ -199,15 +247,17 @@ namespace EntJoy.JobSystem
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private static DependencyBlock* TakeLocked(NativeJobHandle token, bool consumeDependencies, out IntPtr handle,
-            bool requireCompleted = false)
+        private static DependencyBlock* TakeLocked(NativeJobHandle token, out IntPtr handle,
+            bool requireCompleted, out bool tokenValid)
         {
             handle = IntPtr.Zero;
+            tokenValid = false;
             if (token.Slot == IntPtr.Zero) return null;
             DependencyBlock* block;
             bool completed;
             handle = GetHandle(token);
             if (handle == IntPtr.Zero) return null;
+            tokenValid = true;
             var slot = (Slot*)token.Slot;
             completed = Volatile.Read(ref *((byte*)handle + CompletedFlagOffset)) != 0;
             if (requireCompleted && !completed) { handle = IntPtr.Zero; return null; }
@@ -219,7 +269,9 @@ namespace EntJoy.JobSystem
                 slot->Next = _free;
                 _free = slot;
             }
-            if (block != null && (!completed || !consumeDependencies || NativeJobCore.HasPendingJobExceptions))
+            // 依赖块的回收与"是否有待抛异常"无关：异常只决定是否重抛，不能决定子句柄的引用是否归还。
+            // 一旦把两者耦合，任意一个没人 Complete 的异常就会让全进程的依赖句柄永久泄漏。
+            if (block != null && !completed)
             {
                 ReturnDependencies(block);
                 block = null;
@@ -231,13 +283,17 @@ namespace EntJoy.JobSystem
         internal static void Release(NativeJobHandle token)
         {
             if (token.Slot == IntPtr.Zero) return;
-            bool consumeDependencies = !NativeJobCore.HasPendingJobExceptions;
             DependencyBlock* pending;
             IntPtr root;
             Enter();
-            try { pending = TakeLocked(token, consumeDependencies, out root); }
+            try { pending = TakeLocked(token, out root, requireCompleted: false, out _); }
             finally { Exit(); }
-            if (root != IntPtr.Zero) NativeJobCore.JobSystem_ReleaseHandle(root);
+            if (root != IntPtr.Zero)
+            {
+                // 释放前先把本批记录的异常打印出来：Release 不抛，但失败不能无声消失。
+                NativeJobCore.ReportOrphanedJobExceptions(root);
+                NativeJobCore.JobSystem_ReleaseHandle(root);
+            }
             while (pending != null)
             {
                 DependencyBlock* current = pending;
@@ -248,9 +304,10 @@ namespace EntJoy.JobSystem
                 {
                     for (int i = 0; i < current->Count; i++)
                     {
-                        DependencyBlock* child = TakeLocked(Tokens(current)[i], consumeDependencies,
-                            out IntPtr handle, requireCompleted: true);
+                        DependencyBlock* child = TakeLocked(Tokens(current)[i],
+                            out IntPtr handle, requireCompleted: true, out bool childValid);
                         if (handle != IntPtr.Zero) Handles(current)[count++] = handle;
+                        else if (childValid) _deferredChildren.Add(Tokens(current)[i]);   // 未完成：留到下次补释放
                         if (child == null) continue;
                         child->Next = pending;
                         pending = child;
@@ -260,6 +317,42 @@ namespace EntJoy.JobSystem
                 if (count != 0) NativeJobCore.JobSystem_ReleaseHandles(Handles(current), count);
                 ReturnDependencies(current);
             }
+
+            DrainDeferredChildren();
+        }
+
+        // 补释放此前未完成的子句柄：只在 completed 标志已置位时释放；句柄已失效（被 owner 释放/代次不符）的直接丢弃。
+        // 缓冲区长度必须在 gate 内取：_deferredChildren 只在 gate 内增删，gate 外取长度会按旧值分配、按新值遍历。
+        private static void DrainDeferredChildren()
+        {
+            int readyCount = 0;
+            IntPtr* readyPtr = null;
+            Enter();
+            try
+            {
+                int pending = _deferredChildren.Count;
+                if (pending != 0)
+                {
+                    IntPtr* ready = stackalloc IntPtr[pending];
+                    readyPtr = ready;
+                    int write = 0;
+                    for (int i = 0; i < _deferredChildren.Count; i++)
+                    {
+                        var token = _deferredChildren[i];
+                        var child = TakeLocked(token, out IntPtr handle, requireCompleted: true, out bool valid);
+                        if (handle == IntPtr.Zero)
+                        {
+                            if (valid) _deferredChildren[write++] = token;   // 仍未完成：留到下次
+                            continue;                                        // 句柄已失效：丢弃，不再无限累积
+                        }
+                        ready[readyCount++] = handle;
+                        if (child != null) ReturnDependencies(child);
+                    }
+                    _deferredChildren.RemoveRange(write, _deferredChildren.Count - write);
+                }
+            }
+            finally { Exit(); }
+            if (readyCount > 0) NativeJobCore.JobSystem_ReleaseHandles(readyPtr, readyCount);
         }
 
         internal static void SetAccepting(bool accepting)

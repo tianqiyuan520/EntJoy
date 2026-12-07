@@ -79,11 +79,11 @@ imgui.ini
 !/tools/JobSystemStressTest.CSharp/
 !/tools/ISPCWidthBoundaryTest/
 !/tools/MathUlpCheck/
-!/tools/AutoSIMDPerf/
 /tools/MathUlpCheck/build/
 !/tools/NativeTranspilerFixture/
 !/tools/RelationshipValidation/
 !/tools/SafetyInterceptProbe/
+!/tools/perf-guard/
 
 # Local offline NuGet package-source config (machine-specific)
 NuGet.Offline.config
@@ -99,3 +99,6 @@ NuGet.Offline.config
 # CMake 构建产物与基准运行产物
 /tests/NativeDll.Tests/AllocatorFixture/build/
 BenchmarkDotNet.Artifacts/
+
+# perf-guard 运行产物
+_metrics.tsv

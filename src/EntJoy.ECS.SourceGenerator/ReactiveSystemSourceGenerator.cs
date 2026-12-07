@@ -95,8 +95,7 @@ namespace EntJoy.ECS.SourceGenerator
 
             // 收集语义确认的 [Reactive] 特性（防同名特性误判）
             var reactiveAttrs = typeSymbol.GetAttributes()
-                .Where(a => a.AttributeClass?.Name == Config.ReactiveAttribute &&
-                            a.AttributeClass.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS)
+                .Where(a => a.AttributeClass?.ToDisplayString() == Config.ReactiveAttributeFullName)
                 .ToList();
             if (reactiveAttrs.Count == 0)
                 return null;
@@ -144,11 +143,12 @@ namespace EntJoy.ECS.SourceGenerator
             if (execute.Parameters.Length != 2 || !execute.ReturnsVoid)
                 return false;
 
-            if (!IsReadOnlySpanOf(execute.Parameters[0].Type, "Entity"))
+            if (!IsReadOnlySpanOf(execute.Parameters[0].Type, Config.EntityFullName))
                 return false;
 
             if (execute.Parameters[1].Type is not INamedTypeSymbol spanType ||
                 spanType.Name != Config.ReadOnlySpan ||
+                spanType.ContainingNamespace?.ToDisplayString() != Config.NamespaceSystem ||
                 spanType.TypeArguments.Length != 1)
                 return false;
 
@@ -160,12 +160,14 @@ namespace EntJoy.ECS.SourceGenerator
             return true;
         }
 
-        private static bool IsReadOnlySpanOf(ITypeSymbol type, string elementName)
+        // 元素类型比全名：裸名会让用户自定义的同名类型骗过形状校验，报错落在生成代码里。
+        private static bool IsReadOnlySpanOf(ITypeSymbol type, string elementFullName)
         {
             return type is INamedTypeSymbol named &&
                    named.Name == Config.ReadOnlySpan &&
+                   named.ContainingNamespace?.ToDisplayString() == Config.NamespaceSystem &&
                    named.TypeArguments.Length == 1 &&
-                   named.TypeArguments[0].Name == elementName;
+                   named.TypeArguments[0].ToDisplayString() == elementFullName;
         }
 
         /// <summary>int 事件位 → ObserverEvents 枚举表达式（支持组合，如 Added | Removed）。</summary>

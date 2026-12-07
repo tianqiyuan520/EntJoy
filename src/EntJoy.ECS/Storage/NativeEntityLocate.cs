@@ -31,7 +31,7 @@ namespace EntJoy.ECS
         public static EntityLocateB* AllocateLocate(int capacity)
         {
             if (capacity <= 0) return null;
-            var ptr = (EntityLocateB*)Marshal.AllocHGlobal(capacity * sizeof(EntityLocateB));
+            var ptr = (EntityLocateB*)Marshal.AllocHGlobal(checked(capacity * sizeof(EntityLocateB)));
             InitRange(ptr, 0, capacity);
             return ptr;
         }
@@ -40,7 +40,7 @@ namespace EntJoy.ECS
         public static EntityLocateB* GrowLocate(EntityLocateB* old, int oldCapacity, int newCapacity)
         {
             if (newCapacity <= oldCapacity) return old;
-            var ptr = (EntityLocateB*)Marshal.AllocHGlobal(newCapacity * sizeof(EntityLocateB));
+            var ptr = (EntityLocateB*)Marshal.AllocHGlobal(checked(newCapacity * sizeof(EntityLocateB)));
             if (old != null && oldCapacity > 0)
                 Buffer.MemoryCopy(old, ptr, (long)newCapacity * sizeof(EntityLocateB), (long)oldCapacity * sizeof(EntityLocateB));
             InitRange(ptr, oldCapacity, newCapacity);
@@ -52,7 +52,7 @@ namespace EntJoy.ECS
         public static int* AllocateOffsets(int[] offsets)
         {
             if (offsets == null || offsets.Length == 0) return null;
-            var ptr = (int*)Marshal.AllocHGlobal(offsets.Length * sizeof(int));
+            var ptr = (int*)Marshal.AllocHGlobal(checked(offsets.Length * sizeof(int)));
             for (int i = 0; i < offsets.Length; i++) ptr[i] = offsets[i];
             return ptr;
         }
@@ -87,6 +87,11 @@ namespace EntJoy.ECS
         public int ComponentIndex;
         /// <summary>定位表容量（实体 Id 上界）；越界 Id 一律视为不存在。</summary>
         public int Length;
+        /// <summary>本 lookup 所属 Archetype 的列数（宿主设置；0 表示不校验）。
+        /// 列下标由宿主按某个 Archetype 预解析，跨原型复用会读到 offsets 之外，设置后 Try* 会把这种用法判为不存在。</summary>
+        public int ColumnCount;
+
+        private bool ColumnInRange => ColumnCount == 0 || (uint)ComponentIndex < (uint)ColumnCount;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool InRange(int entityId) => (uint)entityId < (uint)Length && Locate != null;
@@ -107,7 +112,7 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryResolve(int entityId, out T* ptr)
         {
-            if (IsAllocated(entityId)) { ptr = UnsafeResolve(entityId); return true; }
+            if (ColumnInRange && IsAllocated(entityId)) { ptr = UnsafeResolve(entityId); return true; }
             ptr = null;
             return false;
         }
@@ -116,7 +121,7 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryResolveValidated(int entityId, int version, out T* ptr)
         {
-            if (IsAllocated(entityId))
+            if (ColumnInRange && IsAllocated(entityId))
             {
                 ref var e = ref Locate[entityId];
                 if (e.Version == version) { ptr = UnsafeResolve(entityId); return true; }
@@ -165,52 +170,4 @@ namespace EntJoy.ECS
     /// 而 EntJoy.ECS 是被引用程序集，原生内核不能调用本类或句柄实例方法。
     /// 原生 job 在体内直接内联字段运算，<c>Stride</c> 由宿主以 int 字段传入。
     /// </summary>
-    public static unsafe class NativeLookupOps
-    {
-        /// <summary>实体槽位是否已分配（越界一律 false）。</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool IsAllocated<T>(NativeComponentLookup<T> lookup, int entityId) where T : unmanaged
-            => (uint)entityId < (uint)lookup.Length && lookup.Locate != null && lookup.Locate[entityId].IsAllocated;
-
-        /// <summary>无校验解析（调用方保证实体有效）。</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static T* Resolve<T>(NativeComponentLookup<T> lookup, int entityId) where T : unmanaged
-        {
-            ref var e = ref lookup.Locate[entityId];
-            return (T*)((byte*)e.ChunkMemory + e.ChunkOffsets[lookup.ComponentIndex] + e.SlotInChunk * sizeof(T));
-        }
-
-        /// <summary>解析并校验版本。</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool TryResolveValidated<T>(NativeComponentLookup<T> lookup, int entityId, int version, out T* ptr)
-            where T : unmanaged
-        {
-            if (IsAllocated(lookup, entityId) && lookup.Locate[entityId].Version == version)
-            {
-                ptr = Resolve(lookup, entityId);
-                return true;
-            }
-            ptr = null;
-            return false;
-        }
-
-        /// <summary>位置查询：取出 chunk 基址 / 槽位 / 版本。</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool TryGetLocation(NativeEntityLookup lookup, int entityId,
-            out void* chunkMemory, out int slotInChunk, out int version)
-        {
-            if ((uint)entityId < (uint)lookup.Length && lookup.Locate != null && lookup.Locate[entityId].IsAllocated)
-            {
-                ref var e = ref lookup.Locate[entityId];
-                chunkMemory = e.ChunkMemory;
-                slotInChunk = e.SlotInChunk;
-                version = e.Version;
-                return true;
-            }
-            chunkMemory = null;
-            slotInChunk = -1;
-            version = 0;
-            return false;
-        }
-    }
 }

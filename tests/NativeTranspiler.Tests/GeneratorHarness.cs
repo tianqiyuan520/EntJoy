@@ -184,9 +184,10 @@ namespace EntJoy.ECS
 ";
 
         /// <summary>建一次"待生成的编译"（替身 + 用户代码）。</summary>
-        public static CSharpCompilation CreateCompilation(string userSource, out string projectDir, string extraSource = null)
+        public static CSharpCompilation CreateCompilation(string userSource, out string projectDir, string extraSource = null,
+            string existingProjectDir = null)
         {
-            projectDir = Path.Combine(Path.GetTempPath(), "entjoy-nt-tests", Guid.NewGuid().ToString("N"));
+            projectDir = existingProjectDir ?? Path.Combine(Path.GetTempPath(), "entjoy-nt-tests", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(projectDir);
 
             var parseOptions = new CSharpParseOptions(LanguageVersion.Latest);
@@ -212,9 +213,9 @@ namespace EntJoy.ECS
         /// <summary>调试用：暴露驱动过程的原始对象。</summary>
         public static (CSharpCompilation compilation, GeneratorDriver driver, GeneratorDriverRunResult run, string projectDir)
             RawRun(string userSource, string extraSource = null, bool autoSimdMeasured = true,
-                IReadOnlyDictionary<string, string> extraProperties = null)
+                IReadOnlyDictionary<string, string> extraProperties = null, string existingProjectDir = null)
         {
-            var compilation = CreateCompilation(userSource, out var projectDir, extraSource);
+            var compilation = CreateCompilation(userSource, out var projectDir, extraSource, existingProjectDir);
             var parseOptions = new CSharpParseOptions(LanguageVersion.Latest);
             var optionsProvider = CreateOptions(projectDir, autoSimdMeasured, extraProperties);
 
@@ -237,9 +238,9 @@ namespace EntJoy.ECS
         /// 由 NT05 的专项用例显式传 false 覆盖。
         /// </summary>
         public static EmitResult EmitFor(string userSource, string extraSource = null, bool autoSimdMeasured = true,
-            IReadOnlyDictionary<string, string> extraProperties = null)
+            IReadOnlyDictionary<string, string> extraProperties = null, string existingProjectDir = null)
         {
-            var (compilation, _, run, projectDir) = RawRun(userSource, extraSource, autoSimdMeasured, extraProperties);
+            var (compilation, _, run, projectDir) = RawRun(userSource, extraSource, autoSimdMeasured, extraProperties, existingProjectDir);
 
             var bindings = new StringBuilder();
             foreach (var tree in run.GeneratedTrees)
@@ -271,9 +272,10 @@ namespace EntJoy.ECS
         /// ⇒ 以"某段文本必须存在"为判据的测试会**假绿**，甚至被误读成"生成器静默产出空集"的缺陷。
         /// 凡是要断言**发射面存在**的用例，一律走这个方法。
         /// </summary>
-        public static EmitResult EmitForJob(string userSource, string extraSource = null, bool autoSimdMeasured = true)
+        public static EmitResult EmitForJob(string userSource, string extraSource = null, bool autoSimdMeasured = true,
+            string existingProjectDir = null)
         {
-            var result = EmitFor(userSource, extraSource, autoSimdMeasured);
+            var result = EmitFor(userSource, extraSource, autoSimdMeasured, existingProjectDir: existingProjectDir);
             if (!result.Cpp.Contains("GENERATED_API"))
                 throw new InvalidOperationException(
                     "EmitForJob：没有识别到任何 job —— 源码是否漏写 [NativeTranspile]（或属性名拼错）？" +

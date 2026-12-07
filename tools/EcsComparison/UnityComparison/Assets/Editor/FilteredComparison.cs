@@ -89,7 +89,7 @@ public static class FilteredComparison
                 var system = world.CreateSystemManaged<FilteredComparisonSystem>();
                 system.Initialize(components);
                 double[] times = ComparisonTiming.Measure(system.Update);
-                int expected = (ComparisonTiming.Warmup + ComparisonTiming.Samples * ComparisonTiming.Repetitions) * (components == 2 ? 1 : 3);
+                int expected = ComparisonTiming.LastTotalRuns * (components == 2 ? 1 : 3);
                 for (int i = 0; i < entities.Length; i++)
                 {
                     int value = em.GetComponentData<BenchA>(entities[i]).Value;

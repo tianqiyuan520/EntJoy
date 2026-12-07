@@ -24,7 +24,7 @@ public sealed class QueryForEachTests
         }
     }
 
-    private struct CountThree : IEntityQueryForEach<Position, Velocity, Extra>
+    private struct CountThree : IEntityForEach<Position, Velocity, Extra>
     {
         public int Count;
 

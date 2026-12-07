@@ -8,8 +8,24 @@ using System.Text.RegularExpressions;
 using NativeTranspiler.Analyzer.Common;
 using System;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer
 {
+    /// <summary>数据并行循环的展开结果：SIMD 主体与区间端点。</summary>
+    internal readonly struct DataParallelBody
+    {
+        internal readonly string Body;
+        internal readonly string StartText;
+        internal readonly string BoundText;
+
+        internal DataParallelBody(string body, string startText, string boundText)
+        {
+            Body = body;
+            StartText = startText;
+            BoundText = boundText;
+        }
+    }
     public static partial class CppJobGenerator
     {
 
@@ -41,24 +57,37 @@ namespace NativeTranspiler.Analyzer
         private static void EmitElementLoop(StringBuilder sb, string indexParamName, string loopEnd,
             string body, bool anyReturn)
         {
-            sb.AppendLine($"    for (int {indexParamName} = __startIndex; {indexParamName} < {loopEnd}; ++{indexParamName})");
-            sb.AppendLine("    {");
+            AppendAt(sb, 1, $"for (int {indexParamName} = __startIndex; {indexParamName} < {loopEnd}; ++{indexParamName})");
+            AppendAt(sb, 1, "{");
             if (anyReturn) sb.AppendLine("        [&]() {");
             sb.Append(CodeIndent.Shift(body, anyReturn ? 3 : 2));
             if (anyReturn) sb.AppendLine("        }();");
-            sb.AppendLine("    }");
+            AppendAt(sb, 1, "}");
         }
 
         private static void GenerateBatchFunction(INamedTypeSymbol jobStruct, SemanticModel semanticModel,
-            MethodDeclarationSyntax methodSyntax, StringBuilder sb, bool useFastMath,
-            NativeTranspiler.AutoSIMD autoSIMD, NativeTranspiler.SimdMathPrecision simdMathPrecision,
-            bool isRangeJob, List<IFieldSymbol>? boolFields = null, List<bool>? values = null)
+            MethodDeclarationSyntax methodSyntax, StringBuilder sb, NumericSettings numeric,
+            bool isRangeJob, BoolVariant? constBool = null, bool hoistedContext = false, bool emitBoolImpl = false)
         {
-            bool isVariant = boolFields != null;
-            string funcName = GetCppJobFunctionName(jobStruct, isBatch: true)
-                + (isVariant ? BoolVariants.Suffix(values!) : "");
+            bool isVariant = constBool != null;
+            string baseName = GetCppJobFunctionName(jobStruct, isBatch: true);
+            string funcName = baseName + (isVariant ? BoolVariants.Suffix(constBool!.Values) : "");
+
+            // bool 变体：函数体只发一份模板，各变体是实例化它的薄包装 ⇒ 机器码与逐份生成一致，
+            // 命名（`..._Batch_<suffix>`）与 adapter 的运行时分发都不变。
+            if (isVariant && !emitBoolImpl)
+            {
+                sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {funcName}({BatchJobParameters})");
+                sb.AppendLine("{");
+                AppendAt(sb, 1, $"__impl_{baseName}<{constBool!.TemplateArguments()}>(__job, __startIndex, __count);");
+                sb.AppendLine("}");
+                sb.AppendLine();
+                return;
+            }
+            if (isVariant && emitBoolImpl)
+                sb.AppendLine($"template<{constBool!.TemplateParamList()}>");
             string paramsStr = BatchJobParameters;
-            var zeroMaskField = !isVariant && !isRangeJob && autoSIMD == NativeTranspiler.AutoSIMD.Disabled
+            var zeroMaskField = !isVariant && !isRangeJob && numeric.AutoSimd == NativeTranspiler.AutoSIMD.Disabled
                 ? FindZeroMaskField(jobStruct, semanticModel, methodSyntax) : null;
             var stableArrays = isVariant ? null : FindStableArrayFields(jobStruct, semanticModel, methodSyntax);
             // 普通和 bool 特化批次共用签名与内联约定（宏定义在 NativeGeneratedSupport.h）。
@@ -66,10 +95,11 @@ namespace NativeTranspiler.Analyzer
                 sb.AppendLine("template<bool __ejZeroMask>");
             string linkage = zeroMaskField == null ? "GENERATED_API" : "static";
             string bodyName = zeroMaskField == null ? funcName : funcName + "_MaskImpl";
+            if (isVariant && emitBoolImpl) { bodyName = "__impl_" + baseName; linkage = "static"; }
             sb.AppendLine($"{linkage} EJ_BATCH_FORCEINLINE_PRE void CALLINGCONVENTION {bodyName}({paramsStr}) EJ_BATCH_ALWAYS_INLINE");
             sb.AppendLine("{");
             AppendLocalVariableDeclarations(jobStruct, sb, semanticModel: semanticModel, contextAbi: true,
-                zeroMaskField: zeroMaskField, stableArrays: stableArrays);
+                zeroMaskField: zeroMaskField, stableArrays: stableArrays, hoistedContext: hoistedContext);
             var indexParamName = methodSyntax.ParameterList.Parameters[0].Identifier.Text;
 
             // IJobParallelForBatch：Execute(startIndex, count) 就是一次区间调用 ⇒ 不生成 index 循环，
@@ -80,7 +110,7 @@ namespace NativeTranspiler.Analyzer
                     ? methodSyntax.ParameterList.Parameters[1].Identifier.Text
                     : null;
                 var rangeTranslator = new CppBatchStatementTranslator(semanticModel, jobStruct,
-                    indexParamName, "__startIndex", useFastMath, false,
+                    indexParamName, "__startIndex", numeric.UseFastMath,
                     countParamName, "__count");
                 sb.Append(CodeIndent.Shift(rangeTranslator.Translate(methodSyntax.Body), 1));
                 sb.AppendLine("}");
@@ -89,19 +119,19 @@ namespace NativeTranspiler.Analyzer
             }
 
             // 标量翻译结果也用于 SIMD 的回退及尾部。
-            var scalarTranslator = new CppBatchStatementTranslator(semanticModel, jobStruct, indexParamName, indexParamName, useFastMath, /* scalar body, no SIMD */ false);
+            var scalarTranslator = new CppBatchStatementTranslator(semanticModel, jobStruct, indexParamName, indexParamName, numeric.UseFastMath);
             var scalarBody = scalarTranslator.Translate(methodSyntax.Body);
 
-            if (autoSIMD == NativeTranspiler.AutoSIMD.Enabled)
+            if (numeric.AutoSimd == NativeTranspiler.AutoSIMD.Enabled)
             {
                 Dictionary<string, string>? boolFieldValues = null;
                 if (isVariant)
                 {
                     boolFieldValues = new Dictionary<string, string>();
-                    for (int i = 0; i < boolFields!.Count; i++)
-                        boolFieldValues[boolFields[i].Name] = values![i] ? "true" : "false";
+                    if (emitBoolImpl) constBool!.BindTemplateNames(boolFieldValues);
+                    else constBool!.BindText(boolFieldValues);
                 }
-                var simdGen = new OuterSimdGenerator(methodSyntax, semanticModel, indexParamName, boolFieldValues, jobStruct, simdMathPrecision);
+                var simdGen = new OuterSimdGenerator(methodSyntax, semanticModel, indexParamName, boolFieldValues, jobStruct, numeric.SimdMathPrecision);
                 var simdCode = simdGen.Generate(scalarBody);
                 sb.Append(simdCode);
                 sb.AppendLine("}");
@@ -126,10 +156,12 @@ namespace NativeTranspiler.Analyzer
                 sb.AppendLine($"GENERATED_API EJ_BATCH_FORCEINLINE_PRE void CALLINGCONVENTION {funcName}({paramsStr}) EJ_BATCH_ALWAYS_INLINE");
                 sb.AppendLine("{");
                 var maskType = NativeTranspiler.MapCSharpTypeToCpp(zeroMaskField.Type);
-                sb.AppendLine($"    if (*({maskType}*){CppIntegerSemantics.CastOperand(CppIntegerSemantics.JobAddress("__job", offset))} == 0)");
-                sb.AppendLine($"        {bodyName}<true>(__job, __startIndex, __count);");
-                sb.AppendLine("    else");
-                sb.AppendLine($"        {bodyName}<false>(__job, __startIndex, __count);");
+                // 掩码字段偏移用具名常量，与输入体里的布局常量同源。
+                AppendAt(sb, 1, $"constexpr int kOff_{zeroMaskField.Name} = {offset};");
+                AppendAt(sb, 1, $"if (*({maskType}*)((char*)__job + kOff_{zeroMaskField.Name}) == 0)");
+                AppendAt(sb, 2, $"{bodyName}<true>(__job, __startIndex, __count);");
+                AppendAt(sb, 1, "else");
+                AppendAt(sb, 2, $"{bodyName}<false>(__job, __startIndex, __count);");
                 sb.AppendLine("}");
                 sb.AppendLine();
             }
@@ -142,11 +174,9 @@ namespace NativeTranspiler.Analyzer
         private static bool TryGenerateDataParallelBody(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
             MethodDeclarationSyntax methodSyntax, ForStatementSyntax loop, string loopVar,
             NativeTranspiler.SimdMathPrecision simdMathPrecision,
-            out string body, out string startText, out string boundText)
+            out DataParallelBody result)
         {
-            body = null;
-            startText = null;
-            boundText = null;
+            result = default;
 
             var translator = new CppPointerStatementTranslator(semanticModel, jobStruct, false);
             var variableAnalyzer = new SimdVariableAnalyzer(semanticModel, jobStruct, loopVar);
@@ -155,13 +185,13 @@ namespace NativeTranspiler.Analyzer
                 indexParamName: loopVar, simdIndexVar: "v_i",
                 batchOffsetVar: "si", simdMathPrecision: simdMathPrecision, batchLoopVar: "si");
 
-            body = generator.Generate(loop.Statement);
+            string body = generator.Generate(loop.Statement);
             if (body == null) return false;
 
             // 起止表达式按参数映射翻译（值类型参数是 X_ptr，源码名在生成物里不存在）。
             if (!IntForLoop.TryAnalyze(loop, semanticModel, out var info)) return false;
-            startText = translator.CaptureExpression(info.Start);
-            boundText = translator.CaptureExpression(info.Bound);
+            result = new DataParallelBody(body, translator.CaptureExpression(info.Start),
+                translator.CaptureExpression(info.Bound));
             return true;
         }
 
@@ -191,27 +221,27 @@ namespace NativeTranspiler.Analyzer
                     // 单 lane 掩码机制在没有 index 参数的情况下只能逐元素跑，比逐元素标量还慢。
                     if (DataParallelLoop.TryGetSole(methodSyntax.Body, semanticModel,
                             out var dpLoop, out string dpVar, out _, out _)
-                        && TryGenerateDataParallelBody(semanticModel, jobStruct, methodSyntax, dpLoop, dpVar, simdMathPrecision,
-                            out string dpBody, out string dpStartText, out string dpBoundText))
+                        && TryGenerateDataParallelBody(semanticModel, jobStruct, methodSyntax, dpLoop, dpVar,
+                            simdMathPrecision, out DataParallelBody dp))
                     {
-                        sb.AppendLine("    {");
-                        sb.AppendLine($"        const int __dp_begin = {dpStartText};");
-                        sb.AppendLine($"        const int __dp_end = {dpBoundText};");
-                        sb.AppendLine("        int __simd_end = __dp_begin + ((__dp_end - __dp_begin) / g_simdWidthInt) * g_simdWidthInt;");
-                        sb.AppendLine("        if (__simd_end > __dp_begin)");
-                        sb.AppendLine("        {");
-                        sb.AppendLine("            simd_value<int> v_base = simd_value<int>::sequence(0, g_simdWidthInt);");
-                        sb.AppendLine("            for (int si = __dp_begin; si < __simd_end; si += g_simdWidthInt)");
-                        sb.AppendLine("            {");
-                        sb.AppendLine("                simd_value<int> v_i = v_base + si;");
-                        sb.Append(CodeIndent.Shift(dpBody, 4));
-                        sb.AppendLine("            }");
-                        sb.AppendLine("        }");
-                        sb.AppendLine($"        for (int {dpVar} = __simd_end; {dpVar} < __dp_end; ++{dpVar})");
-                        sb.AppendLine("        {");
+                        AppendAt(sb, 1, "{");
+                        AppendAt(sb, 2, $"const int __dp_begin = {dp.StartText};");
+                        AppendAt(sb, 2, $"const int __dp_end = {dp.BoundText};");
+                        AppendAt(sb, 2, "int __simd_end = __dp_begin + ((__dp_end - __dp_begin) / g_simdWidthInt) * g_simdWidthInt;");
+                        AppendAt(sb, 2, "if (__simd_end > __dp_begin)");
+                        AppendAt(sb, 2, "{");
+                        AppendAt(sb, 3, "simd_value<int> v_base = simd_value<int>::sequence(0, g_simdWidthInt);");
+                        AppendAt(sb, 3, "for (int si = __dp_begin; si < __simd_end; si += g_simdWidthInt)");
+                        AppendAt(sb, 3, "{");
+                        AppendAt(sb, 4, "simd_value<int> v_i = v_base + si;");
+                        sb.Append(CodeIndent.Shift(dp.Body, 4));
+                        AppendAt(sb, 3, "}");
+                        AppendAt(sb, 2, "}");
+                        AppendAt(sb, 2, $"for (int {dpVar} = __simd_end; {dpVar} < __dp_end; ++{dpVar})");
+                        AppendAt(sb, 2, "{");
                         sb.Append(CodeIndent.Shift(simpleTranslator.CaptureStatement(dpLoop.Statement), 3));
-                        sb.AppendLine("        }");
-                        sb.AppendLine("    }");
+                        AppendAt(sb, 2, "}");
+                        AppendAt(sb, 1, "}");
                         sb.AppendLine("}");
                         sb.AppendLine();
                         return;
@@ -239,35 +269,42 @@ namespace NativeTranspiler.Analyzer
             }
             else
             {
-                sb.AppendLine("    // (empty Execute body)");
+                AppendAt(sb, 1, "// (empty Execute body)");
             }
             sb.AppendLine("}");
         }
 
-        private static void GenerateChunkFunctionStandard(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath)
+        /// <summary>
+        /// chunk 入口函数的公共前导：签名、局部变量声明、查询掩码与空块早退。
+        /// 标量/SIMD/实体/实体 SIMD 四个入口必须逐字一致——以前是四处复制的同一段文本。
+        /// </summary>
+        private static void AppendChunkEntryPrologue(INamedTypeSymbol jobStruct, Compilation compilation,
+            StringBuilder sb, string chunkParams)
         {
-            bool usesSendEvent = JobUsesSendEvent(jobStruct, compilation);
-            var chunkParams = BuildChunkJobParameters(jobStruct, includeHeader: usesSendEvent);
             var singleFuncName = GetCppJobFunctionName(jobStruct);
             sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {singleFuncName}({chunkParams})");
             sb.AppendLine("{");
             AppendLocalVariableDeclarations(jobStruct, sb, compilation: compilation);
-            sb.AppendLine("    EntityMatchMask __queryMask(__chunkData->filter, __chunkData->entityCount);");
-            sb.AppendLine("    if (!__queryMask.HasMatches()) return;");
+            AppendAt(sb, 1, "EntityMatchMask __queryMask(__chunkData->filter, __chunkData->entityCount);");
+            AppendAt(sb, 1, "if (!__queryMask.HasMatches()) return;");
+        }
+        private static void GenerateChunkFunctionStandard(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath)
+        {
+            bool usesSendEvent = JobUsesSendEvent(jobStruct, compilation);
+            var chunkParams = BuildChunkJobParameters(jobStruct, includeHeader: usesSendEvent);
+            AppendChunkEntryPrologue(jobStruct, compilation, sb, chunkParams);
             var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
             if (methodSyntax?.Body != null)
             {
                 var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
-                var requiredTypes = CollectChunkNativeArrayTypes(jobStruct, compilation);
-                var sharedTypes = CollectSharedComponentTypes(jobStruct, compilation);
-                var translator = new CppChunkStatementTranslator(semanticModel, jobStruct, requiredTypes, sharedTypes, useFastMath);
+                var translator = CreateChunkTranslator(semanticModel, jobStruct, compilation, useFastMath);
                 var bodyCode = translator.Translate(methodSyntax.Body);
                 sb.Append(CodeIndent.Shift(bodyCode, 1));
             }
             else
             {
-                sb.AppendLine("    // (empty IJobChunk Execute body)");
+                AppendAt(sb, 1, "// (empty IJobChunk Execute body)");
             }
             sb.AppendLine("}");
         }
@@ -276,12 +313,7 @@ namespace NativeTranspiler.Analyzer
         private static void GenerateEntityFunctionStandard(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath)
         {
             var chunkParams = BuildChunkJobParameters(jobStruct, includeTypeIds: false);
-            var singleFuncName = GetCppJobFunctionName(jobStruct);
-            sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {singleFuncName}({chunkParams})");
-            sb.AppendLine("{");
-            AppendLocalVariableDeclarations(jobStruct, sb, compilation: compilation);
-            sb.AppendLine("    EntityMatchMask __queryMask(__chunkData->filter, __chunkData->entityCount);");
-            sb.AppendLine("    if (!__queryMask.HasMatches()) return;");
+            AppendChunkEntryPrologue(jobStruct, compilation, sb, chunkParams);
 
             var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
@@ -290,8 +322,7 @@ namespace NativeTranspiler.Analyzer
                 var param = executeMethod.Parameters[i];
                 var cppType = NativeTranspiler.MapCSharpTypeToCpp(param.Type);
                 if (NativeTranspileValidator.IsRelationComponentType(param.Type)) cppType = "const " + cppType;
-                sb.AppendLine($"    auto* __entity_param_{i}_ptr = reinterpret_cast<{cppType}*>(__chunkData->componentArrays[{i}]);");
-                sb.AppendLine($"    (void)((intptr_t)__entity_param_{i}_ptr % 64 == 0);");
+                AppendAt(sb, 1, $"auto* __entity_param_{i}_ptr = reinterpret_cast<{cppType}*>(__chunkData->componentArrays[{i}]);");
             }
 
             // Pre-translate scalar body
@@ -310,28 +341,28 @@ namespace NativeTranspiler.Analyzer
                 scalarBody = ReturnStatementRewriter.Rewrite(scalarBody, methodSyntax?.Body, "break;");
 
             // Generate per-lane SIMD wrapper + remainder loop
-            sb.AppendLine("    int __entity_count = __chunkData->entityCount;");
-            sb.AppendLine("    int __simd_end = (__entity_count / NSIMD_WIDTH) * NSIMD_WIDTH;");
-            sb.AppendLine("    if (__simd_end > 0)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        for (int si = 0; si < __simd_end; si += NSIMD_WIDTH)");
-            sb.AppendLine("        {");
-            sb.AppendLine("            for (int lane = 0; lane < NSIMD_WIDTH; lane++)");
-            sb.AppendLine("            {");
-            sb.AppendLine("                int __entity_index = si + lane;");
+            AppendAt(sb, 1, "int __entity_count = __chunkData->entityCount;");
+            AppendAt(sb, 1, "int __simd_end = (__entity_count / NSIMD_WIDTH) * NSIMD_WIDTH;");
+            AppendAt(sb, 1, "if (__simd_end > 0)");
+            AppendAt(sb, 1, "{");
+            AppendAt(sb, 2, "for (int si = 0; si < __simd_end; si += NSIMD_WIDTH)");
+            AppendAt(sb, 2, "{");
+            AppendAt(sb, 3, "for (int lane = 0; lane < NSIMD_WIDTH; lane++)");
+            AppendAt(sb, 3, "{");
+            AppendAt(sb, 4, "int __entity_index = si + lane;");
             foreach (var param in executeMethod.Parameters.Select((p, i) => (p, i)))
             {
                 AppendEntityParameterLocal(sb, param.p, param.i, "                ");
             }
             if (hasReturn)
             {
-                sb.AppendLine("                do {");
+                AppendAt(sb, 4, "do {");
                 foreach (var line in scalarBody.Split(new[] { "\r\n", "\n" }, System.StringSplitOptions.None))
                 {
                     if (line.Length == 0) continue;
                     sb.Append("                    ").AppendLine(line);
                 }
-                sb.AppendLine("                } while(false);");
+                AppendAt(sb, 4, "} while(false);");
             }
             else
             {
@@ -341,26 +372,26 @@ namespace NativeTranspiler.Analyzer
                     sb.Append("                ").AppendLine(line);
                 }
             }
-            sb.AppendLine("            }");
-            sb.AppendLine("        }");
-            sb.AppendLine("    }");
+            AppendAt(sb, 3, "}");
+            AppendAt(sb, 2, "}");
+            AppendAt(sb, 1, "}");
 
             // Remainder scalar loop
-            sb.AppendLine("    for (int __entity_index = __simd_end; __entity_index < __entity_count; ++__entity_index)");
-            sb.AppendLine("    {");
+            AppendAt(sb, 1, "for (int __entity_index = __simd_end; __entity_index < __entity_count; ++__entity_index)");
+            AppendAt(sb, 1, "{");
             foreach (var param in executeMethod.Parameters.Select((p, i) => (p, i)))
             {
                 AppendEntityParameterLocal(sb, param.p, param.i, "        ");
             }
             if (hasReturn)
             {
-                sb.AppendLine("        do {");
+                AppendAt(sb, 2, "do {");
                 foreach (var line in scalarBody.Split(new[] { "\r\n", "\n" }, System.StringSplitOptions.None))
                 {
                     if (line.Length == 0) continue;
                     sb.Append("            ").AppendLine(line);
                 }
-                sb.AppendLine("        } while(false);");
+                AppendAt(sb, 2, "} while(false);");
             }
             else
             {
@@ -370,7 +401,7 @@ namespace NativeTranspiler.Analyzer
                     sb.Append("        ").AppendLine(line);
                 }
             }
-            sb.AppendLine("    }");
+            AppendAt(sb, 1, "}");
             sb.AppendLine("}");
         }
 
@@ -383,12 +414,7 @@ namespace NativeTranspiler.Analyzer
         private static void GenerateEntityChunkFunctionStandard(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath)
         {
             var chunkParams = BuildChunkJobParameters(jobStruct, includeTypeIds: false);
-            var singleFuncName = GetCppJobFunctionName(jobStruct);
-            sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {singleFuncName}({chunkParams})");
-            sb.AppendLine("{");
-            AppendLocalVariableDeclarations(jobStruct, sb, compilation: compilation);
-            sb.AppendLine("    EntityMatchMask __queryMask(__chunkData->filter, __chunkData->entityCount);");
-            sb.AppendLine("    if (!__queryMask.HasMatches()) return;");
+            AppendChunkEntryPrologue(jobStruct, compilation, sb, chunkParams);
 
             var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
@@ -401,8 +427,7 @@ namespace NativeTranspiler.Analyzer
                 if (NativeTranspiler.IsEntityType(param.Type)) continue;
                 var cppType = NativeTranspiler.MapCSharpTypeToCpp(param.Type);
                 string constPrefix = param.RefKind == RefKind.In || NativeTranspileValidator.IsRelationComponentType(param.Type) ? "const " : "";
-                sb.AppendLine($"    {constPrefix}auto* __entity_param_{i}_ptr = reinterpret_cast<{constPrefix}{cppType}*>(__chunkData->componentArrays[{compIdx}]);");
-                sb.AppendLine($"    (void)((intptr_t)__entity_param_{i}_ptr % 64 == 0);");
+                AppendAt(sb, 1, $"{constPrefix}auto* __entity_param_{i}_ptr = reinterpret_cast<{constPrefix}{cppType}*>(__chunkData->componentArrays[{compIdx}]);");
                 compIdx++;
             }
 
@@ -427,48 +452,83 @@ namespace NativeTranspiler.Analyzer
             // 局部结构体让生成的批函数自包含，不依赖该框架类型是否被别的 job 带进 userStructs。
             bool hasEntityParam = executeMethod.Parameters.Any(p => NativeTranspiler.IsEntityType(p.Type));
             if (hasEntityParam)
-                sb.AppendLine("    struct __EntJoyEntity { int Id; int Version; };");
+                AppendAt(sb, 1, "struct __EntJoyEntity { int Id; int Version; };");
 
             // 实体循环
             sb.AppendLine();
-            sb.AppendLine("    int __entity_count = __chunkData->entityCount;");
-            void AppendLoop(bool filtered)
+            AppendAt(sb, 1, "int __entity_count = __chunkData->entityCount;");
+            void AppendBody(int indentLevel, int bodySpaces)
             {
-                sb.AppendLine("        for (int __entity_index = 0; __entity_index < __entity_count; ++__entity_index)");
-                sb.AppendLine("        {");
-                if (filtered)
-                    sb.AppendLine("            if (!__queryMask.IsEnabled(__entity_index)) continue;");
+                string pad = new string(' ', bodySpaces);
                 foreach (var (p, i) in executeMethod.Parameters.Select((p, i) => (p, i)))
                 {
                     if (NativeTranspiler.IsEntityType(p.Type))
                     {
-                        sb.AppendLine($"            __EntJoyEntity {p.Name} = ((__EntJoyEntity*)__chunkData->entityArray)[__entity_index];");
+                        AppendAt(sb, indentLevel, $"__EntJoyEntity {p.Name} = ((__EntJoyEntity*)__chunkData->entityArray)[__entity_index];");
                         continue;
                     }
-                    AppendEntityParameterLocal(sb, p, i, "            ");
+                    AppendEntityParameterLocal(sb, p, i, pad);
                 }
 
                 if (hasReturn)
-                    sb.AppendLine("            do {");
+                    AppendAt(sb, indentLevel, "do {");
                 foreach (var line in scalarBody.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None))
                 {
                     string trimmed = line.TrimEnd();
                     if (trimmed.Length == 0) continue;
-                    sb.Append(hasReturn ? "                " : "            ").AppendLine(trimmed);
+                    sb.Append(hasReturn ? pad + "    " : pad).AppendLine(trimmed);
                 }
                 if (hasReturn)
-                    sb.AppendLine("            } while(false);");
-                sb.AppendLine("        }");
+                    AppendAt(sb, indentLevel, "} while(false);");
             }
 
-            sb.AppendLine("    if (__queryMask.Length == 0)");
-            sb.AppendLine("    {");
-            AppendLoop(filtered: false);
-            sb.AppendLine("    }");
-            sb.AppendLine("    else");
-            sb.AppendLine("    {");
-            AppendLoop(filtered: true);
-            sb.AppendLine("    }");
+            void AppendPlainLoop()
+            {
+                AppendAt(sb, 2, "for (int __entity_index = 0; __entity_index < __entity_count; ++__entity_index)");
+                AppendAt(sb, 2, "{");
+                AppendBody(3, 12);
+                AppendAt(sb, 2, "}");
+            }
+
+            // 混合块按 64 实体一组处理：整组全启用走无分支循环，整组全禁用直接跳过，
+            // 只有组内真的混合时才逐实体判掩码。
+            void AppendFilteredLoop()
+            {
+                AppendAt(sb, 2, "int __mask_words = (__entity_count + 63) >> 6;");
+                AppendAt(sb, 2, "for (int __mask_word = 0; __mask_word < __mask_words; ++__mask_word)");
+                AppendAt(sb, 2, "{");
+                AppendAt(sb, 3, "int __word_base = __mask_word << 6;");
+                AppendAt(sb, 3, "int __word_end = __word_base + 64;");
+                AppendAt(sb, 3, "if (__word_end > __entity_count) __word_end = __entity_count;");
+                AppendAt(sb, 3, "uint64_t __word_bits = __queryMask.Word(__mask_word);");
+                AppendAt(sb, 3, "if (__word_bits == 0) continue;");
+                AppendAt(sb, 3, "if (__word_bits == ~uint64_t(0))");
+                AppendAt(sb, 3, "{");
+                AppendAt(sb, 4, "for (int __entity_index = __word_base; __entity_index < __word_end; ++__entity_index)");
+                AppendAt(sb, 4, "{");
+                AppendBody(5, 20);
+                AppendAt(sb, 4, "}");
+                AppendAt(sb, 3, "}");
+                AppendAt(sb, 3, "else");
+                AppendAt(sb, 3, "{");
+                AppendAt(sb, 4, "while (__word_bits != 0)");
+                AppendAt(sb, 4, "{");
+                AppendAt(sb, 5, "int __entity_index = __word_base + EntityMatchMask::LowestBit(__word_bits);");
+                AppendAt(sb, 5, "__word_bits &= __word_bits - 1;");
+                AppendBody(5, 20);
+                AppendAt(sb, 4, "}");
+                AppendAt(sb, 3, "}");
+                AppendAt(sb, 2, "}");
+            }
+
+            AppendAt(sb, 1, "if (__queryMask.Length == 0 || __queryMask.AllEnabled())");
+            AppendAt(sb, 1, "{");
+            AppendPlainLoop();
+            AppendAt(sb, 1, "}");
+            AppendAt(sb, 1, "else");
+            AppendAt(sb, 1, "{");
+            AppendFilteredLoop();
+            AppendAt(sb, 1, "}");
             sb.AppendLine("}");
             sb.AppendLine();
         }

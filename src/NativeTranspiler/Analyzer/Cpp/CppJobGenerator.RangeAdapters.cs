@@ -6,6 +6,8 @@ using System.Text;
 using NativeTranspiler.Analyzer.Common;
 using System;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer
 {
     public static partial class CppJobGenerator
@@ -15,7 +17,7 @@ namespace NativeTranspiler.Analyzer
         private static void AppendRangeAdapter(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb)
         {
             var baseFuncName = GetCppJobFunctionName(jobStruct);
-            var adapterFuncName = baseFuncName + "_Adapter";
+            var adapterFuncName = GetAdapterFunctionName(jobStruct);
             var boolFields = GetBoolConditionalFields(jobStruct, compilation);
 
             // 生成适配函数
@@ -37,7 +39,8 @@ namespace NativeTranspiler.Analyzer
                 {
                     int boolOffset = GetBoolFieldOffset(jobStruct, bf.Name);
                     string varName = $"__{bf.Name}";
-                    sb.AppendLine($"    bool {varName} = *(bool*)((char*)context + {boolOffset});");
+                    AppendAt(sb, 1, $"constexpr int kOff_{bf.Name} = {boolOffset};");
+                    AppendAt(sb, 1, $"bool {varName} = *(bool*)((char*)context + kOff_{bf.Name});");
                     boolValues.Add(varName);
                 }
                 sb.AppendLine();
@@ -52,28 +55,25 @@ namespace NativeTranspiler.Analyzer
                     string condition = string.Join(" && ", boolValues.Select((v, i) => values[i] ? v : $"!{v}"));
 
                     if (mask == 0)
-                        sb.AppendLine($"    if ({condition})");
+                        AppendAt(sb, 1, $"if ({condition})");
                     else if (mask == totalVariants - 1)
-                        sb.AppendLine("    else");
+                        AppendAt(sb, 1, "else");
                     else
-                        sb.AppendLine($"    else if ({condition})");
+                        AppendAt(sb, 1, $"else if ({condition})");
 
-                    sb.AppendLine($"        {batchFuncName}{suffix}({string.Join(", ", callArgs)});");
+                    AppendAt(sb, 2, $"{batchFuncName}{suffix}({string.Join(", ", callArgs)});");
                 }
             }
             else
             {
-                sb.AppendLine($"    {batchFuncName}({string.Join(", ", callArgs)});");
+                AppendAt(sb, 1, $"{batchFuncName}({string.Join(", ", callArgs)});");
             }
 
             sb.AppendLine("}");
             sb.AppendLine();
 
             // 生成 Get_XXX_AdapterPtr 导出函数
-            sb.AppendLine($"GENERATED_API void* CALLINGCONVENTION Get_{adapterFuncName}Ptr()");
-            sb.AppendLine("{");
-            sb.AppendLine($"    return (void*){adapterFuncName};");
-            sb.AppendLine("}");
+            AppendAdapterPtrExport(sb, adapterFuncName);
 
             // IJobFor's index entry executes one element through the same
             // context ABI and variant selection as its batch adapter.
@@ -82,12 +82,12 @@ namespace NativeTranspiler.Analyzer
                 string indexAdapterFuncName = GetIndexAdapterFunctionName(jobStruct);
                 sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {indexAdapterFuncName}(void* context, int __index)");
                 sb.AppendLine("{");
-                sb.AppendLine($"    {adapterFuncName}(context, __index, 1);");
+                AppendAt(sb, 1, $"{adapterFuncName}(context, __index, 1);");
                 sb.AppendLine("}");
                 sb.AppendLine();
                 sb.AppendLine($"GENERATED_API void* CALLINGCONVENTION Get_{indexAdapterFuncName}Ptr()");
                 sb.AppendLine("{");
-                sb.AppendLine($"    return (void*){indexAdapterFuncName};");
+                AppendAt(sb, 1, $"return (void*){indexAdapterFuncName};");
                 sb.AppendLine("}");
             }
         }
@@ -96,7 +96,7 @@ namespace NativeTranspiler.Analyzer
             StringBuilder sb, List<string> discoveredEventTypes)
         {
             var baseFuncName = GetCppJobFunctionName(jobStruct);
-            var adapterFuncName = baseFuncName + "_Adapter";
+            var adapterFuncName = GetAdapterFunctionName(jobStruct);
             // IJob（非 ParallelFor）：适配函数签名匹配 JobFunc(void* context)
             // 同样生成适配函数
             sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {adapterFuncName}(void* context)");
@@ -105,28 +105,32 @@ namespace NativeTranspiler.Analyzer
             var fieldReads = new StringBuilder();
             var callArgs = new List<string>();
 
-            foreach (var slot in BuildFieldLayout(jobStruct))
+            var slots = BuildFieldLayout(jobStruct);
+            string ctxType = "__Ctx_" + SymbolHelper.Sanitize(jobStruct.Name);
+            var structText = new StringBuilder();
+            AppendContextStruct(ctxType, slots, structText);
+            sb.Append(structText);
+            fieldReads.AppendLine($"    auto* __ctx = reinterpret_cast<{ctxType}*>(context);");
+            foreach (var slot in slots)
             {
                 string name = slot.Field.Name;
-                string address = CppIntegerSemantics.CastOperand(
-                    CppIntegerSemantics.JobAddress("context", slot.Offset));
                 switch (slot.Kind)
                 {
                     case FieldKind.NativeList:
-                        fieldReads.AppendLine($"    auto* {name}_listData = *(EntJoy::Collections::UnsafeList<{slot.ElementType}>**){address};");
+                        fieldReads.AppendLine($"    auto* {name}_listData = __ctx->{name};");
                         callArgs.Add($"{name}_listData");
                         break;
                     case FieldKind.Container:
-                        fieldReads.AppendLine($"    auto* {name}_ptr = *({slot.ElementType}**){address};");
-                        fieldReads.AppendLine($"    int& {name}_length = *(int*){CppIntegerSemantics.CastOperand(CppIntegerSemantics.JobAddress("context", slot.LengthOffset))};");
+                        fieldReads.AppendLine($"    auto* {name}_ptr = __ctx->{name};");
+                        fieldReads.AppendLine($"    int& {name}_length = __ctx->{name}_length;");
                         callArgs.Add($"{name}_ptr, {name}_length");
                         break;
                     case FieldKind.Pointer:
-                        fieldReads.AppendLine($"    auto* {name}_ptr = *({slot.CppType}*){address};");
+                        fieldReads.AppendLine($"    auto* {name}_ptr = __ctx->{name};");
                         callArgs.Add($"{name}_ptr");
                         break;
                     default:
-                        fieldReads.AppendLine($"    auto* {name}_ptr = ({slot.CppType}*){address};");
+                        fieldReads.AppendLine($"    auto* {name}_ptr = &__ctx->{name};");
                         callArgs.Add($"{name}_ptr");
                         break;
                 }
@@ -136,15 +140,12 @@ namespace NativeTranspiler.Analyzer
             sb.AppendLine();
 
             string singleFuncName = GetCppJobFunctionName(jobStruct);
-            sb.AppendLine($"    {singleFuncName}({string.Join(", ", callArgs)});");
+            AppendAt(sb, 1, $"{singleFuncName}({string.Join(", ", callArgs)});");
             sb.AppendLine("}");
             sb.AppendLine();
 
             // 生成 Get_XXX_AdapterPtr 导出函数
-            sb.AppendLine($"GENERATED_API void* CALLINGCONVENTION Get_{adapterFuncName}Ptr()");
-            sb.AppendLine("{");
-            sb.AppendLine($"    return (void*){adapterFuncName};");
-            sb.AppendLine("}");
+            AppendAdapterPtrExport(sb, adapterFuncName);
 
             // SendEvent: 事件类型查询导出函数
             if (discoveredEventTypes.Count > 0)
@@ -153,7 +154,7 @@ namespace NativeTranspiler.Analyzer
                 sb.AppendLine($"// Event Buffer metadata ({discoveredEventTypes.Count} types)");
                 sb.AppendLine($"GENERATED_API int CALLINGCONVENTION Get_{baseFuncName}_EventBufferCount()");
                 sb.AppendLine("{");
-                sb.AppendLine($"    return {discoveredEventTypes.Count};");
+                AppendAt(sb, 1, $"return {discoveredEventTypes.Count};");
                 sb.AppendLine("}");
                 sb.AppendLine();
                 sb.AppendLine($"GENERATED_API int CALLINGCONVENTION Get_{baseFuncName}_EventBufferElementSize(int index)");
@@ -162,9 +163,9 @@ namespace NativeTranspiler.Analyzer
                 {
                     string cppType = NativeTranspiler.MapCSharpTypeToCpp(
                         compilation.GetTypeByMetadataName(discoveredEventTypes[ei]));
-                    sb.AppendLine($"    if (index == {ei}) return sizeof({cppType});");
+                    AppendAt(sb, 1, $"if (index == {ei}) return sizeof({cppType});");
                 }
-                sb.AppendLine("    return 0;");
+                AppendAt(sb, 1, "return 0;");
                 sb.AppendLine("}");
             }
         }

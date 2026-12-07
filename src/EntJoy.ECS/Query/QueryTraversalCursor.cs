@@ -57,7 +57,7 @@ namespace EntJoy.ECS
             internal readonly int[] Offsets;
             internal readonly int[] EnabledColumns;
             internal readonly int RelationshipOffset;
-            internal ArchetypeColumns(Archetype archetype, ComponentType[] columns, QueryBuilder filter)
+            internal ArchetypeColumns(Archetype archetype, ComponentType[] columns, QueryBuilder filter, bool hasListRelationshipFilter)
             {
                 Archetype = archetype;
                 Offsets = new int[columns.Length];
@@ -66,8 +66,7 @@ namespace EntJoy.ECS
                 for (int i = 0; i < enabled.Length; i++)
                     EnabledColumns[i] = archetype.GetComponentTypeIndex(enabled[i]);
 
-                bool listRelation = filter.HasRelationshipFilter && filter.RelationshipFilterType.IsMultiRelation
-                    && filter.RelationshipFilterType.MultiRelationMaxSlots == 0;
+                bool listRelation = hasListRelationshipFilter;
                 for (int i = 0; i < columns.Length; i++)
                 {
                     int column = listRelation && columns[i].Id == filter.RelationshipFilterType.Id
@@ -98,6 +97,10 @@ namespace EntJoy.ECS
             PublishSnapshot();
         }
 
+        /// <summary>本 plan 仍然对这套列有效：列数组一致且期间没有结构变更。命中即可免锁复用。</summary>
+        internal bool Matches(ComponentType[] columns)
+            => ReferenceEquals(_columns, columns) && _storageState.IsCurrent;
+
         // 原型集合变了才重建列偏移表；单次结构变更不影响列布局。
         private void EnsureArchetypeColumns()
         {
@@ -105,7 +108,7 @@ namespace EntJoy.ECS
             var matches = Query.MatchingArchetypes;
             var archetypes = new ArchetypeColumns[matches.Count];
             for (int i = 0; i < matches.Count; i++)
-                archetypes[i] = new ArchetypeColumns(matches[i], _columns, Filter);
+                archetypes[i] = new ArchetypeColumns(matches[i], _columns, Filter, HasListRelationshipFilter);
             _archetypes = archetypes;
             _archetypeVersion = Manager.ArchetypeSetVersion;
         }
@@ -174,6 +177,8 @@ namespace EntJoy.ECS
         private readonly bool _hasChunkFilter;
         private readonly bool _hasSharedFilter;
         private readonly bool _hasChangedFilter;
+        private readonly bool _requiresChanged;
+        private readonly ComponentType[] _changedColumns;
         private int _chunkIndex;
         private int _baseIndex;
         private int _slot;
@@ -185,8 +190,16 @@ namespace EntJoy.ECS
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public QueryTraversalCursor(EntityManager manager, QueryBuilder builder, ComponentType[] columns)
+            : this(manager.GetArchetypeQuery(builder), builder, columns)
         {
-            _plan = manager.GetArchetypeQuery(builder).GetTraversalPlan(columns);
+        }
+
+        /// <summary>已解析查询的版本：跳过每调用一次的查询解析（QueryKey + 缓存锁 + 字典）。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public QueryTraversalCursor(EntityQuery query, QueryBuilder builder, ComponentType[] columns)
+        {
+            var manager = query.EntityManager;
+            _plan = query.GetTraversalPlan(columns);
             // 游标固定迭代构造时的快照：之后别的线程刷新 plan 不会改变本次遍历看到的数据。
             _snapshot = _plan.Snapshot;
             _sharedValue = builder.SharedFilterValue;
@@ -194,7 +207,9 @@ namespace EntJoy.ECS
             _relationshipTargetAlive = !builder.HasRelationshipFilter || manager.IsRelationshipTargetAlive(_target);
             _requiresEntityFiltering = builder.HasRelationshipFilter || builder.AllEnabled is { Length: > 0 };
             _hasSharedFilter = builder.HasSharedFilter;
-            _hasChangedFilter = builder.ChangedComponents != null && builder.ChangedComponents.Length > 0;
+            _requiresChanged = builder.RequiresChanged;
+            _changedColumns = builder.ChangedColumns;
+            _hasChangedFilter = _requiresChanged || _changedColumns is { Length: > 0 };
             _hasChunkFilter = _hasSharedFilter || _hasChangedFilter;
             _chunkIndex = -1;
             _baseIndex = 0;
@@ -212,6 +227,8 @@ namespace EntJoy.ECS
             get => _count != 0;
         }
         public readonly int Slot => _slot;
+        // 当前块在快照中的下标；同一块内的多段命中据此复用块级信息。
+        public readonly int ChunkIndex => _chunkIndex;
         public readonly int RangeEnd
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -229,15 +246,26 @@ namespace EntJoy.ECS
             }
         }
 
-        /// <summary>按快照下标取 Chunk；调用方保证 index 在快照的有效块数内。</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal readonly ref readonly Chunk ChunkAt(int index) => ref _snapshot.Chunks[index];
-
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public readonly nint ComponentBase(int column)
         {
             if (!HasChunk) return 0;
             return _snapshot.ComponentBases[_baseIndex + column];
+        }
+
+        // 变更过滤的唯一判定：有列级过滤时看列掩码，否则退回实体掩码。
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool MatchesChangedFilter(Chunk chunk)
+        {
+            var columns = _changedColumns;
+            if (columns is { Length: > 0 })
+            {
+                for (int i = 0; i < columns.Length; i++)
+                    if (chunk.Archetype.TryGetComponentTypeIndex(columns[i], out int column) && chunk.HasColumnChanged(column))
+                        return true;
+                return false;
+            }
+            return !_requiresChanged || chunk.HasAnyEntityChanged();
         }
 
         /// <summary>推进到游标保存的下一段可用范围。</summary>
@@ -264,7 +292,7 @@ namespace EntJoy.ECS
             {
                 if (_hasChunkFilter &&
                     ((_hasSharedFilter && !_plan.Query.MatchesSharedValue(chunk, _sharedValue)) ||
-                     (_hasChangedFilter && !chunk.HasAnyEntityChanged())))
+                     (_hasChangedFilter && !MatchesChangedFilter(chunk))))
                     continue;
                 return true;
             }

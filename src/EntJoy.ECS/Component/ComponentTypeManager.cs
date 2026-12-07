@@ -268,6 +268,18 @@ namespace EntJoy.ECS
             int expected = slots == 0 ? sizeof(RelationSlot) : checked(slots * sizeof(RelationSlot));
             if (ManagedValueLayout.SizeOf(type) != expected)
                 throw new InvalidOperationException($"Relation '{type.FullName}' requires exactly {expected} bytes for its slots.");
+            // 槽位按数组访问（`((RelationSlot*)value)[i]`）：Target 必须是第一个字段。
+            // 注入的 SlotN 在独立 partial 里，字段顺序由编译器决定（CS0282），
+            // 若用户把 Target 写在槽位之后，这里明确报出"Target 不在 0 偏移"，而不是含糊的槽位错位。
+            if (slots > 0)
+            {
+                var targetField = type.GetField("Target", System.Reflection.BindingFlags.Instance
+                    | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                if (targetField?.FieldType != typeof(RelationSlot)
+                    || Marshal.OffsetOf(type, "Target").ToInt64() != 0)
+                    throw new InvalidOperationException(
+                        $"Relation '{type.FullName}' requires its 'Target' RelationSlot field to be the first field (offset 0).");
+            }
             for (int i = 1; i < slots; i++)
             {
                 string name = $"Slot{i}";

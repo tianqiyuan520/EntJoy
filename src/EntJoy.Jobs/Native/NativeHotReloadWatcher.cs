@@ -20,7 +20,6 @@ namespace EntJoy.JobSystem
         private volatile bool _stop;
 
         private string _lastSeenSha = "";
-        private long _lastSeenTicks;
         private string _pendingPath;        // 已 copy 好、等待宿主在安全点处理的新文件
         private int _processed;
 
@@ -46,7 +45,6 @@ namespace EntJoy.JobSystem
                 // 只取基线指纹（返回值 = 最新文件路径，这里不需要）
                 FindNewest(out string sha, out long ticks);
                 _lastSeenSha = sha;
-                _lastSeenTicks = ticks;
             }
             catch { /* 目录还没东西：下一轮自然会检测到 */ }
 
@@ -112,7 +110,6 @@ namespace EntJoy.JobSystem
                             Console.Error.WriteLine($"[HOTRELOAD] auto-detected {Path.GetFileName(newest)} sha={sha.Substring(0, 8)} -> {Path.GetFileName(copyTo)}");
                         }
                         _lastSeenSha = sha;
-                        _lastSeenTicks = ticks;
                     }
                 }
                 catch (Exception ex)

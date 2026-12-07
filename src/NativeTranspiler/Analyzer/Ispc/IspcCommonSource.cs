@@ -13,7 +13,9 @@ struct float2 { float x; float y; };
 struct int2   { int x; int y; };
 struct uint2  { unsigned int x; unsigned int y; };
 
-// EventBuffer POD（SendEvent 生成的 ISPC 代码依赖） 
+// EventBuffer POD（SendEvent 生成的 ISPC 代码依赖）
+// 布局必须与 C++ NativeGeneratedSupport.h 的 __EntJoyEventBuffer 及 C# EventBuffer 一致：
+// data@0、count@8、capacity@16、elementSize@20，总长 24。C++ 侧有 static_assert 兜底，此处靠这份约定。
 // 注意：ISPC 中 uniform void* 非法（void 不能带 uniform 限定），data 用 uniform int*（uniform→uniform cast 合法，
 // 且 varying→uniform 指针 cast 被禁止，裸 void* 是 varying 指针无法 cast 到 uniform T*）。
 // count 保持 uniform int*（atomic 需要 uniform 指针）。

@@ -19,7 +19,7 @@ public unsafe struct TranslationJob : " + kind + @" {
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
         return File.ReadAllText(Path.Combine(result.OutputDir,
-            "SharpNative_Job__global_namespace__TranslationJob_Execute_Batch.ispc"));
+            "SharpNative_Job_g_TranslationJob_Execute_Batch.ispc"));
     }
 
     [Theory]
@@ -151,111 +151,7 @@ public static class ParFuncs {
     }
 
     [Fact]
-    public void EntityScalarFieldsFlattenToSlots()
-    {
-        // 组件是多个同类型标量字段、每个字段一条同构语句时，也应摊平成「一 lane 一分量」。
-        var result = GeneratorHarness.EmitFor(@"
-using NativeTranspiler; using EntJoy.ECS; using EntJoy.JobSystem; using EntJoy.Collections;
-public struct FlatL2 { public float X; public float Y; }
-[NativeTranspile(Target=BackendTarget.Ispc)]
-public struct FlatEntityJob : IJobEntity {
-    public void Execute(ref FlatL2 p, in FlatL2 q) {
-        p.X = p.X + q.X * 2.0f;
-        p.Y = p.Y + q.Y * 2.0f;
-    }
-}");
-        var source = ReadGenerated(result, "FlatEntityJob_Execute.ispc");
-        Assert.Contains("__slots = 2", source);
-        Assert.Contains("((float*)p_ptr)[__flat] = ((float*)p_ptr)[__flat] + ((float*)q_ptr)[__flat] * 2.0f;", source);
-    }
-
-    [Fact]
-    public void EntityScalarFieldsWithDifferentConstantsFlattenWithSelect()
-    {
-        // 只有常量不同也摊平：常量变成按 __flat % __slots 取出的 varying 值。
-        var result = GeneratorHarness.EmitFor(@"
-using NativeTranspiler; using EntJoy.ECS; using EntJoy.JobSystem; using EntJoy.Collections;
-public struct FlatL3 { public float X; public float Y; }
-[NativeTranspile(Target=BackendTarget.Ispc)]
-public struct FlatEntityJob2 : IJobEntity {
-    public void Execute(ref FlatL3 p, in FlatL3 q) {
-        p.X = p.X + q.X * 5.0f;
-        p.Y = p.Y + q.Y * 3.0f;
-    }
-}");
-        var source = ReadGenerated(result, "FlatEntityJob2_Execute.ispc");
-        Assert.Contains("__slots = 2", source);
-        Assert.Contains("__flat % __slots == 0 ? 5.0f : 3.0f", source);
-    }
-
-    [Fact]
-    public void EntityScalarFieldsWithSameShapeFlatten()
-    {
-        var result = GeneratorHarness.EmitFor(@"
-using NativeTranspiler; using EntJoy.ECS; using EntJoy.JobSystem; using EntJoy.Collections;
-public struct FlatL4 { public float X; public float Y; public float Z; }
-[NativeTranspile(Target=BackendTarget.Ispc)]
-public struct FlatEntityJob3 : IJobEntity {
-    public void Execute(ref FlatL4 p, in FlatL4 q) {
-        p.X = p.X * 2.0f + q.X;
-        p.Y = p.Y * 2.0f + q.Y;
-        p.Z = p.Z * 2.0f + q.Z;
-    }
-}");
-        var source = ReadGenerated(result, "FlatEntityJob3_Execute.ispc");
-        Assert.Contains("__slots = 3", source);
-    }
-
-    [Fact]
-    public void ChunkComponentMemberAccessKeepsWholeStructLoop()
-    {
-        // 摊平后一个 slot 是标量，`.Value.x` 拿不到分量：整条循环保持按结构体处理。
-        var result = GeneratorHarness.EmitFor(@"
-using NativeTranspiler; using EntJoy.ECS; using EntJoy.JobSystem; using EntJoy.Collections; using EntJoy.Mathematics;
-public struct V2 { public float2 Value; }
-[NativeTranspile(Target=BackendTarget.Ispc)]
-public struct MemberJob : IJobChunk {
-    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask) {
-        NativeArray<V2> ps = chunk.GetComponentDataNativeArray<V2>();
-        for (int index = 0; index < ps.Length; index++) {
-            V2 t = ps[index];
-            float x = t.Value.x;
-            t.Value.y = x + 1.0f;
-            ps[index] = t;
-        }
-    }
-}");
-        var source = ReadGenerated(result, "MemberJob_Execute.ispc");
-        Assert.DoesNotContain("__flat", source);
-        Assert.Contains("t.Value.y", source);
-    }
-
-    [Fact]
-    public void ChunkCopyLoopFlattensToSlots()
-    {
-        var result = GeneratorHarness.EmitFor(@"
-using NativeTranspiler; using EntJoy.ECS; using EntJoy.JobSystem; using EntJoy.Collections; using EntJoy.Mathematics;
-public struct FlatC1 { public float2 Value; }
-[NativeTranspile(Target=BackendTarget.Ispc)]
-public struct FlatChunkJob : IJobChunk {
-    public float DeltaTime;
-    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask enabledMask) {
-        NativeArray<FlatC1> ps = chunk.GetComponentDataNativeArray<FlatC1>();
-        NativeArray<FlatC1> vs = chunk.GetComponentDataNativeArray<FlatC1>();
-        for (int index = 0; index < ps.Length; index++) {
-            FlatC1 t = ps[index];
-            t.Value += vs[index].Value * DeltaTime;
-            ps[index] = t;
-        }
-    }
-}");
-        var source = ReadGenerated(result, "FlatChunkJob_Execute.ispc");
-        Assert.Contains("__flat", source);
-        Assert.Contains("((float*)", source);
-    }
-
-    [Fact]
-    public void ChunkStencilLoopStaysSerialInsteadOfFlattening()
+    public void ChunkCrossIndexReadStaysSerial()
     {
         var result = GeneratorHarness.EmitFor(@"
 using NativeTranspiler; using EntJoy.ECS; using EntJoy.JobSystem; using EntJoy.Collections; using EntJoy.Mathematics;
@@ -274,9 +170,8 @@ public struct OffsetChunkJob : IJobChunk {
     }
 }");
         var source = ReadGenerated(result, "OffsetChunkJob_Execute.ispc");
-        // 跨索引无法按槽摊平（相邻实体的同分量不是相邻槽），整条循环按单 lane 串行跑。
+        // 跨索引读使循环不是 lane 独立的：整条循环按单 lane 串行跑。
         Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", source);
-        Assert.DoesNotContain("__flat", source);
         Assert.Contains("if (programIndex != 0) return;", source);
         Assert.Contains("for (uniform int index = 0; index < __entity_count; index++)", source);
         Assert.Contains("vs_ptr[index + 1]", source);
@@ -358,7 +253,7 @@ public struct OffsetChunkJob : IJobChunk {
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
         var source = File.ReadAllText(Path.Combine(result.OutputDir,
-            "SharpNative__global_namespace__HelperJob_Fold_helper.ispc"));
+            "SharpNative_g_HelperJob_Fold_helper.ispc"));
         Assert.Contains(loop, source);
         Assert.DoesNotContain("foreach", source);
         var cmake = File.ReadAllText(Path.Combine(result.OutputDir, "CMakeLists.txt"));

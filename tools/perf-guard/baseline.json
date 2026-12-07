@@ -1,0 +1,8 @@
+{
+    "note":  "Recorded on TQY-R7000P at 2026-12-06 13:46, CPU load 25%, 3 reps best-of-each. DOTNET_TieredCompilation=0, 2 job workers. Supersedes previous recording.",
+    "ijob_ns_per_job":  225.5,
+    "batch_single_ns_per_job":  77.7,
+    "chunk_job_cpp_1024_us":  0.259,
+    "query_foreach_100k_us":  46.031,
+    "chunk_job_cpp_100k_us":  8.275
+}

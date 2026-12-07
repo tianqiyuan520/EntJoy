@@ -10,7 +10,7 @@ C++ 后端按源语句生成标量代码；AutoSIMD 在可向量化的批内生�
 - AutoSIMD 的 varying `bool` 存为 0/1 整数向量；条件使用 `simd_mask`，两种表示在消费位置转换。逻辑运算和布尔条件不依赖生成文本中是否包含某个名字。
 - 条件取反直接反转最终掩码；浮点条件更新保留比较与掩码选择，NaN、相等值和符号零按源分支选择。
 - 每条数组写入使用所在语句的活动掩码；同一函数中的其它写入保留各自的条件与顺序。标量余量复用 C++ 语句翻译。
-- `BoolVariants` 统一 C++、ISPC、托管绑定的布尔组合顺序与导出后缀。`Run` 通过原生适配器调用，与调度路径共用变体选择。
+- `BoolVariants` 统一 C++、ISPC、托管绑定的布尔组合顺序与导出后缀。`Run` 通过原生适配器调用，与调度路径共用变体选择。C++ 侧每个 job 只发一份 `template<bool __b_<Field>…>` 实现体，每个组合是一个实例化包装（`..._Batch_<suffix>` 名不变，adapter 仍按掩码运行时分发），`constexpr` 模板参数让三元式折回常量掩码。
 - `AutoSIMD.Enabled` 生成手写 SIMD 向量体，`Disabled` 生成标量体；向量体的数学按所选 `MathPrecision` 档验证，标量体与向量体共用同一套内核（`IEEE` 档才调 libm）。手工 SIMD intrinsic 的误差界按所选数学模式验证，逐位一致性需要单独验证。
 - `AutoSIMD.Enabled` 的实现与适配器共用精确浮点编译选项；这些单元作为对象库完整链接，按名称解析的入口保留在最终动态库中。
 
@@ -69,7 +69,6 @@ dotnet run --project tools/NativeTranspilerFixture/NativeTranspilerFixture.cspro
 dotnet build samples/EntJoySample/EntJoySample.csproj -c Release -t:Rebuild
 dotnet run --project tools/AutoSIMDVerify/AutoSIMDVerify.csproj -c Release
 dotnet run --project tools/AutoSIMDEdgeCases/AutoSIMDEdgeCases.csproj -c Release
-dotnet run --project tools/AutoSIMDPerf/AutoSIMDPerf.csproj -c Release
 ```
 
 两个 `AutoSIMD*` 工具从仓库 `bin/` 拷贝 `Native*.dll` 到自己的输出目录；日志里 `fallback=none` 才说明跑的是原生产物。32 位脚本用 `-m32` 编译一个包含 `NativeGeneratedSupport.h` 的探针，必须被 `static_assert` 拦下。
@@ -104,7 +103,6 @@ dotnet run --project tools/NativeTranspilerFixture/NativeTranspilerFixture.cspro
 dotnet build samples/EntJoySample/EntJoySample.csproj -c Release -t:Rebuild
 dotnet run --project tools/AutoSIMDVerify/AutoSIMDVerify.csproj -c Release
 dotnet run --project tools/AutoSIMDEdgeCases/AutoSIMDEdgeCases.csproj -c Release
-dotnet run --project tools/AutoSIMDPerf/AutoSIMDPerf.csproj -c Release
 ```
 
 两个 `AutoSIMD*` 工具从仓库 `bin/` 拷贝 `Native*.dll` 到自己的输出目录；日志里 `fallback=none` 才说明跑的是原生产物。32 位脚本用 `-m32` 编译一个包含 `NativeGeneratedSupport.h` 的探针，必须被 `static_assert` 拦下。
@@ -157,24 +155,24 @@ dotnet run --project tools/AutoSIMDPerf/AutoSIMDPerf.csproj -c Release
 表中 0.00 表示该域内全部样本与正确舍入结果的位模式一致。High 档在 AVX2/AVX512/NEON 上是 double lane 实现；SSE4.1 无 FMA 且只有 4 lane，High 档用 float 域实现（1–3 ULP）；AArch32 与其它平台逐 lane libm。
 ### 端到端加速的构成
 
-`tools/AutoSIMDPerf` 用相同调度参数交替运行配对实现（1M 元素 × 9 轮取中位，托管基线同样走并行调度器）。总加速包含两段，必须分开看：
+当前重跑载体是 `tools/JobLibsBenchmark --codegen`：同一份 C# `Execute` 由转译器生成 C++ 标量、ISPC 与 AutoSIMD 三份后端产物，同一调度参数、同进程逐场景计时。三份产物共用输入与调度器，所以差值是后端差异，不是调度差异。总加速包含两段，必须分开看：去掉接口分发与逐元素边界检查（标量 C++ 相对托管）、以及向量化（SIMD 相对标量 C++）。完整表与命令见 [性能基线（2026-12-01）](Performance-Baseline-20261201.md) 的 A 节 codegen 产物。
 
-| 层 | ns/元素 | 相对上一层 |
-|---|---|---|
-| 托管 job | 4.31 | — |
-| 原生标量（`[NativeTranspile]`，不向量化） | 1.93 | 2.23×（去掉接口分发与逐元素边界检查） |
-| 原生 SIMD（`AutoSIMD.Enabled`） | 0.60 | 3.21×（向量化） |
+2026-12-01 会话的逐场景读数（ms/样本，9 轮取中位），`Codegen-Cpp` → `Codegen-Simd`：
 
-加速比随 body 的计算密度变化（同一工具、同一输入）：
-
-| body | 标量 ns | SIMD ns | 加速 |
+| 场景 | Cpp 标量 | AutoSIMD | 比值 |
 |---|---|---|---|
-| `x*2.5+3` | 0.02–0.25 | 0.02–0.33 | 0.77–1.12× |
-| `sin(x)` | 0.59–0.83 | 0.14–0.39 | 2.00–4.12× |
-| `sin+cos` | 1.12–1.40 | 0.27–0.46 | 2.59–4.11× |
-| `sin+cos+log` | 1.57–1.91 | 0.42–0.44 | 3.75–4.46× |
+| `SinF32` | 0.6509 | 0.3388 | 1.92× |
+| `SinCosLogF32` | 1.7247 | 0.3646 | 4.73× |
+| `Window2F32` | 0.7253 | 0.3305 | 2.19× |
+| `Loop8F32` | 0.3850 | 0.3115 | 1.24× |
+| `S5-Xorshift` | 10.5488 | 1.3261 | 7.95× |
+| `S6-Branch` | 43.0528 | 3.6757 | 11.71× |
+| `FmaF32` | 0.3284 | 0.3220 | 1.02× |
+| `CopyU8` | 0.0928 | 0.0911 | 1.02× |
+| `GatherF32` | 0.3368 | 0.3119 | 1.08× |
+| `SelectF32` | 0.3312 | 0.3158 | 1.05× |
 
-纯算术 body 已经撞到内存带宽，向量化不再带来收益；收益来自用内联多项式替代逐元素 libm 调用，以及摊薄循环开销。读数随机器负载浮动，跨运行不可相减。
+收益集中在计算密集与分支密集场景：`S6-Branch` 11.7×、`S5-Xorshift` 7.95×、`SinCosLogF32` 4.73×。纯拷贝（`CopyU8`）与纯 FMA 已经撞内存带宽，向量化只有 2%；`AddU8` 上 AutoSIMD 反而比标量慢（0.0939 对 0.0874），这类宽度不足 8 lane 的短循环不要指望 SIMD。读数随机器负载浮动，跨运行不可相减。
 ### 平台覆盖
 
 | 平台 | Fastest | High |
