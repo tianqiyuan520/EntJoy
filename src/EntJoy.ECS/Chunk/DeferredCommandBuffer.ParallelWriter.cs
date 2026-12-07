@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -26,7 +27,7 @@ namespace EntJoy.ECS
         /// 不做线程独占守卫（DOTS <c>EntityCommandBuffer.ParallelWriter</c> 语义）。0 = 单线程 writer。</summary>
         public int Shared;
         public int ReservationGate;
-        public bool HasRelationshipCommands;
+        public int HasRelationshipCommands;
     }
 
     /// <summary>
@@ -38,6 +39,8 @@ namespace EntJoy.ECS
     {
         /// <summary>内部状态指针（<c>EcbWriterState*</c>；以 <c>void*</c> 暴露，避免把实现细节变成公开类型）。</summary>
         public void* State;
+        // 进程内唯一代次，防止状态表地址被新缓冲复用后旧 writer 指针误认成新持有者。
+        internal long LifetimeToken;
 
         private void EnsureReady()
         {
@@ -75,6 +78,7 @@ namespace EntJoy.ECS
         private void RecordRelationship(int opcode, int typeId, int sortKey, Entity source, Entity target)
         {
             EnsureReady();
+            using var lease = ParallelWriterLifetime.Enter(State, LifetimeToken);
             ref var state = ref *(EcbWriterState*)State;
             int offset;
             if (state.Shared != 0) offset = state.ReserveShared(DeferredCommandBuffer.RelationshipCommandSize);
@@ -86,8 +90,8 @@ namespace EntJoy.ECS
                 state.Offset += DeferredCommandBuffer.RelationshipCommandSize;
             }
             DeferredCommandBuffer.WriteRelationship(state.Staging + offset, opcode, sortKey, typeId, source, target);
-            state.HasRelationshipCommands = true;
-            state.DestroyRunOpen = false;
+            Interlocked.Exchange(ref state.HasRelationshipCommands, 1);
+            state.CloseDestroyRun();
         }
 
         /// <summary>记录一次销毁（同一 writer 内连续的销毁会在回放期合并成一次批量销毁）。
@@ -96,6 +100,7 @@ namespace EntJoy.ECS
         public void DestroyEntity(Entity entity)
         {
             EnsureReady();
+            using var lease = ParallelWriterLifetime.Enter(State, LifetimeToken);
             ref var st = ref *(EcbWriterState*)State;
             if (st.Shared != 0)
             {
@@ -107,25 +112,30 @@ namespace EntJoy.ECS
             if (!st.DestroyRunOpen)
             {
                 st.EnsureCapacity(sizeof(int) * 3);
-                *(int*)(st.Staging + st.Offset) = DeferredCommandBuffer.OP_DESTROY_RANGE;
+                Unsafe.WriteUnaligned(st.Staging + st.Offset, DeferredCommandBuffer.OP_DESTROY_RANGE);
                 st.Offset += sizeof(int);
                 st.DestroyRunStart = st.DestroyCount;
-                *(int*)(st.Staging + st.Offset) = st.DestroyRunStart;
+                Unsafe.WriteUnaligned(st.Staging + st.Offset, st.DestroyRunStart);
                 st.Offset += sizeof(int);
                 st.DestroyCountFieldOffset = st.Offset;
-                *(int*)(st.Staging + st.Offset) = 0;
+                Unsafe.WriteUnaligned(st.Staging + st.Offset, 0);
                 st.Offset += sizeof(int);
                 st.DestroyRunOpen = true;
             }
             st.Destroys[st.DestroyCount++] = entity;
-            *(int*)(st.Staging + st.DestroyCountFieldOffset) = st.DestroyCount - st.DestroyRunStart;
+            Unsafe.WriteUnaligned(st.Staging + st.DestroyCountFieldOffset, st.DestroyCount - st.DestroyRunStart);
         }
 
         /// <summary>记录一次单实体组件写入（值内联进命令，自包含、并行安全）。</summary>
         public void SetComponent<T>(Entity entity, T value) where T : unmanaged
         {
             EnsureReady();
+            using var lease = ParallelWriterLifetime.Enter(State, LifetimeToken);
             ref var st = ref *(EcbWriterState*)State;
+            var metadata = ComponentTypeManager.GetComponentType(typeof(T));
+            if (metadata.IsShared)
+                throw new NotSupportedException(
+                    $"Shared component '{typeof(T).FullName}' cannot be written through a parallel writer.");
             if (st.Shared != 0)
             {
                 st.SetComponentShared(entity, value);
@@ -133,12 +143,12 @@ namespace EntJoy.ECS
             }
             st.ClaimThread();
             int size = InlineComponentCommandSize<T>();
-            int typeId = ComponentTypeManager.GetComponentType(typeof(T)).Id;
+            int typeId = metadata.Id;
             st.EnsureCapacity(size);
             WriteInlineComponentCommand(st.Staging + st.Offset, entity, typeId, value);
             st.Offset += size;
             // 销毁段需闭合：SetComponent 之后的 DestroyEntity 要另起一段（staging 里命令序 = 回放序）
-            st.DestroyRunOpen = false;
+            st.CloseDestroyRun();
         }
 
         // 命令布局：opcode | entity | typeId | elemSize | 值。
@@ -147,15 +157,15 @@ namespace EntJoy.ECS
 
         internal static void WriteInlineComponentCommand<T>(byte* p, Entity entity, int typeId, T value) where T : unmanaged
         {
-            *(int*)p = DeferredCommandBuffer.OP_SET_COMPONENT_SINGLE;
+            Unsafe.WriteUnaligned(p, DeferredCommandBuffer.OP_SET_COMPONENT_SINGLE);
             p += sizeof(int);
-            *(Entity*)p = entity;
+            Unsafe.WriteUnaligned(p, entity);
             p += sizeof(Entity);
-            *(int*)p = typeId;
+            Unsafe.WriteUnaligned(p, typeId);
             p += sizeof(int);
-            *(int*)p = sizeof(T);
+            Unsafe.WriteUnaligned(p, sizeof(T));
             p += sizeof(int);
-            *(T*)p = value;
+            Unsafe.WriteUnaligned(p, value);
         }
     }
 
@@ -190,6 +200,9 @@ namespace EntJoy.ECS
             st.Capacity = newCapacity;
         }
 
+        // 关闭当前 destroy 连续段。任何非 destroy 命令都必须经此关闭，
+        // 不要直接写 DestroyRunOpen = false：漏写会让后续 destroy 被并进旧段，回放时按错的实体销毁。
+        public static void CloseDestroyRun(this ref EcbWriterState st) => st.DestroyRunOpen = false;
         public static void EnsureDestroyCapacity(this ref EcbWriterState st, int needed)
         {
             if (needed < 0) throw new ArgumentOutOfRangeException(nameof(needed));
@@ -248,9 +261,9 @@ namespace EntJoy.ECS
             }
             finally { ExitReservation(ref st); }
             st.Destroys[slot] = entity;
-            *(int*)(st.Staging + start) = DeferredCommandBuffer.OP_DESTROY_RANGE;
-            *(int*)(st.Staging + start + sizeof(int)) = slot;
-            *(int*)(st.Staging + start + sizeof(int) * 2) = 1;
+            Unsafe.WriteUnaligned(st.Staging + start, DeferredCommandBuffer.OP_DESTROY_RANGE);
+            Unsafe.WriteUnaligned(st.Staging + start + sizeof(int), slot);
+            Unsafe.WriteUnaligned(st.Staging + start + sizeof(int) * 2, 1);
         }
 
         /// <summary>共享 writer 的组件写入：值内联进命令，预留范围后由该生产者独立写入。</summary>

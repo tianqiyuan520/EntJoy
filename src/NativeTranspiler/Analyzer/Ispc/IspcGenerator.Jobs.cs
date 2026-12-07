@@ -5,10 +5,11 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Text;
 using NativeTranspiler.Analyzer.Common;
+
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
 
 namespace NativeTranspiler.Analyzer.Common
 {
@@ -41,18 +42,23 @@ namespace NativeTranspiler.Analyzer.Common
             sb.AppendLine($"// Auto-generated ISPC source for {jobStruct.Name}");
 
             var fields = GetFieldsFromJob(jobStruct);
-            var includes = CollectMethodIncludes(jobStruct.GetMembers().OfType<IMethodSymbol>().First(method => method.Name == Config.Execute), compilation, fields);
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
+            if (executeMethod == null)
+            {
+                sb.AppendLine("// Error: missing Execute method.");
+                return sb.ToString();
+            }
+            var includes = CollectMethodIncludes(executeMethod, compilation, fields);
             if (CppJobGenerator.IsChunkJob(jobStruct))
             {
                 foreach (var component in CppJobGenerator.CollectChunkNativeArrayTypes(jobStruct, compilation))
-                    includes.Add(NativeTranspiler.GetStructHeaderFileName(component));
+                    includes.Add(NativeTranspiler.GeneratedComponentsBaseName);
             }
             // SendEvent: 事件类型 include（ISPC 侧 SendEvent 生成的代码引用事件类型结构）
             foreach (var evtType in CppJobGenerator.CollectSendEventTypes(jobStruct, compilation))
-                includes.Add(NativeTranspiler.GetStructHeaderFileName(evtType));
-            WriteIspcPreamble(sb, fields, includes.OrderBy(x => x).ToList());
+                includes.Add(NativeTranspiler.GeneratedComponentsBaseName);
+            WriteIspcPreamble(sb, includes.OrderBy(x => x));
 
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
             if (methodSyntax?.Body == null)
             {
@@ -73,28 +79,7 @@ namespace NativeTranspiler.Analyzer.Common
             }
             else
             {
-                // IJobParallelFor / IJobFor: 批处理模式，使用 foreach 或 for (uniform int)
-                var conditionalFields = NativeTranspileValidator.GetConditionalReadOnlyFields(jobStruct, semanticModel);
-                var boolFields = conditionalFields.Where(f => f.Type.SpecialType == SpecialType.System_Boolean).ToList();
-                string indexName = methodSyntax.ParameterList.Parameters[0].Identifier.Text;
-
-                if (boolFields.Count > 0)
-                {
-                    // 生成所有 2^n 个 bool 组合变体
-                    int totalVariants = 1 << boolFields.Count;
-                    foreach (var (mask, values) in BoolVariants.Enumerate(boolFields.Count))
-                    {
-
-                        string suffix = BoolVariants.Suffix(values) + "_impl";
-                        GenerateIspcFunction(sb, baseName + suffix, jobStruct, semanticModel, methodSyntax, indexName, boolFields, values);
-                        if (mask < totalVariants - 1)
-                            sb.AppendLine();
-                    }
-                }
-                else
-                {
-                    GenerateIspcFunction(sb, baseName + "_impl", jobStruct, semanticModel, methodSyntax, indexName, null, null);
-                }
+                GenerateIspcRangeEntries(sb, baseName, jobStruct, fields, semanticModel, methodSyntax, useTasks: false);
             }
 
             return sb.ToString();
@@ -117,28 +102,71 @@ namespace NativeTranspiler.Analyzer.Common
             sb.AppendLine($"// Auto-generated ISPC MT source for {jobStruct.Name}");
 
             var fields = GetFieldsFromJob(jobStruct);
-            var includes = CollectMethodIncludes(jobStruct.GetMembers().OfType<IMethodSymbol>().First(method => method.Name == Config.Execute), compilation, fields);
-            WriteIspcPreamble(sb, fields, includes.OrderBy(x => x).ToList());
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
+            if (executeMethod == null)
+            {
+                sb.AppendLine("// Error: missing Execute method.");
+                return sb.ToString();
+            }
+            var includes = CollectMethodIncludes(executeMethod, compilation, fields);
+            WriteIspcPreamble(sb, includes.OrderBy(x => x));
 
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
             if (methodSyntax?.Body == null) return "// Error: no Execute body";
 
             var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
-            var boolFields = NativeTranspileValidator.GetConditionalReadOnlyFields(jobStruct, semanticModel)
-                .Where(field => field.Type.SpecialType == SpecialType.System_Boolean).ToList();
+            GenerateIspcRangeEntries(sb, baseName, jobStruct, fields, semanticModel, methodSyntax, useTasks: true);
+            return sb.ToString();
+        }
+
+        private static void GenerateIspcRangeEntries(StringBuilder sb, string baseName, INamedTypeSymbol jobStruct,
+            List<(ITypeSymbol type, string name)> fields, SemanticModel semanticModel,
+            MethodDeclarationSyntax methodSyntax, bool useTasks)
+        {
+            var boolFields = NativeTranspileValidator.GetBoolVariantFields(jobStruct, semanticModel);
             string indexName = methodSyntax.ParameterList.Parameters[0].Identifier.Text;
-            foreach (var (_, values) in BoolVariants.Enumerate(boolFields.Count))
+            string parameters = BuildIspcParamList(fields, true);
+            string arguments = BuildIspcCallArgs(fields, true);
+            string entryKind = useTasks ? "task" : "export";
+            string entrySuffix = useTasks ? "_task" : "_impl";
+            string bodyName = baseName + (useTasks ? "__task_body" : "__body");
+            bool hasVariants = boolFields.Count > 0;
+            if (hasVariants)
             {
-                string suffix = BoolVariants.Suffix(values);
-                GenerateIspcTaskFunction(sb, baseName + suffix + "_task", jobStruct, semanticModel,
-                    methodSyntax, indexName, boolFields, values);
-                sb.AppendLine();
-                GenerateIspcMTEntry(sb, baseName + suffix + "_mt_impl", jobStruct, baseName + suffix + "_task");
+                // 内联共享体，让每个入口的布尔常量在 ISPC 编译时折叠。
+                var variant = new BoolVariant(boolFields, boolFields.Select(_ => false).ToList());
+                string bodyParams = string.Join(", ", boolFields.Select(f => "uniform bool " + BoolVariant.TemplateParamName(f)));
+                if (useTasks) bodyParams += ", uniform int taskIndex, uniform int taskCount";
+                GenerateIspcRangeFunction(sb, $"static inline void {bodyName}({bodyParams}, {parameters})",
+                    jobStruct, semanticModel, methodSyntax, indexName, useTasks, variant, sharedBody: true);
                 sb.AppendLine();
             }
 
-            return sb.ToString();
+            foreach (var (_, values) in BoolVariants.Enumerate(boolFields.Count))
+            {
+                string variantName = baseName + BoolVariants.Suffix(values);
+                string functionName = variantName + entrySuffix;
+                string signature = $"{entryKind} void {functionName}({parameters})";
+                if (hasVariants)
+                {
+                    var variant = new BoolVariant(boolFields, values);
+                    string taskArgs = useTasks ? "taskIndex, taskCount, " : "";
+                    sb.AppendLine(signature);
+                    sb.AppendLine("{");
+                    AppendAt(sb, 1, $"{bodyName}({variant.TemplateArguments()}, {taskArgs}{arguments});");
+                    sb.AppendLine("}");
+                }
+                else
+                {
+                    GenerateIspcRangeFunction(sb, signature, jobStruct, semanticModel, methodSyntax, indexName, useTasks, null);
+                }
+                if (hasVariants || useTasks) sb.AppendLine();
+                if (useTasks)
+                {
+                    GenerateIspcMTEntry(sb, variantName + "_mt_impl", parameters, arguments, functionName);
+                    sb.AppendLine();
+                }
+            }
         }
 
         /// <summary>生成 Job 的 C++ Wrapper（单线程）</summary>
@@ -148,7 +176,7 @@ namespace NativeTranspiler.Analyzer.Common
             {
                 // IJobEntity + ISPC: 使用 chunk 级 wrapper（绕过 EntityBatch 开销）
                 var attrSym = AttributeHelper.GetAttributeSymbol(compilation);
-                bool isIspc = attrSym != null && AttributeHelper.GetBackendTarget(jobStruct, attrSym) == NativeTranspiler.BackendTarget.Ispc;
+                bool isIspc = AttributeHelper.IsIspcBackend(jobStruct, attrSym);
                 if (isIspc)
                     return GenerateCppChunkWrapper(jobStruct, compilation);
                 return GenerateCppEntityBatchWrapper(jobStruct, compilation);
@@ -157,121 +185,67 @@ namespace NativeTranspiler.Analyzer.Common
             if (CppJobGenerator.IsChunkJob(jobStruct))
                 return GenerateCppChunkWrapper(jobStruct, compilation);
 
-            var sb = new StringBuilder();
-            var ispcBase = GetIspcBaseName(jobStruct);
-            sb.AppendLine("#include \"NativeMath.h\"");
-            sb.AppendLine("#include \"NativeContainers.h\"");
-            // 形参列表直接写 CPUBattle::OrcaLine* 这类限定名 → 元素类型头文件必须可见
-            foreach (var include in CppJobGenerator.CollectJobStructIncludes(jobStruct, compilation))
-                sb.AppendLine($"#include \"{include}.h\"");
-            sb.AppendLine($"#include \"{ispcBase}_ispc.h\"");
-            sb.AppendLine("#include \"NativeGeneratedSupport.h\"");
-            sb.AppendLine();
-
-            var fields = GetFieldsFromJob(jobStruct);
-            GenerateResizeCallbacks(sb, fields);
-
-            bool hasBatch = CppJobGenerator.IsParallelForJob(jobStruct) || CppJobGenerator.IsForJob(jobStruct);
-            string cppParamList = hasBatch
-                ? "void* __job, int __startIndex, int __count"
-                : BuildCppWrapperParamList(fields, hasBatch);
-
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
-            var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
-            var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
-            var conditionalFields = NativeTranspileValidator.GetConditionalReadOnlyFields(jobStruct, semanticModel);
-            var boolFields = conditionalFields.Where(f => f.Type.SpecialType == SpecialType.System_Boolean).ToList();
-
-            void GenWrapper(string suffix, string ispcImplSuffix)
-            {
-                string funcName = ispcBase + suffix;
-                string implName = ispcBase + ispcImplSuffix;
-                sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {funcName}({cppParamList})");
-                sb.AppendLine("{");
-                if (hasBatch) CppJobGenerator.AppendContextFieldDeclarations(jobStruct, sb);
-                sb.Append(GenerateContextFillCode(fields, isFill: true));
-                sb.AppendLine($"    ispc::{implName}({BuildIspcCallArgsForWrapper(fields, hasBatch)});");
-                sb.Append(GenerateContextFillCode(fields, isFill: false));
-                sb.AppendLine("}");
-                sb.AppendLine();
-            }
-
-            if (hasBatch)
-            {
-                if (boolFields.Count > 0)
-                {
-                    // 生成所有 2^n 个 bool 组合变体
-                    foreach (var (_, values) in BoolVariants.Enumerate(boolFields.Count))
-                    {
-
-                        string suffix = BoolVariants.Suffix(values);
-                        string ispcSuffix = BoolVariants.Suffix(values) + "_impl";
-                        GenWrapper(suffix, ispcSuffix);
-                    }
-                }
-                else
-                {
-                    GenWrapper("", "_impl");
-                }
-            }
-            else
-            {
-                GenWrapper("", "_impl");
-            }
-
-            return sb.ToString();
+            return GenerateCppJobWrapper(jobStruct, compilation, useTasks: false);
         }
 
         /// <summary>生成 Job 的 C++ Wrapper（多线程）</summary>
         public static string GenerateCppWrapperMT(INamedTypeSymbol jobStruct, Compilation compilation)
         {
-            // chunk 级作业没有 MT wrapper：并行度由调度器按 chunk 提供（见 NT038）。
+            // chunk 级作业的并行度由调度器提供。
             if (CppJobGenerator.IsChunkJob(jobStruct))
                 return "// ISPC MT wrapper is not generated for IJobChunk / IJobEntity jobs.";
             if (!CppJobGenerator.IsParallelForJob(jobStruct) && !CppJobGenerator.IsForJob(jobStruct))
                 return "// IJob does not have MT version.";
 
-            var sb = new StringBuilder();
-            var ispcBase = GetIspcBaseName(jobStruct);
-            var fields = GetFieldsFromJob(jobStruct);
+            return GenerateCppJobWrapper(jobStruct, compilation, useTasks: true);
+        }
 
+        private static string GenerateCppJobWrapper(INamedTypeSymbol jobStruct, Compilation compilation, bool useTasks)
+        {
+            var sb = new StringBuilder();
+            string ispcBase = GetIspcBaseName(jobStruct);
+            string taskSuffix = useTasks ? "_mt" : "";
             sb.AppendLine("#include \"NativeMath.h\"");
             sb.AppendLine("#include \"NativeContainers.h\"");
-            sb.AppendLine($"#include \"{ispcBase}_mt_ispc.h\"");
-            sb.AppendLine("#include <thread>");
+            if (!useTasks)
+                foreach (var include in CppJobGenerator.CollectJobStructIncludes(jobStruct, compilation))
+                    sb.AppendLine($"#include \"{include}.h\"");
+            sb.AppendLine($"#include \"{ispcBase}{taskSuffix}_ispc.h\"");
+            if (useTasks) sb.AppendLine("#include <thread>");
             sb.AppendLine("#include \"NativeGeneratedSupport.h\"");
             sb.AppendLine();
 
-            GenerateResizeCallbacks(sb, fields);
-            string cppParamList = "void* __job, int __startIndex, int __count";
+            var fields = GetFieldsFromJob(jobStruct);
+            bool hasBatch = CppJobGenerator.IsParallelForJob(jobStruct) || CppJobGenerator.IsForJob(jobStruct);
+            string cppParamList = hasBatch
+                ? "void* __job, int __startIndex, int __count"
+                : BuildCppWrapperParamList(fields, hasBatch);
 
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
-            var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
-            var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
-            var boolFields = NativeTranspileValidator.GetConditionalReadOnlyFields(jobStruct, semanticModel)
-                .Where(field => field.Type.SpecialType == SpecialType.System_Boolean).ToList();
-
-            void GenWrapperMT(string suffix, string ispcImplSuffix)
+            int boolCount = 0;
+            if (hasBatch)
             {
-                string funcName = ispcBase + suffix;
-                string implName = ispcBase + ispcImplSuffix;
+                var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
+                var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
+                var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
+                boolCount = NativeTranspileValidator.GetBoolVariantFields(jobStruct, semanticModel).Count;
+            }
+
+            string listViews = BuildCppListViews(fields);
+            string callArgs = BuildIspcCallArgsForWrapper(fields, hasBatch);
+            if (useTasks) callArgs += ", numTasks";
+            foreach (var (_, values) in BoolVariants.Enumerate(boolCount))
+            {
+                string funcName = ispcBase + BoolVariants.Suffix(values) + taskSuffix;
                 sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {funcName}({cppParamList})");
                 sb.AppendLine("{");
-                CppJobGenerator.AppendContextFieldDeclarations(jobStruct, sb);
-                sb.Append(GenerateContextFillCode(fields, isFill: true));
-                sb.AppendLine("    int numTasks = std::thread::hardware_concurrency();");
-                sb.AppendLine($"    ispc::{implName}({BuildIspcCallArgsForWrapper(fields, true)}, numTasks);");
-                sb.Append(GenerateContextFillCode(fields, isFill: false));
+                if (hasBatch) CppJobGenerator.AppendContextFieldDeclarations(jobStruct, sb);
+                sb.Append(listViews);
+                if (useTasks) AppendAt(sb, 1, "int numTasks = std::thread::hardware_concurrency();");
+                AppendAt(sb, 1, $"ispc::{funcName}_impl({callArgs});");
                 sb.AppendLine("}");
                 sb.AppendLine();
             }
-
-            foreach (var (_, values) in BoolVariants.Enumerate(boolFields.Count))
-            {
-                string suffix = BoolVariants.Suffix(values);
-                GenWrapperMT(suffix + "_mt", suffix + "_mt_impl");
-            }
-
+            if (!hasBatch) sb.AppendLine($"EJ_CHECKED_ENTRY({ispcBase})");
             return sb.ToString();
         }
 
@@ -287,7 +261,7 @@ namespace NativeTranspiler.Analyzer.Common
         private static bool HasSelfModifyingNativeArray(
             INamedTypeSymbol jobStruct, SemanticModel semanticModel)
         {
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().FirstOrDefault(m => m.Name == Config.Execute);
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             if (executeMethod == null) return false;
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
             if (methodSyntax?.Body == null) return false;
@@ -326,67 +300,57 @@ namespace NativeTranspiler.Analyzer.Common
             return false;
         }
 
-        private static void GenerateIspcFunction(StringBuilder sb, string functionName,
+        private static void GenerateIspcRangeFunction(StringBuilder sb, string signature,
             INamedTypeSymbol jobStruct, SemanticModel semanticModel,
-            MethodDeclarationSyntax methodSyntax, string indexParamName,
-            List<IFieldSymbol>? constBoolFields, List<bool>? constBoolValues)
+            MethodDeclarationSyntax methodSyntax, string indexParamName, bool useTasks,
+            BoolVariant? constBool, bool sharedBody = false)
         {
-            var fields = GetFieldsFromJob(jobStruct);
-            var paramsList = BuildIspcParamList(fields, true);
-            sb.AppendLine($"export void {functionName}({paramsList})");
+            sb.AppendLine(signature);
             sb.AppendLine("{");
 
-            var (_, usesReturnValue) = CheckAtomicOperations(jobStruct, semanticModel);
-            bool selfModifying = HasSelfModifyingNativeArray(jobStruct, semanticModel);
-
-            bool useUniformLoop = usesReturnValue || selfModifying || HasMutableValueFields(jobStruct, semanticModel, methodSyntax);
+            bool useUniformLoop = useTasks || CheckAtomicOperations(jobStruct, semanticModel).usesReturnValue
+                || HasSelfModifyingNativeArray(jobStruct, semanticModel)
+                || HasMutableValueFields(jobStruct, semanticModel, methodSyntax);
+            AppendUniformVariableDeclarations(sb, jobStruct, forceUniform: useUniformLoop);
+            var translator = sharedBody
+                ? IspcStatementTranslator.ForSharedBody(semanticModel, jobStruct, constBool!, useUniformVars: useUniformLoop)
+                : new IspcStatementTranslator(semanticModel, jobStruct, constBool, useUniformVars: useUniformLoop);
+            // Execute 内的 return 结束当前索引。
+            translator.SetInsideBatchIndexLoop(true);
 
             if (useUniformLoop)
             {
-                // 需要标量执行时（原子操作返回值被使用，或 NativeArray 自修改），
-                // 用 for (uniform int) 串行循环。
-                // foreach 的 SIMD scatter 在 read-modify-write 场景下有 lane 交叉污染。
-
-                // 在 uniform 循环上下文中，从指针解引用的字段也必须标记 uniform
-                foreach (var field in jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
+                string start = "__startIndex";
+                string end = "__startIndex + __count";
+                if (useTasks)
                 {
-                    if (field.Type is IPointerTypeSymbol) continue;
-                    if (NativeTranspiler.IsEntJoyNativeContainerType(field.Type)) continue;
-                    var cppType = NativeTranspiler.MapCSharpTypeToCpp(field.Type);
-                    var ispcType = IspcTypeMapper.FromCpp(cppType);
-                    sb.AppendLine($"{Indent}uniform {ispcType} {field.Name} = *{field.Name}_ptr;");
+                    sb.AppendLine($"{Indent}uniform int n_per_task = max(1, (int)(__count / taskCount));");
+                    sb.AppendLine($"{Indent}uniform int start = __startIndex + taskIndex * n_per_task;");
+                    sb.AppendLine($"{Indent}uniform int end = (taskIndex == taskCount - 1) ? (__startIndex + __count) : min(start + n_per_task, __startIndex + (int)__count);");
+                    start = "start";
+                    end = "end";
                 }
 
-                string endBound = "__startIndex + __count";
-                // ISPC 中 for (uniform int) 循环体仍被所有 GANG lanes 重复执行。
-                // 需要让非 0 lane 提前返回来防止重复处理同一 index。
                 sb.AppendLine($"{Indent}// 仅 lane 0 执行 uniform for 循环（防止重复处理同一 ID）");
                 sb.AppendLine($"{Indent}if (programIndex != 0) return;");
                 sb.AppendLine();
-                sb.AppendLine($"{Indent}for (uniform int {indexParamName} = __startIndex; {indexParamName} < {endBound}; {indexParamName}++) {{");
-                var translator = new IspcStatementTranslator(semanticModel, jobStruct, constBoolFields, constBoolValues, useUniformVars: true);
-                // 批索引循环上下文：体内 index 层级的 `return;` 要降级成 `continue;`（否则退出整个导出函数）
-                translator.SetInsideBatchIndexLoop(true);
-                var bodyCode = translator.Translate(methodSyntax.Body);
-                AppendIspcBody(sb, bodyCode, 2);
-                sb.AppendLine($"{Indent}}}");
+                sb.AppendLine($"{Indent}for (uniform int {indexParamName} = {start}; {indexParamName} < {end}; {indexParamName}++) {{");
+                AppendIspcBody(sb, translator.Translate(methodSyntax.Body), useTasks ? 1 : 2);
             }
             else
             {
-                // Execute 的索引由调度区间确定；内层循环保留逐索引的执行顺序。
-                AppendUniformVariableDeclarations(sb, jobStruct);
                 // 零基 foreach + 相对寻址：ISPC 只有在索引相对批起点时才把 `A[index + k]` 的
                 // 常量偏移折进指令位移；绝对区间会让它为每个 k 现算一次字节偏移。
                 sb.AppendLine($"{Indent}foreach ({IspcStatementTranslator.BatchRelativeVar} = 0 ... __count) {{");
-                sb.AppendLine($"{Indent}    int {indexParamName} = {IspcStatementTranslator.BatchRelativeVar} + __startIndex;");
-                var translator = new IspcStatementTranslator(semanticModel, jobStruct, constBoolFields, constBoolValues);
                 translator.SetInsideForeach(true);
-                translator.SetInsideBatchIndexLoop(true);
                 translator.SetBatchRelativeIndex("__startIndex", ExecuteIndexParameter(semanticModel, methodSyntax, indexParamName));
                 var bodyCode = translator.Translate(methodSyntax.Body);
+                // 索引变量只有体内真的用到才声明：体内一律相对批起点寻址时，它是个没人读的变量。
+                if (System.Text.RegularExpressions.Regex.IsMatch(bodyCode, $@"\b{indexParamName}\b"))
+                    sb.AppendLine($"{Indent}    int {indexParamName} = {IspcStatementTranslator.BatchRelativeVar} + __startIndex;");
                 AppendIspcBody(sb, bodyCode, 2);
-                sb.AppendLine($"{Indent}}}");
             }
+            sb.AppendLine($"{Indent}}}");
             sb.AppendLine("}");
         }
 
@@ -410,34 +374,29 @@ namespace NativeTranspiler.Analyzer.Common
             var fields = GetFieldsFromJob(jobStruct);
             // IJob: 无 __startIndex/__count，直接传入 field ptrs
             var paramsList = BuildIspcParamList(fields, false);
+            sb.AppendLine($"export void {functionName}({paramsList})");
+            sb.AppendLine("{");
+            AppendUniformVariableDeclarations(sb, jobStruct);
 
             // 整个 Execute 体就是一个逐元素循环时，去掉 lane 守卫改发 foreach：
             // 否则 IJob 在 ISPC 里只有一个 lane 干活，比 C++ 的自动向量化还慢。
-            if (DataParallelLoop.TryGetSole(methodSyntax.Body, semanticModel,
-                    out var parallelLoop, out string parallelVar, out var parallelStart, out var parallelEnd))
+            if (DataParallelLoop.AnalyzeSole(methodSyntax.Body, semanticModel) is { } parallel)
             {
-                sb.AppendLine($"export void {functionName}({paramsList})");
-                sb.AppendLine("{");
-                AppendUniformVariableDeclarations(sb, jobStruct);
                 var parallelTranslator = new IspcStatementTranslator(semanticModel, jobStruct, null, false, useUniformVars: false);
-                string startText = parallelTranslator.CaptureExpression(parallelStart);
-                string boundText = parallelTranslator.CaptureExpression(parallelEnd);
+                string startText = parallelTranslator.CaptureExpression(parallel.Range.Start);
+                string boundText = parallelTranslator.CaptureExpression(parallel.Range.Bound);
                 parallelTranslator.SetInsideForeach(true);
-                sb.AppendLine($"{Indent}foreach ({parallelVar} = {startText} ... {boundText})");
-                sb.AppendLine($"{Indent}{{");
-                AppendIspcBody(sb, parallelLoop.Statement is BlockSyntax parallelBlock
+                string vectorBody = parallel.Loop.Statement is BlockSyntax parallelBlock
                     ? parallelTranslator.Translate(parallelBlock)
-                    : parallelTranslator.TranslateSingleStatement(parallelLoop.Statement), 2);
-                sb.AppendLine($"{Indent}}}");
-                sb.AppendLine("}");
-                return;
+                    : parallelTranslator.TranslateSingleStatement(parallel.Loop.Statement);
+                if (AppendIspcDataParallelLoop(sb, parallel, startText, boundText, vectorBody))
+                {
+                    sb.AppendLine("}");
+                    return;
+                }
             }
 
-            // 整段 Execute 体不是单个逐元素循环：退回一个 lane 执行整个体。
-            sb.AppendLine($"export void {functionName}({paramsList})");
-            sb.AppendLine("{");
             sb.AppendLine($"{Indent}if (programIndex != 0) return;");
-            AppendUniformVariableDeclarations(sb, jobStruct);
 
             var translator = new IspcStatementTranslator(semanticModel, jobStruct, null, false, useUniformVars: true);
             var bodyCode = translator.Translate(methodSyntax.Body);
@@ -476,7 +435,7 @@ namespace NativeTranspiler.Analyzer.Common
         private static (bool hasAtomics, bool usesReturnValue) CheckAtomicOperations(
             INamedTypeSymbol jobStruct, SemanticModel semanticModel)
         {
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().FirstOrDefault(m => m.Name == Config.Execute);
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             if (executeMethod == null) return (false, false);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
             if (methodSyntax?.Body == null) return (false, false);
@@ -517,72 +476,12 @@ namespace NativeTranspiler.Analyzer.Common
             return (hasAtomics, usesReturnValue);
         }
 
-        private static void GenerateIspcTaskFunction(StringBuilder sb, string functionName,
-            INamedTypeSymbol jobStruct, SemanticModel semanticModel,
-            MethodDeclarationSyntax methodSyntax, string indexParamName,
-            List<IFieldSymbol> constBoolFields, List<bool> constBoolValues)
+        private static void GenerateIspcMTEntry(StringBuilder sb, string entryName, string parameters, string arguments, string taskName)
         {
-            var fields = GetFieldsFromJob(jobStruct);
-            var paramsList = BuildIspcParamList(fields, true);
-            sb.AppendLine($"task void {functionName}({paramsList})");
+            sb.AppendLine($"export void {entryName}({parameters}, uniform int numTasks)");
             sb.AppendLine("{");
-
-            // task 函数内使用 for (uniform int) 循环，字段解引用必须标 uniform
-            foreach (var field in jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
-            {
-                if (field.Type is IPointerTypeSymbol) continue;
-                if (NativeTranspiler.IsEntJoyNativeContainerType(field.Type)) continue;
-                var cppType = NativeTranspiler.MapCSharpTypeToCpp(field.Type);
-                var ispcType = IspcTypeMapper.FromCpp(cppType);
-                sb.AppendLine($"{Indent}uniform {ispcType} {field.Name} = *{field.Name}_ptr;");
-            }
-
-            // 显式转换 __count/taskCount 避免 max/min 重载歧义
-            sb.AppendLine($"{Indent}uniform int n_per_task = max(1, (int)(__count / taskCount));");
-            sb.AppendLine($"{Indent}uniform int start = __startIndex + taskIndex * n_per_task;");
-            sb.AppendLine($"{Indent}uniform int end = (taskIndex == taskCount - 1) ? (__startIndex + __count) : min(start + n_per_task, __startIndex + (int)__count);");
-            // ISPC task 函数内 for (uniform int) 也被所有 GANG lanes 重复执行
-            sb.AppendLine($"{Indent}// 仅 lane 0 执行 uniform for 循环（防止重复处理同一 ID）");
-            sb.AppendLine($"{Indent}if (programIndex != 0) return;");
-            sb.AppendLine();
-            sb.AppendLine($"{Indent}for (uniform int {indexParamName} = start; {indexParamName} < end; {indexParamName}++) {{");
-
-            var translator = new IspcStatementTranslator(semanticModel, jobStruct, constBoolFields, constBoolValues, useUniformVars: true);
-            // 同上：task 函数里的批索引循环，体内 index 层级 `return;` 降级为 `continue;`
-            translator.SetInsideBatchIndexLoop(true);
-            string bodyCode = translator.Translate(methodSyntax.Body);
-
-            using (var reader = new StringReader(bodyCode))
-            {
-                string? line;
-                while ((line = reader.ReadLine()) != null)
-                {
-                    if (string.IsNullOrWhiteSpace(line))
-                        sb.AppendLine();
-                    else
-                        sb.AppendLine(Indent + line);
-                }
-            }
-
-            sb.AppendLine($"{Indent}}}");
-            sb.AppendLine("}");
-        }
-
-        private static void GenerateIspcMTEntry(StringBuilder sb, string entryName, INamedTypeSymbol jobStruct, string taskName)
-        {
-            var fields = GetFieldsFromJob(jobStruct);
-            var paramsList = BuildIspcParamList(fields, true);
-            string mtParams = string.IsNullOrEmpty(paramsList)
-                ? "uniform int numTasks"
-                : $"{paramsList}, uniform int numTasks";
-            sb.AppendLine($"export void {entryName}({mtParams})");
-            sb.AppendLine("{");
-            string launchArgs = "__startIndex, __count";
-            string callArgs = BuildIspcCallArgs(fields, false);
-            if (!string.IsNullOrEmpty(callArgs))
-                launchArgs += ", " + callArgs;
-            sb.AppendLine($"    launch[max(1, numTasks)] {taskName}({launchArgs});");
-            sb.AppendLine("    sync;");
+            AppendAt(sb, 1, $"launch[max(1, numTasks)] {taskName}({arguments});");
+            AppendAt(sb, 1, "sync;");
             sb.AppendLine("}");
         }
 

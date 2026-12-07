@@ -7,6 +7,7 @@ using Xunit;
 
 namespace EntJoy.ECS.Tests
 {
+    [Collection(nameof(SchedulerLifecycleCollection))]
     public class ManagedRangeSchedulingTests
     {
         private struct MutableJob : IJobParallelFor
@@ -153,7 +154,7 @@ namespace EntJoy.ECS.Tests
         }
 
         [Fact]
-        public void CallerAssist_CanTakeWorkFromWorkerZero()
+        public void CallerAssist_ExecutesQueuedWorkWhileAllWorkersAreBusy()
         {
             WithScheduler(() =>
             {
@@ -161,30 +162,35 @@ namespace EntJoy.ECS.Tests
                 int workers = (int)scheduler.GetField("_workerCount", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
                 using var started = new CountdownEvent(workers);
                 using var release = new ManualResetEventSlim(false);
-                var handles = new ManagedJobHandle[workers];
-                ManagedWorkStealingDeque[] deques = null;
+                var blockers = new ManagedJobHandle[workers];
+                Thread caller = null;
                 try
                 {
                     for (int i = 0; i < workers; i++)
                     {
                         var blocker = new BlockingJob { Started = started, Release = release };
-                        handles[i] = ManagedJobScheduler.Schedule(ref blocker);
+                        blockers[i] = ManagedJobScheduler.Schedule(ref blocker);
                     }
                     Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
-                    // All owners are inside their callbacks, so worker zero's deque is exclusively available.
-                    deques = (ManagedWorkStealingDeque[])scheduler.GetField("_deques", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
-                    int executions = 0;
-                    var task = new ManagedTileTask(new object(), (_, __, ___) => executions++, null, null, 0, 1);
-                    deques[0].PushBottom(task);
-                    bool assisted = (bool)scheduler.GetMethod("TryAssistOne", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null);
-                    Assert.True(assisted);
-                    Assert.Equal(1, executions);
+                    var visits = new int[1];
+                    var job = new VisitJob { Visits = visits };
+                    var handle = ManagedJobScheduler.Schedule(ref job);
+                    Exception error = null;
+                    caller = new Thread(() =>
+                    {
+                        try { handle.Complete(); }
+                        catch (Exception exception) { error = exception; }
+                    }) { IsBackground = true };
+                    caller.Start();
+                    Assert.True(caller.Join(TimeSpan.FromSeconds(3)));
+                    Assert.Null(error);
+                    Assert.Equal(1, visits[0]);
                 }
                 finally
                 {
-                    if (deques != null) while (deques[0].StealTop(out _)) { }
                     release.Set();
-                    foreach (var handle in handles) handle.Complete();
+                    foreach (var blocker in blockers) blocker.Complete();
+                    caller?.Join(TimeSpan.FromSeconds(3));
                 }
             });
         }
@@ -239,44 +245,52 @@ namespace EntJoy.ECS.Tests
         }
 
         [Fact]
-        public void WrappedDeque_ConsumesEachPayloadOnce()
+        public void ConcurrentPublishers_ExecuteEachJobOnce()
         {
-            const int count = 200000;
-            var deque = new ManagedWorkStealingDeque(8);
-            var hits = new int[count];
-            int done = 0, invalid = 0;
-            void Record(ManagedTileTask task)
+            WithScheduler(() =>
             {
-                if ((uint)task.Start >= count) Interlocked.Increment(ref invalid);
-                else Interlocked.Increment(ref hits[task.Start]);
-            }
-            var thief = new Thread(() =>
-            {
-                while (Volatile.Read(ref done) == 0 || !deque.IsEmpty)
+                const int producers = 4, jobsPerProducer = 16384;
+                var visits = new int[producers * jobsPerProducer];
+                var threads = new Thread[producers];
+                var failures = new Exception[producers];
+                using var start = new ManualResetEventSlim(false);
+
+                for (int i = 0; i < producers; i++)
                 {
-                    if (deque.StealTop(out var task)) Record(task);
-                    else Thread.Yield();
+                    int publisher = i;
+                    threads[i] = new Thread(() =>
+                    {
+                        try
+                        {
+                            start.Wait();
+                            int first = publisher * jobsPerProducer;
+                            var batch = new ManagedJobHandle[32];
+                            for (int offset = 0; offset < jobsPerProducer; offset += batch.Length)
+                            {
+                                for (int index = 0; index < batch.Length; index++)
+                                {
+                                    var job = new VisitJob { Visits = visits, Index = first + offset + index };
+                                    batch[index] = ManagedJobScheduler.Schedule(ref job);
+                                }
+                                foreach (var handle in batch) handle.Complete();
+                            }
+                        }
+                        catch (Exception exception) { failures[publisher] = exception; }
+                    }) { IsBackground = true };
+                    threads[i].Start();
                 }
-            }) { IsBackground = true };
-            thief.Start();
-            try
-            {
-                for (int i = 0; i < count; i++)
-                {
-                    while (deque.ApproxSize >= deque.Capacity)
-                        if (deque.PopBottom(out var full)) Record(full);
-                    deque.PushBottom(new ManagedTileTask { Start = i });
-                    if ((i & 1) == 0 && deque.PopBottom(out var task)) Record(task);
-                }
-                while (deque.PopBottom(out var remaining)) Record(remaining);
-            }
-            finally
-            {
-                Volatile.Write(ref done, 1);
-                Assert.True(thief.Join(TimeSpan.FromSeconds(10)));
-            }
-            Assert.Equal(0, invalid);
-            foreach (int hit in hits) Assert.Equal(1, hit);
+                start.Set();
+                foreach (var thread in threads) Assert.True(thread.Join(TimeSpan.FromSeconds(10)));
+                Assert.All(failures, Assert.Null);
+                Assert.All(visits, count => Assert.Equal(1, count));
+            });
+        }
+
+        private struct VisitJob : IJob
+        {
+            public int[] Visits;
+            public int Index;
+            public void Execute() => Interlocked.Increment(ref Visits[Index]);
         }
     }
 }

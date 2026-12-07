@@ -13,12 +13,20 @@ struct float2 { float x; float y; };
 struct int2   { int x; int y; };
 struct uint2  { unsigned int x; unsigned int y; };
 
-// EventBuffer POD（SendEvent 生成的 ISPC 代码依赖） 
-// 注意：ISPC 中 uniform void* 非法（void 不能带 uniform 限定），data 用 uniform int*（uniform→uniform cast 合法，
-// 且 varying→uniform 指针 cast 被禁止，裸 void* 是 varying 指针无法 cast 到 uniform T*）。
-// count 保持 uniform int*（atomic 需要 uniform 指针）。
+struct __EntJoyListHeader {
+    void* uniform Data;
+    uniform int Length;
+    uniform int Capacity;
+};
+
+struct __EntJoyListView {
+    uniform __EntJoyListHeader* uniform Header;
+    void (* uniform Resize)(uniform __EntJoyListHeader* uniform header, uniform int length, uniform bool clear);
+};
+
+// Event payload and atomic counter have independent alignment requirements.
 struct __EntJoyEventBuffer {
-    uniform int* data;
+    uniform unsigned int8* data;
     uniform int* count;
     uniform int capacity;
     uniform int elementSize;
@@ -40,15 +48,19 @@ static struct uint2 make_uint2(unsigned int v) { return make_uint2(v, v); }
 static uniform struct float2 make_uniform_float2(uniform float x, uniform float y) {
     uniform struct float2 r; r.x = x; r.y = y; return r;
 }
+static uniform struct float2 make_uniform_float2(uniform float v) { return make_uniform_float2(v, v); }
 static uniform struct int2 make_uniform_int2(uniform int x, uniform int y) {
     uniform struct int2 r; r.x = x; r.y = y; return r;
 }
+static uniform struct int2 make_uniform_int2(uniform int v) { return make_uniform_int2(v, v); }
 static uniform struct uint2 make_uniform_uint2(uniform unsigned int x, uniform unsigned int y) {
     uniform struct uint2 r; r.x = x; r.y = y; return r;
 }
+static uniform struct uint2 make_uniform_uint2(uniform unsigned int v) { return make_uniform_uint2(v, v); }
 
 // type conversions
 static struct float2 float2_from_int2(struct int2 v) { return make_float2(v.x, v.y); }
+static uniform struct float2 float2_from_int2(uniform struct int2 v) { return make_uniform_float2(v.x, v.y); }
 static struct int2 int2_from_float2(struct float2 v) { return make_int2((int)v.x, (int)v.y); }
 
 // float2 operators 
@@ -164,75 +176,171 @@ static uniform struct uint2 operator*(uniform struct uint2 v, uniform unsigned i
     uniform struct uint2 r; r.x = v.x * s; r.y = v.y * s; return r;
 }
 
-// math functions 
-static float dot(struct float2 a, struct float2 b) { return a.x * b.x + a.y * b.y; }
-static float lengthsq(struct float2 v) { return dot(v, v); }
-static float length(struct float2 v) { return sqrt(lengthsq(v)); }
-static struct float2 normalize(struct float2 v) {
-    float l = length(v);
-    if (l > 0.f)
-        return v * (1.f / l);
-    else
-        return make_float2(0.f, 0.f);
+template <typename T> static T extremum_component(T a, T b, uniform bool minimum) {
+    if (isnan(a)) return a;
+    if (isnan(b)) return b;
+    if (a == 0 && b == 0) return ((intbits(a) != 0) == minimum) ? a : b;
+    return (minimum ? a < b : a > b) ? a : b;
 }
-static struct float2 abs(struct float2 v) {
-    struct float2 r; r.x = abs(v.x); r.y = abs(v.y); return r;
+" + GenerateMathFunctions("varying", "make") + GenerateMathFunctions("uniform", "make_uniform")
+  + GenerateSystemMathFunctions() + @"
+template <typename T>
+static inline T entjoy_atomic_add(uniform T * varying address, T value) {
+    return atomic_add_global(address, value) + value;
 }
-static struct int2 abs(struct int2 v) {
-    struct int2 r; r.x = abs(v.x); r.y = abs(v.y); return r;
+template <typename T>
+static inline uniform T entjoy_atomic_add(uniform T * uniform address, uniform T value) {
+    return atomic_add_global(address, value) + value;
 }
-static struct float2 min(struct float2 a, struct float2 b) {
-    struct float2 r; r.x = (a.x < b.x ? a.x : b.x); r.y = (a.y < b.y ? a.y : b.y); return r;
-}
-static struct int2 min(struct int2 a, struct int2 b) {
-    struct int2 r; r.x = (a.x < b.x ? a.x : b.x); r.y = (a.y < b.y ? a.y : b.y); return r;
-}
-static struct float2 max(struct float2 a, struct float2 b) {
-    struct float2 r; r.x = (a.x > b.x ? a.x : b.x); r.y = (a.y > b.y ? a.y : b.y); return r;
-}
-static struct int2 max(struct int2 a, struct int2 b) {
-    struct int2 r; r.x = (a.x > b.x ? a.x : b.x); r.y = (a.y > b.y ? a.y : b.y); return r;
-}
-static struct float2 clamp(struct float2 v, struct float2 lo, struct float2 hi) {
-    return min(max(v, lo), hi);
-}
-static struct int2 clamp(struct int2 v, struct int2 lo, struct int2 hi) {
-    return min(max(v, lo), hi);
-}
-static struct float2 floor(struct float2 v) {
-    struct float2 r; r.x = floor(v.x); r.y = floor(v.y); return r;
-}
-static struct float2 ceil(struct float2 v) {
-    struct float2 r; r.x = ceil(v.x); r.y = ceil(v.y); return r;
-}
-static float distancesq(struct float2 a, struct float2 b) { return lengthsq(b - a); }
-static float lerp(float a, float b, float t) { return a + (b - a) * t; }
-static struct float2 lerp(struct float2 a, struct float2 b, float t) {
-    return a + (b - a) * t;
-}
-
-// Interlocked 宏（ISPC 侧） 
-// 基类 StatementTranslator.TranslateInterlockedCall 会吐 C++ 的 INTERLOCKED_* 宏。
-// ISPC 的静态方法 lane-callable helper（IspcGenerator.Helper）若把 C++ 宏直接落进 .ispc，
-// 会报 Undeclared symbol INTERLOCKED_EXCHANGE32。这里给 ISPC 等价定义：
-// ISPC 的 atomic_add_global 是 fetch-add（返回旧值），故 ADD/INCREMENT 系补回增量以对齐 C# 的 add-fetch 语义。
-// 已知限制：atomic_add_global 只接受 32 位 load/store（64 位原子在 ISPC 不可用）。
-" + IspcAtomicMacros + @"
 " + "\n#endif // __ENTJOY_ISPC_COMMON_DEFINED\n";
         }
 
-        /// <summary>
-        /// ISPC 侧 Interlocked 宏定义（拼进 EntJoyCommon.ispc）。
-        /// 单独做成普通字符串常量：C# 逐字字符串里写 <c>#</c> 开头会被当成 C# 预处理指令（CS1032），
-        /// 而 <c>\u0023</c> 在逐字字符串里不转义（CS1056）。
-        /// </summary>
-        private const string IspcAtomicMacros =
-            "#define INTERLOCKED_FETCH_ADD32(ptr, val)       atomic_add_global((ptr), (val))\n" +
-            "#define INTERLOCKED_FETCH_SUB32(ptr, val)       atomic_subtract_global((ptr), (val))\n" +
-            "#define INTERLOCKED_EXCHANGE32(ptr, val)        atomic_swap_global((ptr), (val))\n" +
-            "#define INTERLOCKED_ADD_AND_FETCH32(ptr, val)   (atomic_add_global((ptr), (val)) + (val))\n" +
-            "#define INTERLOCKED_INCREMENT_AND_FETCH32(ptr)  (atomic_add_global((ptr), 1) + 1)\n" +
-            "#define INTERLOCKED_DECREMENT_AND_FETCH32(ptr)  (atomic_subtract_global((ptr), 1) - 1)\n" +
-            "#define INTERLOCKED_COMPARE_EXCHANGE32(ptr, oldVal, newVal) atomic_compare_exchange_global((ptr), (oldVal), (newVal))\n";
+        // 标量作业和并行 lane 使用同一套运算，只改变 ISPC 的数据宽度限定。
+        private static string GenerateMathFunctions(string rate, string make) => $$"""
+
+            static {{rate}} float dot({{rate}} struct float2 a, {{rate}} struct float2 b) { return a.x * b.x + a.y * b.y; }
+            static {{rate}} float lengthsq({{rate}} struct float2 v) { return dot(v, v); }
+            static {{rate}} double length_squared_double({{rate}} struct float2 v) {
+                {{rate}} double x = ({{rate}} double)v.x, y = ({{rate}} double)v.y;
+                return x * x + y * y;
+            }
+            static {{rate}} float length({{rate}} struct float2 v) { return ({{rate}} float)sqrt(length_squared_double(v)); }
+            static {{rate}} struct float2 normalize({{rate}} struct float2 v) {
+                if (!isfinite(v.x) || !isfinite(v.y)) return {{make}}_float2(0.f, 0.f);
+                {{rate}} double squared = length_squared_double(v);
+                if (squared == 0.0d) return {{make}}_float2(0.f, 0.f);
+                {{rate}} double inverse = 1.0d / sqrt(squared);
+                return {{make}}_float2(({{rate}} float)(({{rate}} double)v.x * inverse), ({{rate}} float)(({{rate}} double)v.y * inverse));
+            }
+            static {{rate}} struct float2 abs({{rate}} struct float2 v) {
+                {{rate}} struct float2 r; r.x = abs(v.x); r.y = abs(v.y); return r;
+            }
+            static {{rate}} struct int2 abs({{rate}} struct int2 v) {
+                {{rate}} struct int2 r; r.x = abs(v.x); r.y = abs(v.y); return r;
+            }
+            static {{rate}} float entjoy_min({{rate}} float a, {{rate}} float b) { return a < b ? a : b; }
+            static {{rate}} float entjoy_max({{rate}} float a, {{rate}} float b) { return a > b ? a : b; }
+            static {{rate}} int entjoy_min({{rate}} int a, {{rate}} int b) { return min(a, b); }
+            static {{rate}} int entjoy_max({{rate}} int a, {{rate}} int b) { return max(a, b); }
+            static {{rate}} float min_ieee_f({{rate}} float a, {{rate}} float b) { return extremum_component(a, b, true); }
+            static {{rate}} float max_ieee_f({{rate}} float a, {{rate}} float b) { return extremum_component(a, b, false); }
+            static {{rate}} double min_ieee({{rate}} double a, {{rate}} double b) { return extremum_component(a, b, true); }
+            static {{rate}} double max_ieee({{rate}} double a, {{rate}} double b) { return extremum_component(a, b, false); }
+            static {{rate}} struct float2 entjoy_min({{rate}} struct float2 a, {{rate}} struct float2 b) {
+                return {{make}}_float2(min_ieee_f(a.x, b.x), min_ieee_f(a.y, b.y));
+            }
+            static {{rate}} struct int2 entjoy_min({{rate}} struct int2 a, {{rate}} struct int2 b) {
+                return {{make}}_int2(min(a.x, b.x), min(a.y, b.y));
+            }
+            static {{rate}} struct float2 entjoy_max({{rate}} struct float2 a, {{rate}} struct float2 b) {
+                return {{make}}_float2(max_ieee_f(a.x, b.x), max_ieee_f(a.y, b.y));
+            }
+            static {{rate}} struct int2 entjoy_max({{rate}} struct int2 a, {{rate}} struct int2 b) {
+                return {{make}}_int2(max(a.x, b.x), max(a.y, b.y));
+            }
+            static {{rate}} struct float2 clamp({{rate}} struct float2 v, {{rate}} struct float2 lo, {{rate}} struct float2 hi) {
+                return entjoy_min(entjoy_max(v, lo), hi);
+            }
+            static {{rate}} struct int2 clamp({{rate}} struct int2 v, {{rate}} struct int2 lo, {{rate}} struct int2 hi) {
+                return entjoy_min(entjoy_max(v, lo), hi);
+            }
+            static {{rate}} int entjoy_clamp({{rate}} int v, {{rate}} int lo, {{rate}} int hi) {
+                return min(max(v, lo), hi);
+            }
+            static {{rate}} struct float2 floor({{rate}} struct float2 v) {
+                {{rate}} struct float2 r; r.x = floor(v.x); r.y = floor(v.y); return r;
+            }
+            static {{rate}} struct float2 ceil({{rate}} struct float2 v) {
+                {{rate}} struct float2 r; r.x = ceil(v.x); r.y = ceil(v.y); return r;
+            }
+            static {{rate}} float distancesq({{rate}} float a, {{rate}} float b) { {{rate}} float d = b - a; return d * d; }
+            static {{rate}} float distancesq({{rate}} struct float2 a, {{rate}} struct float2 b) { return lengthsq(b - a); }
+            static {{rate}} float lerp({{rate}} float a, {{rate}} float b, {{rate}} float t) { return a + (b - a) * t; }
+            static {{rate}} struct float2 lerp({{rate}} struct float2 a, {{rate}} struct float2 b, {{rate}} float t) {
+                return a + (b - a) * t;
+            }
+
+            """;
+
+        private static string GenerateSystemMathFunctions()
+        {
+            var code = new System.Text.StringBuilder();
+            foreach (string name in new[] { "log10", "sinh", "cosh", "tanh" })
+            {
+                foreach (string type in new[] { "float", "double" })
+                {
+                    string native = type == "float" ? name + "f" : name;
+                    code.AppendLine($$"""
+                        extern "C" uniform {{type}} {{native}}(uniform {{type}});
+                        static uniform {{type}} entjoy_{{name}}(uniform {{type}} x) { return {{native}}(x); }
+                        static varying {{type}} entjoy_{{name}}(varying {{type}} x) {
+                            varying {{type}} result = 0;
+                            foreach_active (lane) { result = insert(result, lane, {{native}}(extract(x, lane))); }
+                            return result;
+                        }
+                        """);
+                }
+            }
+            foreach (string rate in new[] { "uniform", "varying" })
+            {
+                foreach (string type in new[] { "float", "double" })
+                {
+                    bool single = type == "float";
+                    string suffix = single ? "f" : "d";
+                    string infinity = single ? "floatbits(0x7F800000u)" : "doublebits(0x7FF0000000000000ull)";
+                    string nan = single ? "floatbits(0x7FC00000u)" : "doublebits(0x7FF8000000000000ull)";
+                    code.AppendLine($$"""
+                        static {{rate}} {{type}} entjoy_log_base({{rate}} {{type}} x, {{rate}} {{type}} baseValue) {
+                            if (isnan(x)) return x;
+                            if (isnan(baseValue)) return baseValue;
+                            if (baseValue == 1.0{{suffix}} || (x != 1.0{{suffix}} && (baseValue == 0.0{{suffix}} || baseValue == {{infinity}})))
+                                return {{nan}};
+                            return log(x) / log(baseValue);
+                        }
+                        """);
+                }
+                foreach (string type in new[] { "int8", "unsigned int8", "int16", "unsigned int16", "int", "unsigned int", "int64", "unsigned int64", "float", "double" })
+                {
+                    code.AppendLine($$"""
+                        static {{rate}} {{type}} entjoy_clamp_ordered({{rate}} {{type}} x, {{rate}} {{type}} lo, {{rate}} {{type}} hi) {
+                            return x < lo ? lo : (x > hi ? hi : x);
+                        }
+                        """);
+                }
+                foreach (string type in new[] { "float", "double" })
+                {
+                    bool single = type == "float";
+                    string bits = single ? "floatbits" : "doublebits";
+                    string sign = single ? "0x80000000u" : "0x8000000000000000ull";
+                    string limit = single ? "1e8f" : "1e16d";
+                    code.AppendLine($$"""
+                        static {{rate}} {{type}} entjoy_round_mode({{rate}} {{type}} x, uniform int mode) {
+                            switch (mode) {
+                                case 1: {
+                                    {{rate}} {{type}} whole = trunc(x);
+                                    if (abs(x - whole) < 0.5d || !isfinite(x)) return whole;
+                                    return whole + {{bits}}(intbits(({{type}})1) | (intbits(x) & {{sign}}));
+                                }
+                                case 2: return trunc(x);
+                                case 3: return floor(x);
+                                case 4: return ceil(x);
+                                default: return round(x);
+                            }
+                        }
+                        static {{rate}} {{type}} entjoy_round_digits_mode({{rate}} {{type}} x, uniform int digits, uniform int mode) {
+                            if (!(abs(x) < {{limit}})) return x;
+                            uniform {{type}} power = 1;
+                            for (uniform int i = 0; i < digits; ++i) power *= 10;
+                            return entjoy_round_mode(x * power, mode) / power;
+                        }
+                        static {{rate}} {{type}} entjoy_round_digits({{rate}} {{type}} x, uniform int digits) {
+                            return entjoy_round_digits_mode(x, digits, 0);
+                        }
+                        """);
+                }
+            }
+            return code.ToString();
+        }
+
     }
 }

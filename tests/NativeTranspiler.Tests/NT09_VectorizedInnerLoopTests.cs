@@ -99,7 +99,7 @@ public static class NT09RowMinInit {
         public void ClosestShape_KeepsInnerComputation()
         {
             var r = Emit(ClosestShape);
-            Assert.False(r.Cpp.Contains("vec_count"),
+            Assert.False(r.Cpp.Contains("__simd_end"),
                 GeneratorHarness.Fail(r, "证明不了就不该走 SIMD 批/内层向量路径"));
 
             // 内层体的 d < best 比较（有符号标量）必须保留 —— 旧产物的 n_min_ps 里没有它。
@@ -116,8 +116,8 @@ public static class NT09RowMinInit {
             // 写回 rr[ov]）⇒ 向量路径必须保留（本次修复不是"删功能"）。
             var r = Emit(RowMinShape);
             _out.WriteLine(r.Cpp);
-            Assert.Contains("n_min_ps", r.Cpp);
-            Assert.Contains("arr_ptr[j] = h;", r.Cpp);
+            Assert.Contains("n_cmp_lt_ps(candidate, best)", r.Cpp);
+            Assert.Contains("arr_ptr[j] = [](const float* rowData)", r.Cpp);
         }
 
         [Fact]
@@ -127,7 +127,7 @@ public static class NT09RowMinInit {
             // ⇒ 证明不成立 ⇒ 退标量。
             var r = Emit(RowMinNonIdentityInitShape);
             _out.WriteLine(r.Cpp);
-            Assert.False(r.Cpp.Contains("n_min_ps"),
+            Assert.False(r.Cpp.Contains("n_cmp_lt_ps(candidate, best)"),
                 GeneratorHarness.Fail(r, "累加量初值不是单位元，向量化会改语义（硬编码 FLT_MAX）"));
             Assert.True(r.Cpp.Contains("best = 5.0f") || r.Cpp.Contains("best = 5"),
                 GeneratorHarness.Fail(r, "标量回退后应保留 C# 的初值 5.0f"));

@@ -24,7 +24,7 @@ namespace EntJoy.ECS
                     {
                         var arch = allArchetypes[a];
                         if (arch == null) continue;
-                        foreach (var chunk in arch.ChunkList)
+                        foreach (var chunk in arch.ChunkListInternal)
                             for (int slot = 0; slot < chunk.EntityCount; slot++)
                                 WriteEntityJson(json, arch, chunk, slot);
                     }
@@ -71,6 +71,8 @@ namespace EntJoy.ECS
             json.WriteEndObject();
         }
 
+        // 与 Diagnostics.ReadFieldValue 的文本渲染刻意为两份：JSON 侧数字/布尔保持原始类型，
+        // 只有非有限浮点降级为字符串；合并会把这些值变成字符串，改变输出形态。
         private static void WriteDebugField(Utf8JsonWriter json, byte* p, FieldKind kind)
         {
             switch (kind)

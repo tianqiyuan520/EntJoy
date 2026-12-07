@@ -10,12 +10,16 @@ namespace NativeTranspilerFixture;
 public struct IspcVariantJob : IJobParallelFor
 {
     public NativeArray<int> Output;
+    public NativeList<int> Bias;
     public bool First, Second;
     public void Execute(int index)
     {
-        int value = index;
-        if (First) value += 1;
-        if (Second) value += 2;
+        int value = index + Bias[0];
+        for (int step = 0; step < 2; step++)
+        {
+            if (First) value += 1;
+            if (Second) value += 2;
+        }
         Output[index] = value;
     }
 }
@@ -24,12 +28,16 @@ public struct IspcVariantJob : IJobParallelFor
 public struct IspcTaskVariantJob : IJobParallelFor
 {
     public NativeArray<int> Output;
+    public NativeList<int> Bias;
     public bool First, Second;
     public void Execute(int index)
     {
-        int value = index;
-        if (First) value += 1;
-        if (Second) value += 2;
+        int value = index + Bias[0];
+        for (int step = 0; step < 2; step++)
+        {
+            if (First) value += 1;
+            if (Second) value += 2;
+        }
         Output[index] = value;
     }
 }
@@ -71,11 +79,63 @@ public unsafe struct IspcOnceJob : IJob
     public void Execute() { System.Threading.Interlocked.Increment(ref ((int*)Output.GetUnsafePtr())[0]); }
 }
 
+[NativeTranspile(Target = BackendTarget.Cpp)]
+public unsafe struct AtomicOrderCppJob : IJob
+{
+    public NativeArray<int> Data;
+    public NativeArray<long> Wide;
+
+    public void Execute()
+    {
+        var values = (int*)Data.GetUnsafePtr();
+        int cursor = 1;
+        values[0] = Interlocked.Add(value: cursor++, location1: ref values[cursor++]);
+        values[1] = Interlocked.CompareExchange(comparand: cursor++, value: cursor++, location1: ref values[cursor++]);
+        values[6] = cursor;
+        var wide = (long*)Wide.GetUnsafePtr();
+        wide[1] = Interlocked.Increment(ref wide[0]);
+        wide[2] = Interlocked.Read(ref wide[0]);
+    }
+}
+
+[NativeTranspile(Target = BackendTarget.Ispc)]
+public unsafe struct AtomicOrderIspcJob : IJob
+{
+    public NativeArray<int> Data;
+    public NativeArray<long> Wide;
+
+    public void Execute()
+    {
+        var values = (int*)Data.GetUnsafePtr();
+        int cursor = 1;
+        values[0] = Interlocked.Add(value: cursor++, location1: ref values[cursor++]);
+        values[1] = Interlocked.CompareExchange(comparand: cursor++, value: cursor++, location1: ref values[cursor++]);
+        values[6] = cursor;
+        var wide = (long*)Wide.GetUnsafePtr();
+        wide[1] = Interlocked.Increment(ref wide[0]);
+        wide[2] = Interlocked.Read(ref wide[0]);
+    }
+}
+
+[NativeTranspile(Target = BackendTarget.Ispc)]
+public unsafe struct AtomicCountIspcJob : IJobParallelFor
+{
+    public NativeArray<int> Count;
+    public void Execute(int index)
+    {
+        Interlocked.Increment(ref ((int*)Count.GetUnsafePtr())[0]);
+    }
+}
+
 public struct IspcSmallValue : IComponentData { public byte Value; }
 
 [NativeTranspile(Target = BackendTarget.Ispc)]
-public struct IspcChunkValueJob : IJobChunk
+public unsafe struct IspcChunkValueJob : IJobChunk
 {
+    public NativeArray<int>.ReadOnly Increments;
+    public NativeList<int> Extra;
+    public long* Offset;
+
     public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask)
     {
         var values = chunk.GetComponentDataNativeArray<IspcSmallValue>();
@@ -85,7 +145,7 @@ public struct IspcChunkValueJob : IJobChunk
             var cleared = original;
             cleared.Value = 0;
             values[i] = cleared;
-            byte increment = 1;
+            byte increment = (byte)(Increments[0] + *Offset + Extra[0]);
             original.Value = (byte)(original.Value + increment);
             values[i] = original;
         }
@@ -142,6 +202,22 @@ public static class IspcMethods
         for (int i = 0; i < 19; i++)
             for (int j = 0; j < 3; j++) output[i] += j;
     }
+
+    [NativeTranspile(Target = BackendTarget.Ispc, UseISPC_MT = true)]
+    public static void StopAfterFirst(NativeArray<int> output)
+    {
+        for (int i = 0; i < 19; i++)
+        {
+            output[i] = i + 1;
+            if (output[i] > 0) break;
+        }
+    }
+
+    [NativeTranspile(Target = BackendTarget.Ispc, UseISPC_MT = true)]
+    public static void CopySeries(NativeArray<int> input, NativeArray<int> output)
+    {
+        for (int i = 0; i < 19; i++) output[i] = input[i] + 1;
+    }
 }
 
 public static class IspcBackendFixture
@@ -149,13 +225,15 @@ public static class IspcBackendFixture
     public static unsafe void Run()
     {
         CheckFloatSelection();
+        using var bias = new NativeList<int>(1);
+        bias.Add(7);
         using (var output = new NativeArray<int>(17))
         {
             foreach (bool first in new[] { false, true })
             foreach (bool second in new[] { false, true })
             {
-                var single = new IspcVariantJob { Output = output, First = first, Second = second };
-                var tasks = new IspcTaskVariantJob { Output = output, First = first, Second = second };
+                var single = new IspcVariantJob { Output = output, Bias = bias, First = first, Second = second };
+                var tasks = new IspcTaskVariantJob { Output = output, Bias = bias, First = first, Second = second };
                 for (int mode = 0; mode < 4; mode++)
                 {
                     if (mode == 0) single.Run(output.Length);
@@ -163,7 +241,7 @@ public static class IspcBackendFixture
                     else if (mode == 2) tasks.Run(output.Length);
                     else tasks.Schedule(output.Length, 7).Complete();
                     for (int i = 0; i < output.Length; i++)
-                        if (output[i] != i + (first ? 1 : 0) + (second ? 2 : 0))
+                        if (output[i] != i + bias[0] + (first ? 2 : 0) + (second ? 4 : 0))
                             throw new Exception("ISPC boolean variants must agree across Run/Schedule/tasks.");
                 }
             }
@@ -175,6 +253,26 @@ public static class IspcBackendFixture
             if (onceOutput[0] != 1) throw new Exception("ISPC IJob must execute once.");
             once.Schedule().Complete();
             if (onceOutput[0] != 2) throw new Exception("ISPC scheduled IJob must execute once.");
+        }
+        for (int backend = 0; backend < 3; backend++)
+        {
+            using var data = new NativeArray<int>(new[] { 0, 0, int.MaxValue, 0, 0, 3, 0 });
+            using var wide = new NativeArray<long>(new[] { long.MaxValue, 0L, 0L });
+            var cpp = new AtomicOrderCppJob { Data = data, Wide = wide };
+            if (backend == 0) cpp.Execute();
+            else if (backend == 1) cpp.Run();
+            else new AtomicOrderIspcJob { Data = data, Wide = wide }.Run();
+            if (data[0] != int.MinValue || data[1] != 3 || data[2] != int.MinValue || data[5] != 4 || data[6] != 6)
+                throw new Exception($"Atomic argument or return value mismatch for backend {backend}.");
+            if (wide[0] != long.MinValue || wide[1] != long.MinValue || wide[2] != long.MinValue)
+                throw new Exception($"64-bit atomics did not wrap or read correctly for backend {backend}.");
+        }
+        using (var count = new NativeArray<int>(1))
+        {
+            const int length = 129;
+            var job = new AtomicCountIspcJob { Count = count };
+            job.Schedule(length, 65).Complete();
+            if (count[0] != length) throw new Exception("ISPC atomics must execute for every active lane.");
         }
         using (var counters = new NativeArray<int>(17))
         {
@@ -193,6 +291,8 @@ public static class IspcBackendFixture
                 int expected = seed;
                 for (int i = 0; i < 4; i++) expected = expected * 3 + i;
                 if (fold(&seed) != expected) throw new Exception("ISPC static method mismatch.");
+                if (NativeTranspiler.Bindings.NativeExports.Fold(seed) != expected)
+                    throw new Exception("ISPC generated binding scalar ABI mismatch.");
             }
             var expression = (delegate* unmanaged[Cdecl]<int*, int>)System.Runtime.InteropServices.NativeLibrary.GetExport(library,
                 "SharpNative_NativeTranspilerFixture_IspcMethods_Expression");
@@ -207,17 +307,37 @@ public static class IspcBackendFixture
                 for (int i = 0; i < 19; i++)
                     if (seriesOutput[i] != i + 3) throw new Exception("ISPC task ordering or partition mismatch.");
             }
+            var stop = (delegate* unmanaged[Cdecl]<int*, int, int, void>)System.Runtime.InteropServices.NativeLibrary.GetExport(library,
+                "SharpNative_NativeTranspilerFixture_IspcMethods_StopAfterFirst_mt");
+            seriesOutput.AsSpan().Clear();
+            stop((int*)seriesOutput.GetUnsafePtr(), seriesOutput.Length, 23);
+            for (int i = 0; i < seriesOutput.Length; i++)
+                if (seriesOutput[i] != (i == 0 ? 1 : 0)) throw new Exception("ISPC task partition changed the loop exit.");
+            using var views = new NativeArray<int>(40);
+            var copySeries = (delegate* unmanaged[Cdecl]<int*, int, int*, int, int, void>)System.Runtime.InteropServices.NativeLibrary.GetExport(library,
+                "SharpNative_NativeTranspilerFixture_IspcMethods_CopySeries_mt");
+            int* elements = (int*)views.GetUnsafePtr();
+            foreach (int destination in new[] { 0, 1, 21 })
+            {
+                for (int i = 0; i < views.Length; i++) elements[i] = i * 3;
+                copySeries(elements, 19, elements + destination, 19, 23);
+                for (int i = 0; i < 19; i++)
+                    if (elements[destination + i] != (destination == 1 ? i + 1 : i * 3 + 1))
+                        throw new Exception("ISPC task partition changed the result over array views.");
+            }
             foreach (bool active in new[] { false, true })
             {
                 var job = new IspcHelperMtJob { Output = seriesOutput, Active = active };
-                string variant = active ? "true" : "false";
-                var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, int, void>)System.Runtime.InteropServices.NativeLibrary.GetExport(library,
-                    $"SharpNative_Job_NativeTranspilerFixture_IspcHelperMtJob_Execute_Batch_{variant}_mt");
-                foreach (int tasks in new[] { 0, 1, 3, 23 })
+                job.Run(19);
+                CheckHelper();
+                seriesOutput.AsSpan().Clear();
+                job.Schedule(19, 7).Complete();
+                CheckHelper();
+
+                void CheckHelper()
                 {
-                    kernel(&job, 0, 19, tasks);
                     for (int i = 0; i < 19; i++)
-                        if (seriesOutput[i] != i + 3 + (active ? 10 : 20)) throw new Exception("ISPC MT helper or bool variant mismatch.");
+                        if (seriesOutput[i] != i + 3 + (active ? 10 : 20)) throw new Exception("ISPC MT helper mismatch.");
                 }
             }
         }
@@ -258,15 +378,19 @@ public static class IspcBackendFixture
                         throw new Exception($"ISPC entity mismatch at path={path}, index={i}");
             }
             var smallEntities = world.EntityManager.CreateEntities(259, typeof(IspcSmallValue));
+            using var increments = new NativeArray<int>(1);
+            using var offset = new NativeArray<long>(1);
+            increments.AsSpan()[0] = 2;
+            offset.AsSpan()[0] = 3;
             for (int path = 0; path < 2; path++)
             {
                 for (int i = 0; i < smallEntities.Length; i++)
                     world.EntityManager.SetComponent(smallEntities[i], new IspcSmallValue { Value = (byte)(i % 200) });
-                var job = new IspcChunkValueJob();
+                var job = new IspcChunkValueJob { Increments = increments.AsReadOnly(), Extra = bias, Offset = (long*)offset.GetUnsafePtr() };
                 var query = new QueryBuilder().WithAll<IspcSmallValue>();
                 if (path == 0) job.Run(query); else job.Schedule(query).Complete();
                 for (int i = 0; i < smallEntities.Length; i++)
-                    if (world.EntityManager.GetComponent<IspcSmallValue>(smallEntities[i]).Value != i % 200 + 1)
+                    if (world.EntityManager.GetComponent<IspcSmallValue>(smallEntities[i]).Value != i % 200 + 12)
                         throw new Exception($"ISPC chunk value-copy mismatch at path={path}, index={i}");
             }
             var counterEntities = world.EntityManager.CreateEntities(17, typeof(IspcCounterValue));

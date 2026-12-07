@@ -1,5 +1,3 @@
-using System.Linq;
-using System.Text.RegularExpressions;
 using Xunit;
 
 namespace NativeTranspiler.Tests;
@@ -27,10 +25,12 @@ public struct DataLoopJob : IJob {
     public void ElementwiseLoopUsesVectorBatchAndScalarTail()
     {
         var cpp = Emit("for (int i = 0; i < Count; i++) Result[i] = A[i] * B[i];");
-        Assert.Contains("for (int si = __dp_begin; si < __simd_end; si += g_simdWidthInt)", cpp);
+        Assert.Contains("for (int si = __dp_begin; si < __simd_end; si += NSIMD_WIDTH)", cpp);
+        Assert.Contains("g_simdWidthInt == NSIMD_WIDTH", cpp);
         Assert.Contains("n_load_ps(A_ptr + si)", cpp);
         Assert.Contains("n_load_ps(B_ptr + si)", cpp);
         Assert.Contains("n_store_ps(Result_ptr + si", cpp);
+        Assert.Contains("Result_length * sizeof(Result_ptr[0])", cpp);
         Assert.DoesNotContain("gathf", cpp);
         Assert.Contains("for (int i = __simd_end; i < __dp_end; ++i)", cpp);
     }
@@ -49,5 +49,15 @@ public struct DataLoopJob : IJob {
     {
         var cpp = Emit("float sum = 0.0f; for (int i = 0; i < Count; i++) sum += A[i]; Result[0] = sum;");
         Assert.DoesNotContain("__simd_end", cpp);
+    }
+
+    [Theory]
+    [InlineData("A[0]++;")]
+    [InlineData("++A[0];")]
+    public void IncrementOfSharedElementKeepsScalarLoop(string body)
+    {
+        var cpp = Emit("for (int i = 0; i < Count; i++) " + body);
+        Assert.DoesNotContain("__simd_end", cpp);
+        Assert.Contains("for (int i = 0; i < Count;", cpp);
     }
 }

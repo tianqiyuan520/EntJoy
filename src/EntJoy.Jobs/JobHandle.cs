@@ -10,6 +10,7 @@ namespace EntJoy.JobSystem
 /// </summary>
 public struct JobHandle : IEquatable<JobHandle>
 {
+    // 由 NativeTranspiler 生成的绑定代码直接读取；IVT 覆盖不到未知消费方程序集，不得收紧为 internal。
     public NativeJobHandle _nativeHandle;
     internal ManagedJobHandle _managedHandle;
 
@@ -44,14 +45,40 @@ public struct JobHandle : IEquatable<JobHandle>
     /// <summary>是否为空句柄（default(JobHandle)，两个后端均无有效依赖）。</summary>
     public bool IsNull => !_nativeHandle.IsValid && _managedHandle.Completion == null;
 
+    internal readonly bool HasNativeHandle => _nativeHandle.Slot != IntPtr.Zero;
+
+    internal readonly bool HasManagedHandle => _managedHandle.Completion != null;
+
+    /// <summary>调度前校验依赖句柄属于当前后端且仍然有效，失效句柄不得降级为无依赖。</summary>
+    internal readonly void ValidateScheduleDependency(bool nativeBackend)
+    {
+        if (HasNativeHandle && HasManagedHandle)
+            throw new InvalidOperationException("Native and Managed job handles cannot be mixed.");
+        if (nativeBackend)
+        {
+            if (HasManagedHandle)
+                throw new InvalidOperationException("Native and Managed job handles cannot be mixed.");
+            if (HasNativeHandle && !_nativeHandle.IsValid)
+                throw new InvalidOperationException("The dependsOn handle is no longer valid; it was already completed or released.");
+            return;
+        }
+        if (HasNativeHandle)
+            throw new InvalidOperationException("Native and Managed job handles cannot be mixed.");
+    }
+
+    internal JobHandle RetainForTracking()
+    {
+        if (_managedHandle.Completion != null) return this;
+        if (!_nativeHandle.IsValid) return default;
+        return new JobHandle(NativeHandleStorage.Duplicate(_nativeHandle));
+    }
+
     public void Complete()
     {
         if (_managedHandle.Completion != null) { _managedHandle.Complete(); return; }
         if (!_nativeHandle.IsValid) return;
         NativeJobScheduler.Complete(ref _nativeHandle);
     }
-
-    internal NativeJobHandle GetNativeDependency() => _nativeHandle;
 
     public static JobHandle CombineDependencies(params JobHandle[] handles)
         => CombineDependencies((ReadOnlySpan<JobHandle>)handles);
@@ -64,7 +91,10 @@ public struct JobHandle : IEquatable<JobHandle>
         bool hasManaged = false;
         for (int i = 0; i < handles.Length; i++)
         {
-            if (handles[i]._nativeHandle.IsValid) nativeCount++;
+            // Slot != 0 means the caller supplied a native dependency. Keep
+            // stale generations in the input so Combine can reject them
+            // instead of silently turning the dependency list into empty.
+            if (handles[i]._nativeHandle.Slot != IntPtr.Zero) nativeCount++;
             if (handles[i]._managedHandle.Completion != null) hasManaged = true;
         }
         if (nativeCount != 0 && hasManaged)

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using EntJoy.Collections;
 
 namespace EntJoy.ECS
 {
@@ -12,8 +13,14 @@ namespace EntJoy.ECS
         private readonly struct Layout
         {
             public readonly int Size;
+            public readonly int Alignment;
             public readonly Func<IntPtr, object> Read;
-            public Layout(int size, Func<IntPtr, object> read) { Size = size; Read = read; }
+            public Layout(int size, int alignment, Func<IntPtr, object> read)
+            {
+                Size = size;
+                Alignment = alignment;
+                Read = read;
+            }
         }
 
         private static readonly ConcurrentDictionary<Type, Layout> Layouts = new();
@@ -21,6 +28,12 @@ namespace EntJoy.ECS
             .GetMethod(nameof(Create), BindingFlags.Static | BindingFlags.NonPublic);
 
         internal static int SizeOf(Type type) => Get(type).Size;
+        internal static int AlignmentOf(Type type) => Get(type).Alignment;
+        internal static int AlignmentOf<T>() where T : struct => ValueAlignment<T>.Bytes;
+
+        internal static long Align(long offset, int alignment)
+            => checked(offset + alignment - 1) & -(long)alignment;
+
         internal static object ReadBoxed(Type type, IntPtr address) => Get(type).Read(address);
 
         internal static bool IsUnmanaged(Type type)
@@ -45,7 +58,7 @@ namespace EntJoy.ECS
         {
             if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
                 throw new ArgumentException($"Type {typeof(T)} contains managed references.");
-            return new Layout(Unsafe.SizeOf<T>(), Read<T>);
+            return new Layout(Unsafe.SizeOf<T>(), AlignmentOf<T>(), Read<T>);
         }
 
         private static object Read<T>(IntPtr address) where T : struct

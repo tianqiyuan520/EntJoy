@@ -1,13 +1,12 @@
-# 门控与环境变量契约（Gates and Flags）
+# 门控与设置键契约（Gates and Flags）
 
-本文是**对外契约**：列出所有运行期环境变量（原生 + 托管）与构建期开关，说明**默认值、语义、
-能否关闭、以及证据在哪**。改动任何一个默认值都属于**行为变更**，必须走等价性断言
-（原生 20 跑 + 转译器单测 + 夹具全断言 + 默认档发射产物逐字节比对）。
+本文是**对外契约**：列出所有运行期设置键（原生 + 托管）与构建期开关，说明**默认值、语义、
+能否关闭**。调度器配置**不再读取进程环境变量**；`ENTJOY_*` 名称仅作为设置键保留。
+改动任何一个默认值都属于**行为变更**，必须走等价性断言（原生 20 跑 + 转译器单测 + 夹具全断言 + 默认档发射产物逐字节比对）。
 
 > 运行时约束见 [运行时契约与已知边界](Runtime-Contracts-and-Known-Limitations.md)。
-> 清理后当前运行期 env 共 **43 个** = 原 41 个 + **2026-10-07 补登的 2 个**
-> （`ENTJOY_JOB_COST_CACHE`、`ENTJOY_JOB_BATCH_BY_NAME`，见 D 节 —— 它们是"对齐档"的定义开关，
-> 此前只散落在 gridsearch 的战役文档里，未进契约表）。
+> 下文表格中的 `ENTJOY_*` 是设置键名，不是环境变量来源。代码侧通过 `JobConfig.NativeSettings`
+> 或 `NativeJobScheduler.ConfigureNativeSetting` 写入；未设置时使用内置默认值。
 
 ## Relationship 验证
 
@@ -15,9 +14,17 @@ Release Gate 包含必需的 relationship-test：Linux 显式 Managed、Windows 
 
 NativeTranspiler 回归另实际编译、运行 Debug/Release 的 Relationship C++/ISPC 样例。参数、复跑入口和预算见 [RelationshipValidation](../../tools/RelationshipValidation/README.md)。
 
+## 性能门控
+
+`tools/perf-guard/perf-guard.ps1` 是性能回归门控：固定 5 项负载（`ijob_ns_per_job`、`batch_single_ns_per_job`、`chunk_job_cpp_1024_us`、`query_foreach_100k_us`、`chunk_job_cpp_100k_us`），2 worker + 关分层编译，best-of-3 取最小，对 `baseline.json` 的比值超过 **1.5×** 退出码 1。它不在 CI 里，需手工跑（`powershell -NoProfile -File tools\perf-guard\perf-guard.ps1`）。
+
+`baseline.json` 记录在提交 `e33a4f05` 的树上，`note` 字段写明录制机器、时间、CPU 负载与 worker 数。其中 `ijob_ns_per_job`、`batch_single_ns_per_job` 两臂由 `tools/JobSubmitBench` 产出，该工具未纳入版本控制，因此这两臂的数字无法从历史复现，只有同一台机器、同一份本地工具下的前后对比才成立；另外三臂由已跟踪的 `tools/EcsComparison` 产出。改门控或改基线都按"带时间戳的主张"处理，不当作不变量。
+
+最近一次读数与基线对照见 [性能基线（2026-12-01）](Performance-Baseline-20261201.md) 的 K 节：门控 PASS，三项 ECS 检查为基线的 1.29–1.47×。
+
 ## 约定
 
-- 解析时机：原生侧 `getenv` 一律在**首次调用时锁存**（函数内 `static`）⇒ 进程启动后改 env 无效。
+- 解析时机：原生配置在首次 `JobScheduler.Initialize` 时冻结；之后仅 `ENTJOY_JOB_BATCH_TABLE_DUMP` 可写。
 - 构建期开关**不会因 env 变化触发重新生成**：改它必须 `dotnet build-server shutdown` + `-t:Rebuild`。
 - **默认开的功能一律保留其 `=0` 关闭口**（那是验收与回退的入口，不是"无意义功能"）。
 
@@ -36,7 +43,6 @@ NativeTranspiler 回归另实际编译、运行 Debug/Release 的 Relationship C
 | `ENTJOY_SPIN_NEEDS_WORK` | 开 | 大自旋窗只在"注入器里还有活"时给（否则退火 park，不抢 SMT） | worker 停靠 |
 | `ENTJOY_PHYSCAP_SMALLJOB` | 开 | 小 job 的 worker 上限退到**物理核数**（避免 SMT 兄弟互抢） | 调度入口 |
 | `ENTJOY_SYSTEM_READ_WRITE_ORDER` | 开 | ECS 读→写串行化（唯一被发现的静默竞态，已修 + 4 用例） | ECS 系统调度 |
-| `ENTJOY_NATIVE_SINGLE_JOB` | 开 | 单 job 走原生快路径（`=0` 回退托管） | 托管入口 |
 
 `TILES_UNIFORM` 和 `TILE_FASTPATH` 默认覆盖非 guided 的 General 等宽区间。
 `ENTJOY_TILES_UNIFORM_ALL=0` 将两者收窄到 `cs <= 16`，用于对照验证。
@@ -76,7 +82,44 @@ doc10 时代的 `ab-aligned.ps1` 则显式 pin 关；Unity 侧无对应物（B �
 而计数器证明主线程确实参与（`assistExec` 60–699、`assistTiles` 2.8k–11.4k）
 ⇒ 该设计收益上限只有 1/(workers+1)，worker 铺满物理核后被争用抵消；**保留为 opt-in，不进默认路径**。
 
+## C2. 代码侧配置
+
+```csharp
+JobScheduler.Initialize(new JobConfig
+{
+    Workers = 8,                    // 0 = 逻辑核数 − 1
+    Guided = true, GuidedK = 4, GuidedFloor = 16,
+    MainThreadAssist = false, WorkerAffinity = false,
+    ClaimSpan = 1024,               // null = 内置默认，0 = 关闭按跨度认领
+    ClaimBatch = 4,                 // null = 内置默认
+    ClaimAdapt = true,              // null = 内置默认（开）
+});
+```
+
+`JobConfig` 字段是预设基线，始终写入原生配置；`NativeSettings` 按键覆盖同一预设。
+可空字段为 `null` 时不写该键，由内置默认值决定。
+
+`NativeSettings` 在原生启动前写入 `JobSystemConfig` 支持的设置。键沿用 `ENTJOY_*` 命名，例如 `ENTJOY_SPIN_BUSY`、`ENTJOY_TILES_PER_WORKER`、`ENTJOY_WAKE_POLL`。
+
+```csharp
+JobScheduler.Initialize(new JobConfig
+{
+    NativeSettings = new Dictionary<string, string>
+    {
+        ["ENTJOY_SPIN_BUSY"] = "2048",       // 值按字符串传，含逗号列表的设置同样支持
+        ["ENTJOY_TILES_PER_WORKER"] = "8",
+        ["ENTJOY_WAKE_POLL"] = "0",
+    },
+});
+```
+
+启动前也可单独写：`NativeJobScheduler.ConfigureNativeSetting("ENTJOY_SPIN_BUSY", "2048")`，传 `null` 清除覆盖回到内置默认；`NativeJobScheduler.GetNativeSetting(name)` 读显式设置值。未覆盖名字返回 `false`/`null`，托管回退后端恒为 `false`。除 `ENTJOY_JOB_BATCH_TABLE_DUMP` 外，原生设置必须在首次初始化前写入；初始化后再写启动型设置返回 `false`。
+
+调试面板不由调度配置控制；代码侧用 `NativeJobScheduler.LaunchDebuggerGUI()` 直接启动。
+
 ## D. 诊断 / 器械（默认关，零开销）
+
+调用 `NativeJobScheduler.Report()` 可输出本进程绑定的原生库、调度配置和统计摘要。
 
 | env | 语义 |
 |---|---|
@@ -94,6 +137,9 @@ doc10 时代的 `ab-aligned.ps1` 则显式 pin 关；Unity 侧无对应物（B �
 | `ENTJOY_BATCHID_CALLBACK` | 逐批回调（把托管异常绑定到具体 batch） |
 | `ENTJOY_DEBUG` | Dear ImGui 调试面板 |
 | `ENTJOY_DUMP_BINDINGS` | 生成器侧：dump 形参绑定 |
+
+启动期回显（`[SIMD]`、`[JOBBATCHTABLE]`、`[CLAIM*]`、`JobSystem|guided=…`、DLL 绑定自证）与收尾摘要（`[JOBPHYS]`/`[JOBGEN]`/`[JOBF6]`/`[JOBGEOM]`/`[JOBF2F4]`/`[JOBWAKE]`/`[JOBWAKEPOLL]`）默认不打印：调用 `NativeJobScheduler.Report()` 时一次性输出。
+
 | **`ENTJOY_JOB_COST_CACHE`** | `=0` **真关 JCC**（`JobCostCache`）：不再调用 `ResolveChunkSize` 的按成本求和分支，未命中批表的调用点改由 `ENTJOY_TILES_PER_WORKER` 兜底。**这是"对齐档"的两个定义开关之一**（原生初值与托管默认值都读同一 env，否则 C# 的 Initialize 会盖回去）。源码见 `JobSystem_Scheduler.cpp` / `JobSystem.cpp`；证据见 doc16 §40 |
 | **`ENTJOY_JOB_BATCH_BY_NAME`** | 按 **job 名**逐调用点钉死内批：`<JobName>:<batch>[, …]`。命中即 `ResolveChunkSize` **不被调用**（等价于 JCC 全关 + 逐调用点对齐）。名字 = 托管 `Type.Name`，指针由 `BindingsGenerator` 在 `NativeExports` 静态构造里经 `JobSystem_BindBatchName` 绑定 ⇒ **不随重编漂移、不含工程命名空间**（`ENTJOY_JOB_BATCH_TABLE` 的 RVA 键**会**随重编整组漂移且失败静默，只保留作诊断/兼容）。未绑上的名字**逐个打印** + `resolved=N/M`；默认档零噪声。证据见 doc16 §40/§46 |
 

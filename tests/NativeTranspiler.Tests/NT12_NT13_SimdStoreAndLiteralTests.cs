@@ -41,7 +41,7 @@ public static class NT13Bits {
         /// <summary>截出"向量化部分"（余数循环之前）。NT-12 用例用它做取证。</summary>
         private static string VectorizedPart(EmitResult r)
         {
-            var m = Regex.Match(r.Cpp, @"for \(int \w+ = vec_count;");
+            var m = Regex.Match(r.Cpp, @"for \(int \w+ = __simd_end;");
             return m.Success ? r.Cpp.Substring(0, m.Index) : r.Cpp;
         }
 

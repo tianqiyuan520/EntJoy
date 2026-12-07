@@ -29,7 +29,6 @@
 
 ```powershell
 & .\tools\JobSystemBugTests\Stage1_CSharpBridge\bin\Release\net8.0\Stage1_CSharpBridge.exe
-& .\tools\JobSystemBugTests\Stage2_BatchLifetime\build\Release\Stage2_BatchLifetime.exe
 & .\tools\JobSystemBugTests\Stage3_SchedulerLifecycle\build\Release\Stage3_SchedulerLifecycle.exe
 & .\tools\JobSystemBugTests\Stage6_CppExceptionSafety\build\Release\Stage6_CppExceptionSafety.exe
 & .\tests\NativeDll.Tests\build\Release\JobSystemTests.exe
@@ -46,13 +45,11 @@ dotnet run --project tools\JobSystemStressTest.CSharp\JobSystemStressTest.CSharp
 - `JobSystemTests.exe`：fresh Release exit 0，全部测试通过（约 19.50s）。
 - `ChaseLevIntegrationTests.exe`：fresh Release exit 0，5 项通过（约 265ms）。
 - `AssistLifetimeTests.exe`：fresh Release exit 0（约 238ms）。
-- `ImplicitBatchTests.exe`：fresh Release exit 0，全部测试通过（约 234ms）。
 - `Stage6_CppExceptionSafety`：fresh Release exit 0，9/9 通过（约 218ms）。
 - `JobSystemStressTest.exe`：fresh Release 20 项通过，3,868,400 jobs，约 26.46s。
   与阶段 0 的 22.48s/22.69s 记录不是同一次构建环境，只比较 wall time，
   未测完整 tasks/sec 与 P50/P95/P99，不能据此宣称性能门槛通过。
 - `Stage1_CSharpBridge` Release：3/3 通过。
-- `Stage2_BatchLifetime` Release：3/3 通过。
 - `Stage3_SchedulerLifecycle` Release：3/3 通过。
 - `Stage4_AbiCompatibility`：2/2 通过。
 - `JobSystemStressTest.CSharp`：使用新 ABI DLL 后 Managed + Native 全部通过，总计约 67.51s。
@@ -103,7 +100,7 @@ P/Invoke（纳秒级）。无显著回退，但完整「吞吐回退 <1%」签�
 
 `.github/workflows/jobsystem-ci.yml` 当前覆盖：
 
-- ✅ C++ 调度器：直接编译 7 个核心源文件跑 JobSystemTests / ChaseLevIntegrationTests / AssistLifetimeTests / ImplicitBatchTests / Stage6·7·9·10（Windows），以及 ASAN/TSAN（Linux）；
+- ✅ C++ 调度器：直接编译 7 个核心源文件跑 JobSystemTests / ChaseLevIntegrationTests / AssistLifetimeTests / Stage6·7·8·9（Windows），以及 ASAN/TSAN（Linux）；
 - ✅ C# 编译：`dotnet build EntJoy.Jobs.csproj`；
 - ✅ C# 旧 ABI fallback：Stage11（缺 ABI export / 版本不匹配 → Managed fallback）。
 

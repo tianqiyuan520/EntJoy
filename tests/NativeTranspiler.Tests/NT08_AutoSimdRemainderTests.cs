@@ -41,11 +41,10 @@ public static class NT08Math {
     }
 }";
 
-        /// <summary>截出"余数循环"（从 <c>for (int x = vec_count; …)</c> 起到文件尾）。</summary>
         private static string RemainderLoop(EmitResult r)
         {
-            var m = Regex.Match(r.Cpp, @"for \(int \w+ = vec_count;");
-            Assert.True(m.Success, GeneratorHarness.Fail(r, "产物里找不到余数循环头 `for (int x = vec_count;`"));
+            var m = Regex.Match(r.Cpp, @"for \(int \w+ = __simd_end;");
+            Assert.True(m.Success, GeneratorHarness.Fail(r, "产物里找不到从 SIMD 结束位置执行的标量循环"));
             return r.Cpp.Substring(m.Index);
         }
 
@@ -71,18 +70,18 @@ public static class NT08Math {
 
             Assert.False(tail.Contains("MathF.Max("),
                 GeneratorHarness.Fail(r, "余数循环把 C# 的 `MathF.Max(` 原样泄漏进 C++:\n" + tail));
-            Assert.True(tail.Contains("::fmaxf("),
+            Assert.True(tail.Contains("EntJoy::Mathematics::maxIeeeF("),
                 GeneratorHarness.Fail(r, "余数循环没有走真转译器的 MathF 映射:\n" + tail));
         }
 
-        /// <summary>余数循环仍必须是"从 vec_count 到上界"的正确区间（不能把整段循环改坏）。</summary>
         [Fact]
-        public void RemainderLoop_HeaderUnchanged()
+        public void RemainderLoop_UsesTheOriginalUpperBound()
         {
             var r = GeneratorHarness.EmitFor(SetBits);
             var tail = RemainderLoop(r);
             var header = tail.Split('\n')[0].Trim();
-            Assert.Equal("for (int i = vec_count; i < n; i++)", header);
+            Assert.Contains("const int __dp_end = n;", r.Cpp);
+            Assert.Equal("for (int i = __simd_end; i < __dp_end; ++i) {", header);
             Assert.Contains("m_ptr[i] |=", tail);
         }
     }

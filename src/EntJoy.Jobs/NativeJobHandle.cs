@@ -18,7 +18,6 @@ namespace EntJoy.JobSystem
         public IntPtr Handle => Slot == IntPtr.Zero ? IntPtr.Zero : NativeHandleStorage.GetHandle(this);
         public bool IsValid => Slot != IntPtr.Zero && Handle != IntPtr.Zero;
         internal IntPtr RetainForUse() => NativeHandleStorage.Retain(this);
-        internal bool IsCompletedFast => NativeHandleStorage.IsCompleted(this);
         public bool Equals(NativeJobHandle other) => Slot == other.Slot && Generation == other.Generation;
         public override bool Equals(object obj) => obj is NativeJobHandle other && Equals(other);
         public override int GetHashCode() => HashCode.Combine(Slot, Generation);

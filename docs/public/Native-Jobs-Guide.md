@@ -8,6 +8,8 @@
 
 ## 1. 先选消费方式
 
+原生编译任务根据源目录、目标架构、工具集和生成工程文件检查 CMake 配置。任务等待 CMake 退出，并发读取标准输出和标准错误，完整收集诊断后返回退出码。构建耗时由工具执行情况决定。
+
 | 方式 | 适用 | 前置 |
 |---|---|---|
 | **NuGet 包**（推荐仓库外项目） | `PackageReference` 一条引用 `EntJoy.ECS`（含 ECS）或 `EntJoy.Jobs`（只写 Job） | 写 `[NativeTranspile]` 需本机 **CMake + MSVC（或 ClangCL）**；ISPC 可选。不写 native job 则**零工具链** |
@@ -53,6 +55,7 @@ new AddJob { Values = values, Delta = 1 }.Schedule(values.Length, 64).Complete()
   托管类型（`string`、class、普通数组、委托、`switch` 表达式、`static readonly` 引用类型）会被**拦截并给出替代写法**（NT003/NT006），不会静默跳过。
 - **不要用 `unchecked { }` 等未支持构造**：生成器会写出 `__ENTJOY_UNSUPPORTED_*` 标记，`NativeCompileTask` **拒绝编译**（构建失败，报错含文件与行号），避免"编过但算了个寂寞"。
 - **调度 API 由生成器提供**：同一 job 在"托管执行"与"native 执行"下结果必须一致（`tests/NuGetConsumer` 里就有这种成对断言）。
+- **取 Span 就完成登记，读写按方法区分**：`AsSpan()` 按**写**登记，`AsReadOnlySpan()` 按**读**登记。只读访问必须用 `AsReadOnlySpan()`——两个只读方都用 `AsSpan()` 会被判定为两个并行 job 交叉写同一容器并抛异常。
 
 ### 2.2 六种形态对照
 
@@ -95,14 +98,16 @@ public struct MyJob : IJobParallelFor { … }
 | `IJobChunk`/`IJobEntity` + `UseISPC_MT` | 已弃用：chunk 级并行度由调度器跨 chunk 提供，chunk 内再开 ISPC 任务会与外层线程池嵌套（实测死锁且慢 70–80×）。要更多并行度用 `ScheduleWithWorkerCapAndRangeSize` 切 range | NT038 / NT037 |
 
 | `IJobParallelForBatch` | 仅 Cpp 且不带 AutoSIMD | NT025 |
-| `AutoSIMD = Enabled`（`IJobParallelFor`/`IJobFor`/`IJob`） | 实测整步比标量基线**慢 ~10%** ⇒ 默认 **error**；要开必须在项目里显式声明 `<EntJoyAutoSimdMeasured>true</EntJoyAutoSimdMeasured>` | **NT024**（error） |
-| `AutoSIMD = Enabled` 但 body 命中"不可向量化"判据 | `Interlocked.*` / `UnsafeUtility.ArrayElementAsRef` / 用户静态辅助函数被喂 varying 实参 / 裸指针+varying 下标+宽元素 ⇒ 整段退回 **per-lane 标量循环**（产物正确但 0 个 `simd_mask`） | **NT031**（error，2026-09-27 新增） |
+| `AutoSIMD = Enabled`（`IJobParallelFor`/`IJobFor`/`IJob`） | 可用于满足向量化约束的 C++ 作业，以各自的输入和目标架构衡量收益 | 见 NT031 |
+| `AutoSIMD = Enabled` 但 body 命中"不可向量化"判据 | `Interlocked.*` / `UnsafeUtility.ArrayElementAsRef` / 用户静态辅助函数被喂 varying 实参 / 裸指针+varying 下标+宽元素 ⇒ 整段退回 **per-lane 标量循环**（产物正确但 0 个 `simd_mask`） | **NT031**（error） |
 
-**两个"能编但没用"的坑**：`AutoSIMD = Enabled` 在 `IJobParallelFor`/`IJobFor`/`IJob` 上实测比标量基线慢 ~10% ⇒ **NT024**（error）；body 命中不可向量化判据时整段退回 per-lane 标量 ⇒ **NT031**（error）。`MathPrecision` 三档都生效（Fastest 多项式 / High double lane / IEEE 逐 lane libm），不设诊断。样例项目 `samples/EntJoySample` 因它的 AutoSIMD job 就是被 `tools/AutoSIMDVerify`(26/26)+`tools/AutoSIMDEdgeCases`(143/143) 逐值对照过的被测对象，显式打开了 `EntJoyAutoSimdMeasured`。详见边界文档 §4。
+`MathPrecision` 控制 AutoSIMD 数学实现的精度策略。生成器遇到当前不支持向量化的表达式时报告 NT031。数值规则及边界见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)。
 
 ### 2.4 混合 ECS 与 native
 
-同一个 job 既能以托管方式运行、也能以 native 方式运行：**不带** `[NativeTranspile]` 的版本走 C# 路径，**带**的版本走 native。这是做 parity 校验最省事的方式（`tests/NuGetConsumer` 的 `[3b]/[3c]` 就是这么写的）。
+`[NativeTranspile]` 的作业通过生成绑定调度。对应的生成模块可用时执行原生内核，模块不可用时由已生成的托管适配器调用同一份 `Execute`。缺少托管适配器的入口会明确报错。未标记的 `IJobChunk` 和 `IJobEntity` 使用托管执行体。`JobScheduler.IsNative` 描述调度器，`NativeJobScheduler.CanUseTranspiledJobs` 和 `CanUseIspcJobs` 描述生成内核的可用性。
+
+通过普通调度 API 提交依赖，完成作业后再读取输出。需要跨块随机读取时，使用 [实体定位示例](../../samples/EntJoySample/12_EntityNativeLookup/EntityLookupExample.cs) 中的 `NativeEntityLookup`，并在结构变更后重新获取视图。
 
 ---
 
@@ -127,27 +132,26 @@ CMake 编译目标、以及把 `NativeDll.dll`/`NativeTranspiled.dll` 复制到�
 
 ### 3.2 C# 侧安全宏（与 native 无关，但常一起配）
 
-`EntJoy.Collections` 在 **Debug** 定义 `ENTJOY_SAFETY`（句柄 + 边界检查）、**Release** 定义 `ENTJOY_SAFETY_BOUNDS`（仅边界）；
-全关可 `-p:DefineConstants=` 覆盖，完整开启可 `-p:DefineConstants=ENTJOY_SAFETY`。
+`EntJoy.Collections` 在 **Debug** 定义 `ENTJOY_SAFETY`，在 **Release** 定义 `ENTJOY_SAFETY_BOUNDS`。两者启用同一组安全检查，并使用相同的容器布局。Debug 额外记录分配调用栈。基准测试可以用 `-p:DefineConstants=` 关闭宏控制的检查。
 
 ### 3.3 生成的 CMake 可配选项
 
-生成的 `NativeTranspiler_Generated/CMakeLists.txt` 暴露：
+生成目录下的 `CMakeLists.txt` 提供以下选项。
 
 | 选项 | 取值 | 默认 |
 |---|---|---|
 | `NATIVE_SIMD_LEVEL` | `AUTO` / `AVX2` / `AVX` / `SSE4` / `NEON` / `SCALAR` | `AUTO`（x86_64→AVX2，arm64→NEON） |
 | `NATIVE_SIMD_MATH_PRECISION` | `1` Fastest / `2` High / `3` IEEE | `1` |
-| `ENTJOY_ENABLE_SENTINEL` | `ON`/`OFF`：对齐 C# Debug 容器布局增 8B 字段 | `OFF`（当前 C# 侧无内嵌 sentinel 字段，保持 OFF） |
 
-传参方式：`cmake -S NativeTranspiler_Generated -B build -DNATIVE_SIMD_LEVEL=AVX2`。正常构建走 MSBuild 任务，自动调用 CMake；
-需要手动调优时可用生成的 `run_clangcl.bat`（ClangCL 工具链脚本）或自己 configure。
+正常构建由 MSBuild 自动调用 CMake。手动配置可以执行 `cmake -S <生成目录> -B build -DNATIVE_SIMD_LEVEL=AVX2`，或使用生成目录中的 `run_clangcl.bat`。
 
 ### 3.4 产物与目录布局
 
+默认生成目录为 `$(IntermediateOutputPath)/n<构建输入哈希>`。项目、配置、目标框架、RID 和条件编译符号等输入参与目录选择。排查生成代码时，可从构建输出中的 `Checking native code directory` 找到本次目录。也可设置 `EntJoyNativeCodeGenDir`，路径末尾须带目录分隔符。
+
 ```
 <项目>/
-├─ NativeTranspiler_Generated/          # 生成物（不应手工编辑；已默认从编译中排除）
+├─ obj/<Cfg>/<TFM>/n<hash>/             # 默认 MSBuild 生成目录，随中间产物重建
 │  ├─ SharpNative_Job_*.cpp             # 每个 job 一个 TU：实现 + adapter + Get_*Ptr 导出
 │  ├─ SharpNative_*.h / *.cpp           # 静态方法入口（dllexport）与内联 helper（static inline）
 │  ├─ <类型>.h / *.ispc                 # 用户结构体定义（ISPC 侧仅 Target=Ispc）
@@ -157,7 +161,7 @@ CMake 编译目标、以及把 `NativeDll.dll`/`NativeTranspiled.dll` 复制到�
 │  ├─ generator.stamp                   # 生成器内容哈希（陈旧门控用）
 │  ├─ native_compile.hash               # 原生依赖内容哈希（增量跳过 CMake 用）
 │  └─ build/Release/                    # NativeDll.dll + NativeTranspiled.dll
-└─ bin/<Cfg>/net8.0/                    # 运行期需要 NativeDll.dll 与 NativeTranspiled.dll 同目录
+└─ bin/<Cfg>/<TFM>/                     # 运行时 DLL 和布局清单
 ```
 
 包模式下的对应位置（`EntJoy.Jobs` 包内）：
@@ -184,26 +188,29 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 
 ### 3.6 原生直调与"注册时机"（自动 / 手动）——**AOT 友好**
 
-带 `[NativeTranspile]` 的 job 被调度时，框架会优先走**原生内核直调**（省掉
-`native → managed → native` 反向转换；对单任务 job 而言，这还决定了它**跑的是原生内核还是托管 JIT 代码**）。
-这要求"job 类型 → 原生 adapter 指针 + 字段写入器"的**注册先于首次调度**。转译器为此生成**两种**用法：
+带 `[NativeTranspile]` 的 job 被调度时只有**一条**提交路径：`AllocContextFor` 分配上下文 →
+托管 thunk → 原生内核。生成扩展 `job.Schedule(...)` 直接持有该 job 的入口函数指针，
+泛型 `JobScheduler.Schedule<T>` 走同一套 thunk，两者没有分叉。
+
+生成代码仍需在**首次调度前**把两类表登记好，由 `NativeExports.EnsureNativeJobRegistrations()` 完成：
+
+| 登记项 | 作用 |
+|---|---|
+| `RegisterJobFieldWriter` | 每 job 的逐字段 ctx 写入器，chunk 路径 `CreateChunkContextBlock` 按它填上下文 |
+| `BindNativeJobBatchName` | 把 `ENTJOY_JOB_BATCH_BY_NAME` 里按 job 名登记的批表槽位绑到该 job 实际的派发指针 |
 
 | 方式 | 怎么做 | 适用 |
 |---|---|---|
-| **自动（默认，推荐）** | **什么都不用做**。生成代码里有一个标了 `[ModuleInitializer]` 的
-`NativeExports.EnsureNativeJobRegistrations()`，运行时在**程序集加载时**自动调用一次 | 绝大多数项目（含 Unity IL2CPP / AOT：转译器只在目标框架**存在**该特性时才发射它） |
-| **手动（兜底 / 需要确定性顺序）** | 在启动处显式调用一次<br>`NativeTranspiler.Bindings.NativeExports.EnsureNativeJobRegistrations();` | ① 目标框架无 `[ModuleInitializerAttribute]`（如 `netstandard2.x` / `net472`）；② IL2CPP/裁剪（trimming）环境下你希望**确定性**地自己控制时机；③ 调优/排错时想显式钉住 |
-| **关闭直调（回退托管）** | 设环境变量 `ENTJOY_NATIVE_SINGLE_JOB=0` | 对照实验 / 出问题时的回退阀 |
+| **自动（默认，推荐）** | **什么都不用做**。该方法标了 `[ModuleInitializer]`，程序集加载即调用一次 | 绝大多数项目（含 AOT：转译器只在目标框架**存在**该特性时才发射它） |
+| **手动（兜底 / 需要确定性顺序）** | 在启动处显式调用一次<br>`NativeTranspiler.Bindings.NativeExports.EnsureNativeJobRegistrations();` | ① 目标框架无 `[ModuleInitializerAttribute]`（如 `netstandard2.x` / `net472`）；② IL2CPP/裁剪下要自己控制时机 |
 
-- **幂等**：`EnsureNativeJobRegistrations()` 只触发一次类型静态构造，可放心重复调用（例如每个启动路径都调一次）。
-- **怎么确认真的生效**：stderr 上会有自证横幅
+- **幂等**：按 `DelegateCacheGeneration` 去重，同一代次重复调用是空操作；换句柄后框架通过重载回调重跑本方法。
+- **怎么确认真的生效**：`ENTJOY_DIAG_NATIVE_BIND=1` 时 stderr 上会有自证横幅
   ```
-  [NATIVEJOB] single-job native direct-dispatch: on (default ...; =0 falls back to managed thunk)
-  [NATIVEJOB] native direct-dispatch wired: <JobName> (ctx=NB)
-  [NATIVEJOB] IJobFor index-shaped native adapter wired: <JobName> (ctx=NB)
-  [NATIVEJOB] first native direct-dispatch: <JobName>        ← 运行时**真的**走了原生
+  [NATIVEJOB] batch-by-name binding: wired (name = managed Type.Name -> the exact dispatch function pointer)
+  [NATIVEJOB] batch-by-name bound: <JobName> -> 0x<ptr> (ENTJOY_JOB_BATCH_BY_NAME entry)
   ```
-  `ENTJOY_NATIVE_SINGLE_JOB=0` 时只有 `wired`、没有 `first native direct-dispatch` —— 这就是"回退生效"的判据。
+  没有设 `ENTJOY_JOB_BATCH_BY_NAME` 时只出现第一条，属正常（没有需要绑的槽位）。
 - **AOT / IL2CPP 说明（为什么这个设计是 AOT 友好的）**：
   1. **无反射**：注册走 `typeof(T)` 的静态泛型缓存与字典，不用 `MakeGenericType` / `Activator` / `Assembly.GetTypes`；
   2. **无泛型实例化爆炸**：只在已编译的泛型形参上做查表；
@@ -227,7 +234,7 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 | `error CS0234/CS0246: EntJoy.ECS / World / ChunkJobData 不存在` | 这是"生成物耦合 ECS 但项目没引用 ECS"。看是否有 **NT030** warning 指名了具体泄漏符号；若只是你自己用了 ECS 类 job，则 `PackageReference EntJoy.ECS` / 加 `ProjectReference` |
 | 构建失败并报 `silently-degraded` / `__ENTJOY_UNSUPPORTED_*` | job 体内用了未支持的构造（如 `unchecked { }`）。报错含文件与行号；改成支持写法或换 job 边界 |
 | `Native output missing (NativeTranspiled.dll)` 后 CMake 失败 | 看是否有 CMake/MSVC 错误；ISPC job 需要 `ispc` 在 `PATH` |
-| 改了生成器但产物没更新（无提示） | 生成器陈旧门控 warning；按边界文档 §6 的配方删 `obj/<Cfg>` + `NativeTranspiler_Generated/build` + `native_compile.hash` 再构建 |
+| 需要强制重新生成原生代码 | 删除对应配置的中间输出目录 `obj/<Cfg>` 后重新构建。使用自定义生成目录时，清除该目录下的生成产物后重新构建。 |
 | 生成的 CMakeLists 路径不对/没更新 | 检查 `CompilerVisibleProperty` 是否声明了 `EntJoyNativeDllDir`（§3.1 的坑） |
 | 数组 job 的 `Schedule_*` 找不到 `world` 参数 | 数组 job 无 World 概念；多 World 只对 ECS 类 job 有意义（§2.2） |
 | job 标了 `[NativeTranspile]` 但性能像托管 | 看 stderr 有没有 `[NATIVEJOB] first native direct-dispatch: <Job>`：**没有**说明注册晚于首次调度（AOT/裁剪下常见）⇒ 在启动处显式调 `NativeExports.EnsureNativeJobRegistrations()`（§3.6） |
@@ -245,4 +252,17 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 | ECS + native（chunk / entity / 数组） | `tests/NuGetConsumer`（`PackageReference EntJoy.ECS`，原生 vs 托管成对断言） |
 | 生成器回归夹具（含负向门控） | `tools/NativeTranspilerFixture`（`dotnet run` + `negative-check.ps1`） |
 | ISPC / AutoSIMD / 性能对比 | `samples/EntJoySample/03_NativeTranspiler`、`02_IJobChunkECS/IJobChunkMoveCompareTest` |
+| 带依赖的 `IJobEntity` 与原生定位 | [调度示例](../../samples/EntJoySample/18_IJobEntityScheduling/IJobEntitySchedulingSample.cs) · [定位示例](../../samples/EntJoySample/12_EntityNativeLookup/EntityLookupExample.cs) |
 | 一键验证包消费链路 | `powershell -File tests\NuGetConsumer\run.ps1` |
+
+## 提交与执行的当前约定
+
+- 首次提交自动启动调度器。需要配置工作线程、认领和诊断时，在首次提交前调用 `JobScheduler.Initialize(JobConfig)`。
+- `Schedule` 返回可作为依赖的句柄，`Run` 在当前调用中同步完成。依赖方的 `Complete()` 只传播其自身的作业异常，需要观察上游异常时也完成上游句柄。
+- 使用 `NativeJobScheduler.Report()` 显式输出原生运行时装载信息与调度统计。
+
+## 原生模块热重载
+
+将宿主和待替换的 `NativeTranspiled` 构建输出放在不同目录。用 `NativeHotReloadWatcher.Start()` 监视构建目录，在上一批作业 `Complete()` 后调用 `TryProcessPending(...)`。通过 `NativeReloadResult.Outcome` 和 `Message` 显示换入结果，成功时 `Generation` 反映绑定缓存的代次。候选库须通过 ABI、组件布局和导出绑定校验。退出时释放 watcher。
+
+宿主与内核源码见 [热重载参考](../../samples/EntJoySample/13_HotReload)，自动验收见 [HotReload.Tests](../../tests/HotReload.Tests)。

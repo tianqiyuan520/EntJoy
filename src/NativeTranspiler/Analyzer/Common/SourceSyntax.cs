@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 
 namespace NativeTranspiler.Analyzer.Common
@@ -39,6 +40,20 @@ namespace NativeTranspiler.Analyzer.Common
 
         public static Optional<object?> Constant(SemanticModel model, SyntaxNode node)
             => Original(model, node) is SyntaxNode source ? model.GetConstantValue(source) : default;
+
+        internal static ArgumentSyntax[] ParameterOrder(IMethodSymbol method, InvocationExpressionSyntax invocation)
+        {
+            var args = invocation.ArgumentList.Arguments;
+            if (!args.Any(arg => arg.NameColon != null)) return args.ToArray();
+            var ordered = new ArgumentSyntax[args.Count];
+            for (int i = 0; i < args.Count; i++)
+            {
+                string? name = args[i].NameColon?.Name.Identifier.ValueText;
+                int ordinal = name == null ? i : method.Parameters.First(parameter => parameter.Name == name).Ordinal;
+                ordered[ordinal] = args[i];
+            }
+            return ordered;
+        }
 
         private sealed class OriginRewriter : CSharpSyntaxRewriter
         {

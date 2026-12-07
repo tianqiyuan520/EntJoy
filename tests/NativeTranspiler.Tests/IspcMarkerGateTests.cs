@@ -92,6 +92,9 @@ public struct IspcSendEventNewJob : IJobChunk
             _out.WriteLine(result.DiagnosticSummary);
             _out.WriteLine(result.Cpp);
             Assert.DoesNotContain(Marker, result.Cpp);
+            Assert.Contains("0 < __eventBufferCount", result.Cpp);
+            Assert.Contains("->elementSize == sizeof(uniform LIspcEvt2)", result.Cpp);
+            Assert.Matches(@"_idx >= 0 && [^\r\n]+_idx < [^\r\n]+->capacity", result.Cpp);
         }
     }
 }

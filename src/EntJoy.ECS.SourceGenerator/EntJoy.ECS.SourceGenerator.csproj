@@ -6,6 +6,7 @@
          IsPackable=false 来自 src\Directory.Build.props。 -->
     <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
     <LangVersion>preview</LangVersion>
+    <Nullable>enable</Nullable>
   </PropertyGroup>
 
   <ItemGroup>
@@ -18,6 +19,11 @@
     <!-- 诊断规则发布跟踪（消除 RS2008） -->
     <AdditionalFiles Include="AnalyzerReleases.Shipped.md" />
     <AdditionalFiles Include="AnalyzerReleases.Unshipped.md" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\Analyzer\ExecuteMethodSelector.cs" Link="Analyzer\ExecuteMethodSelector.cs" />
+    <Compile Include="..\Shared\Analyzer\JobIdentifier.cs" Link="Analyzer\JobIdentifier.cs" />
   </ItemGroup>
 
 </Project>

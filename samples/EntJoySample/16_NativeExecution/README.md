@@ -6,14 +6,13 @@
 
 ## 运行
 
-需要 .NET 8、CMake、Visual Studio C++ 工具链与 PATH 中的 ISPC。在仓库根目录执行：
+本目录提供 API 参考源码。可执行的原生列布局、随机定位和作业验收可从仓库根目录运行：
 
 ```powershell
-dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-incremental -p:ENTJOY_STARTUP=EntJoySample.NativeExecution.Program
-.\bin\EntJoySample.exe
+dotnet run --project tools/NativeTranspilerFixture/NativeTranspilerFixture.csproj -c Release
 ```
 
-成功输出 `PASS: native execution examples.`。本例核对结果，不测量性能。
+完整的样例构建说明见 [EntJoySample](../README.md#构建与运行)。
 
 ## 内容
 

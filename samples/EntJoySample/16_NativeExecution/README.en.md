@@ -6,14 +6,13 @@ Native job examples covering column views, combined dependencies, context owners
 
 ## Run
 
-Requires .NET 8, CMake, Visual Studio C++ tools, and ISPC on PATH. Run from the repository root:
+This directory contains API reference source. Run the native code, column layout, and entity lookup checks from the repository root:
 
 ```powershell
-dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-incremental -p:ENTJOY_STARTUP=EntJoySample.NativeExecution.Program
-.\bin\EntJoySample.exe
+dotnet run --project tools/NativeTranspilerFixture/NativeTranspilerFixture.csproj -c Release
 ```
 
-Success prints `PASS: native execution examples.`. This sample checks results rather than measuring performance.
+See [EntJoySample](../README.en.md#build-and-run) for build requirements and runnable examples.
 
 ## Contents
 

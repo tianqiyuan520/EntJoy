@@ -8,40 +8,38 @@ using System.Linq;
 
 namespace NativeTranspiler.Analyzer.Common
 {
-    internal static class DataParallelLoop
+    internal sealed class DataParallelLoop
     {
-        /// <summary>
-        /// 方法体是否"恰好一个可并行化的逐元素循环"。
-        /// 成立时返回该循环的元素级范围，可直接发射成 <c>foreach (v = start ... end)</c>。
-        /// </summary>
-        public static bool TryGetSole(BlockSyntax body, SemanticModel model,
-            out ForStatementSyntax loop, out string loopVar,
-            out ExpressionSyntax startExpr, out ExpressionSyntax boundExpr)
+        public ForStatementSyntax Loop { get; }
+        public string Counter { get; }
+        public IntForLoop Range { get; }
+        private readonly List<(string Left, string Right)> _possibleAliases;
+
+        private DataParallelLoop(ForStatementSyntax loop, string counter, IntForLoop range,
+            List<(string Left, string Right)> possibleAliases)
         {
-            loop = null;
-            loopVar = null;
-            startExpr = null;
-            boundExpr = null;
+            Loop = loop;
+            Counter = counter;
+            Range = range;
+            _possibleAliases = possibleAliases;
+        }
 
-            if (body.Statements.Count != 1 || body.Statements[0] is not ForStatementSyntax candidate)
-                return false;
-            if (!IntForLoop.TryAnalyze(candidate, model, out var info))
-                return false;
-            if (info.Step != 1 || info.Comparison != SyntaxKind.LessThanExpression)
-                return false;
-            if (candidate.Declaration?.Variables.Count != 1)
-                return false;
-            string name = candidate.Declaration.Variables[0].Identifier.Text;
-            if (!IsUniformScalarExpression(info.Start, model) || !IsUniformScalarExpression(info.Bound, model))
-                return false;
-            if (!IsLaneIndependentLoopBody(candidate.Statement, name, model))
-                return false;
+        public static DataParallelLoop? AnalyzeSole(BlockSyntax body, SemanticModel model, bool requireSameIndex = false)
+            => body.Statements.Count == 1 && body.Statements[0] is ForStatementSyntax loop
+                ? Analyze(loop, model, requireSameIndex) : null;
 
-            loop = candidate;
-            loopVar = name;
-            startExpr = info.Start;
-            boundExpr = info.Bound;
-            return true;
+        public static DataParallelLoop? Analyze(ForStatementSyntax loop, SemanticModel model, bool requireSameIndex = false)
+        {
+            if (!IntForLoop.TryAnalyze(loop, model, out var info)
+                || info.Step != 1 || info.Comparison != SyntaxKind.LessThanExpression
+                || model.GetTypeInfo(info.Bound).ConvertedType?.SpecialType != SpecialType.System_Int32
+                || !IsUniformScalarExpression(info.Start, model) || !IsUniformScalarExpression(info.Bound, model))
+                return null;
+            var variable = loop.Declaration!.Variables[0];
+            var counter = model.GetDeclaredSymbol(variable);
+            var possibleAliases = new List<(string, string)>();
+            return TryAnalyzeLoopBody(loop.Statement, counter, model, possibleAliases, requireSameIndex)
+                ? new DataParallelLoop(loop, variable.Identifier.ValueText, info, possibleAliases) : null;
         }
 
         /// <summary>循环变量与边界的取值在 gang 内一致（字面量、参数、字段、循环外局部及其算术）。</summary>
@@ -53,23 +51,31 @@ namespace NativeTranspiler.Analyzer.Common
                 case ParenthesizedExpressionSyntax paren:
                     return IsUniformScalarExpression(paren.Expression, model);
                 case CastExpressionSyntax cast:
-                    return IsUniformScalarExpression(cast.Expression, model);
+                    return IsBuiltIn(cast, model)
+                        && IsUniformScalarExpression(cast.Expression, model);
                 case IdentifierNameSyntax id:
-                    return model.GetSymbolInfo(id).Symbol is IParameterSymbol or IFieldSymbol or ILocalSymbol;
+                    return model.GetSymbolInfo(id).Symbol is IParameterSymbol { RefKind: RefKind.None }
+                        or IFieldSymbol { IsVolatile: false } or ILocalSymbol { RefKind: RefKind.None };
                 case BinaryExpressionSyntax bin:
-                    return IsUniformScalarExpression(bin.Left, model) && IsUniformScalarExpression(bin.Right, model);
-                case PrefixUnaryExpressionSyntax unary:
-                    return IsUniformScalarExpression(unary.Operand, model);
+                    return IsBuiltIn(bin, model)
+                        && IsUniformScalarExpression(bin.Left, model) && IsUniformScalarExpression(bin.Right, model);
+                case PrefixUnaryExpressionSyntax unary when unary.Kind() is SyntaxKind.UnaryMinusExpression
+                    or SyntaxKind.UnaryPlusExpression or SyntaxKind.BitwiseNotExpression or SyntaxKind.LogicalNotExpression:
+                    return IsBuiltIn(unary, model) && IsUniformScalarExpression(unary.Operand, model);
                 default:
                     return false;
             }
         }
 
+        private static bool IsBuiltIn(ExpressionSyntax expression, SemanticModel model)
+            => model.GetSymbolInfo(expression).Symbol is not IMethodSymbol { MethodKind: not MethodKind.BuiltinOperator };
+
         /// <summary>
         /// 循环体是否与 lane 无关：没有跳出、没有跨迭代写、没有副作用调用。
         /// 只改循环体内声明的局部，数组只在"同一个下标"上读写。
         /// </summary>
-        private static bool IsLaneIndependentLoopBody(StatementSyntax body, string loopVar, SemanticModel model)
+        private static bool TryAnalyzeLoopBody(StatementSyntax body, ISymbol counter, SemanticModel model,
+            List<(string, string)> possibleAliases, bool requireSameIndex)
         {
             var innerLocals = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
             // 局部声明有两种：语句形式（`int x = ...;`）与 for/using 的声明形式（`for (int k = 0; ...)`）。
@@ -78,8 +84,7 @@ namespace NativeTranspiler.Analyzer.Common
                     if (model.GetDeclaredSymbol(variable) is ILocalSymbol symbol)
                         innerLocals.Add(symbol);
 
-            // 数组名 → (是否被写, 是否所有访问都用循环变量本身作下标)
-            var arrays = new Dictionary<string, (bool Written, bool AllExact)>();
+            var arrays = new Dictionary<ISymbol, (bool Written, bool AllExact)>(SymbolEqualityComparer.Default);
 
             foreach (var node in body.DescendantNodesAndSelf())
             {
@@ -90,91 +95,91 @@ namespace NativeTranspiler.Analyzer.Common
                     case ReturnStatementSyntax:
                     case ThrowStatementSyntax:
                     case GotoStatementSyntax:
+                    case RefExpressionSyntax:
+                    case ArgumentSyntax argument when argument.RefOrOutKeyword.RawKind != 0:
+                    case PrefixUnaryExpressionSyntax address when address.IsKind(SyntaxKind.AddressOfExpression):
                         return false;
                 }
 
                 if (node is InvocationExpressionSyntax invocation && !IsPureMathCall(invocation, model))
                     return false;
 
-                if (node is AssignmentExpressionSyntax assignment)
-                {
-                    if (!IsLaneLocalTarget(assignment.Left, innerLocals, model)) return false;
-                    if (assignment.Left is ElementAccessExpressionSyntax leftAccess)
-                    {
-                        if (!RecordArrayAccess(leftAccess, loopVar, model, arrays, written: true)) return false;
-                    }
-                }
+                var target = MutationTarget(node);
+                if (target != null && !IsLaneLocalTarget(target, innerLocals, model)) return false;
 
-                if (node is PrefixUnaryExpressionSyntax prefix
-                    && (prefix.IsKind(SyntaxKind.PreIncrementExpression) || prefix.IsKind(SyntaxKind.PreDecrementExpression))
-                    && prefix.Operand is IdentifierNameSyntax)
+                if (node is ElementAccessExpressionSyntax access)
                 {
-                    if (!IsLaneLocalTarget(prefix.Operand, innerLocals, model)) return false;
-                }
-                if (node is PostfixUnaryExpressionSyntax postfix
-                    && (postfix.IsKind(SyntaxKind.PostIncrementExpression) || postfix.IsKind(SyntaxKind.PostDecrementExpression))
-                    && postfix.Operand is IdentifierNameSyntax)
-                {
-                    if (!IsLaneLocalTarget(postfix.Operand, innerLocals, model)) return false;
-                }
-
-                if (node is ElementAccessExpressionSyntax access && access.ArgumentList.Arguments.Count == 1)
-                {
-                    bool written = access.Parent is AssignmentExpressionSyntax parentAssignment
-                        && ReferenceEquals(parentAssignment.Left, access);
-                    if (!RecordArrayAccess(access, loopVar, model, arrays, written)) return false;
+                    if (access.ArgumentList.Arguments.Count != 1 || access.Expression is not IdentifierNameSyntax
+                        || model.GetSymbolInfo(access.Expression).Symbol is not { } buffer || !IsArray(buffer))
+                        return false;
+                    var index = Unwrap(access.ArgumentList.Arguments[0].Expression);
+                    bool exact = SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(index).Symbol, counter);
+                    ExpressionSyntax destination = access;
+                    while (destination.Parent is ParenthesizedExpressionSyntax parens) destination = parens;
+                    bool written = MutationTarget(destination.Parent) == access;
+                    arrays[buffer] = arrays.TryGetValue(buffer, out var previous)
+                        ? (written || previous.Written, exact && previous.AllExact) : (written, exact);
                 }
             }
 
-            foreach (var (written, allExact) in arrays.Values)
-                if (written && !allExact)
-                    return false;
-
-            return true;
-        }
-
-        /// <summary>赋值/自增减的目标只能是循环体内声明的局部；数组元素由 <see cref="RecordArrayAccess"/> 单独判定。</summary>
-        private static bool IsLaneLocalTarget(ExpressionSyntax left, HashSet<ISymbol> innerLocals, SemanticModel model)
-        {
-            switch (left)
+            var buffers = arrays.ToArray();
+            for (int i = 0; i < buffers.Length; i++)
             {
-                case IdentifierNameSyntax id:
-                    return model.GetSymbolInfo(id).Symbol is ILocalSymbol local && innerLocals.Contains(local);
-                case ElementAccessExpressionSyntax access:
-                    return access.Expression is IdentifierNameSyntax;
-                default:
-                    return false;
+                var (buffer, access) = (buffers[i].Key, buffers[i].Value);
+                if (!access.AllExact && (access.Written || requireSameIndex)) return false;
+                for (int j = 0; j < i; j++)
+                    if (access.Written || buffers[j].Value.Written)
+                        possibleAliases.Add((buffer.Name, buffers[j].Key.Name));
             }
-        }
 
-        /// <summary>记录数组访问；被写的数组必须所有访问都用循环变量本身作下标，否则存在跨迭代依赖。</summary>
-        private static bool RecordArrayAccess(ElementAccessExpressionSyntax access, string loopVar, SemanticModel model,
-            Dictionary<string, (bool Written, bool AllExact)> arrays, bool written)
-        {
-            if (access.ArgumentList.Arguments.Count != 1) return false;
-            if (access.Expression is not IdentifierNameSyntax arrayName) return false;
-
-            // NativeArray 字段之外的东西（指针、局部数组）不在本判定范围内，直接拒绝。
-            var symbol = model.GetSymbolInfo(arrayName).Symbol;
-            if (symbol is not IFieldSymbol && symbol is not IParameterSymbol) return false;
-
-            bool exact = IsLoopVarIndex(access.ArgumentList.Arguments[0].Expression, loopVar);
-            string name = arrayName.Identifier.Text;
-            if (arrays.TryGetValue(name, out var existing))
-                arrays[name] = (existing.Written || written, existing.AllExact && exact);
-            else
-                arrays[name] = (written, exact);
             return true;
         }
 
-        private static bool IsLoopVarIndex(ExpressionSyntax index, string loopVar)
-            => index is IdentifierNameSyntax id && id.Identifier.Text == loopVar;
+        private static ExpressionSyntax? MutationTarget(SyntaxNode? node) => node switch
+        {
+            AssignmentExpressionSyntax assignment => Unwrap(assignment.Left),
+            PrefixUnaryExpressionSyntax prefix when prefix.Kind() is SyntaxKind.PreIncrementExpression
+                or SyntaxKind.PreDecrementExpression => Unwrap(prefix.Operand),
+            PostfixUnaryExpressionSyntax postfix when postfix.Kind() is SyntaxKind.PostIncrementExpression
+                or SyntaxKind.PostDecrementExpression => Unwrap(postfix.Operand),
+            _ => null
+        };
+
+        private static ExpressionSyntax Unwrap(ExpressionSyntax expression)
+        {
+            while (expression is ParenthesizedExpressionSyntax parenthesized) expression = parenthesized.Expression;
+            return expression;
+        }
+
+        private static bool IsLaneLocalTarget(ExpressionSyntax left, HashSet<ISymbol> innerLocals, SemanticModel model)
+            => left is ElementAccessExpressionSyntax || left is IdentifierNameSyntax
+                && model.GetSymbolInfo(left).Symbol is ILocalSymbol local && innerLocals.Contains(local);
+
+        private static bool IsArray(ISymbol symbol)
+        {
+            var type = symbol switch
+            {
+                IFieldSymbol { IsStatic: false } field => field.Type,
+                IParameterSymbol { RefKind: RefKind.None } parameter => parameter.Type,
+                _ => null
+            };
+            return NativeTranspiler.IsEntJoyContainerNamed(type, Config.NativeArray);
+        }
+
+        // All addresses and byte sizes use unsigned arithmetic, including on 32-bit targets.
+        public string DisjointRanges(string addressType)
+        {
+            string Start(string name) => $"(({addressType}){name}_ptr)";
+            string End(string name) => $"({Start(name)} + ({addressType}){name}_length * sizeof({name}_ptr[0]))";
+            return string.Join(" && ", _possibleAliases.Select(pair =>
+                $"({End(pair.Left)} <= {Start(pair.Right)} || {End(pair.Right)} <= {Start(pair.Left)})"));
+        }
 
         /// <summary>只放行 System.Math / System.MathF 的静态调用（纯函数，无副作用）。</summary>
         private static bool IsPureMathCall(InvocationExpressionSyntax invocation, SemanticModel model)
         {
             if (model.GetSymbolInfo(invocation).Symbol is not IMethodSymbol method) return false;
-            if (!method.IsStatic) return false;
+            if (!method.IsStatic || method.Parameters.Any(p => p.RefKind != RefKind.None)) return false;
             string type = method.ContainingType?.ToDisplayString() ?? "";
             return type is "System.Math" or "System.MathF";
         }

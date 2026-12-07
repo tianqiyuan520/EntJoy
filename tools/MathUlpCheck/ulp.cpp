@@ -12,6 +12,14 @@
 #include <algorithm>
 #include "NativeSIMD_math.h"
 
+#if SIMD_MATH_PRECISION == 1
+using Math = entjoy_simd_math::Fastest;
+#elif SIMD_MATH_PRECISION == 2
+using Math = entjoy_simd_math::High;
+#else
+using Math = entjoy_simd_math::IEEE;
+#endif
+
 namespace
 {
     constexpr double DenormUlp = 1.401298464324817e-45; // 2^-149
@@ -139,8 +147,8 @@ namespace
                 in[k] = (float)(lo + (hi - lo) * t);
             }
             n_float x = n_load_ps(in);
-            n_store_ps(so, N_SIN(x));
-            n_store_ps(co, N_COS(x));
+            n_store_ps(so, Math::sin(x));
+            n_store_ps(co, Math::cos(x));
             for (int k = 0; k < NSIMD_WIDTH; k++)
             {
                 sinStat.Add(in[k], so[k], std::sin((double)in[k]));
@@ -164,7 +172,7 @@ namespace
                 a[k] = (float)(0.01 + 9.99 * t);
                 b[k] = (float)(-3.0 + 6.0 * std::fmod(t * 3.7 + 0.31, 1.0));
             }
-            n_store_ps(out, N_POW(n_load_ps(a), n_load_ps(b)));
+            n_store_ps(out, Math::pow(n_load_ps(a), n_load_ps(b)));
             for (int k = 0; k < NSIMD_WIDTH; k++) st.Add(a[k], out[k], std::pow((double)a[k], (double)b[k]));
         }
         std::printf("%s\n", label);
@@ -190,19 +198,19 @@ int main()
     Sincos("sin/cos: [-10000, 10000]", -10000.0, 10000.0, 200000);
     Sincos("sin/cos: [1e6, 1e7]", 1e6, 1e7, 200000);
 
-    Unary("log: [1e-37, 1e38]", "log", [](n_float v) { return N_LOG(v); }, std::log, 1e-37, 1e38, 400000);
-    Unary("log: 近 1 段 [0.75, 1.25]", "log", [](n_float v) { return N_LOG(v); }, std::log, 0.75, 1.25, 400000);
-    Unary("exp: [-87, 88]", "exp", [](n_float v) { return N_EXP(v); }, std::exp, -87.0, 88.0, 400000);
+    Unary("log: [1e-37, 1e38]", "log", [](n_float v) { return Math::log(v); }, std::log, 1e-37, 1e38, 400000);
+    Unary("log: 近 1 段 [0.75, 1.25]", "log", [](n_float v) { return Math::log(v); }, std::log, 0.75, 1.25, 400000);
+    Unary("exp: [-87, 88]", "exp", [](n_float v) { return Math::exp(v); }, std::exp, -87.0, 88.0, 400000);
 
-    Unary("tan: [1e3, 1e6]", "tan", [](n_float v) { return N_TAN(v); }, std::tan, 1e3, 1e6, 200000);
-    Unary("tan: [-1.5, 1.5]", "tan", [](n_float v) { return N_TAN(v); }, std::tan, -1.5, 1.5, 400000);
-    Unary("atan: [-20, 20]", "atan", [](n_float v) { return N_ATAN(v); }, std::atan, -20.0, 20.0, 400000);
-    Unary("asin: [-1, 1]", "asin", [](n_float v) { return N_ASIN(v); }, std::asin, -1.0, 1.0, 400000);
-    Unary("acos: [-1, 1]", "acos", [](n_float v) { return N_ACOS(v); }, std::acos, -1.0, 1.0, 400000);
-    Unary("sinh: [-10, 10]", "sinh", [](n_float v) { return N_SINH(v); }, std::sinh, -10.0, 10.0, 400000);
-    Unary("cosh: [-10, 10]", "cosh", [](n_float v) { return N_COSH(v); }, std::cosh, -10.0, 10.0, 400000);
-    Unary("tanh: [-5, 5]", "tanh", [](n_float v) { return N_TANH(v); }, std::tanh, -5.0, 5.0, 400000);
-    Binary("atan2: 全象限", "atan2", [](n_float a, n_float b) { return N_ATAN2(a, b); }, std::atan2, -10.0, 10.0, -10.0, 10.0, 400000);
+    Unary("tan: [1e3, 1e6]", "tan", [](n_float v) { return Math::tan(v); }, std::tan, 1e3, 1e6, 200000);
+    Unary("tan: [-1.5, 1.5]", "tan", [](n_float v) { return Math::tan(v); }, std::tan, -1.5, 1.5, 400000);
+    Unary("atan: [-20, 20]", "atan", [](n_float v) { return Math::atan(v); }, std::atan, -20.0, 20.0, 400000);
+    Unary("asin: [-1, 1]", "asin", [](n_float v) { return Math::asin(v); }, std::asin, -1.0, 1.0, 400000);
+    Unary("acos: [-1, 1]", "acos", [](n_float v) { return Math::acos(v); }, std::acos, -1.0, 1.0, 400000);
+    Unary("sinh: [-10, 10]", "sinh", [](n_float v) { return Math::sinh(v); }, std::sinh, -10.0, 10.0, 400000);
+    Unary("cosh: [-10, 10]", "cosh", [](n_float v) { return Math::cosh(v); }, std::cosh, -10.0, 10.0, 400000);
+    Unary("tanh: [-5, 5]", "tanh", [](n_float v) { return Math::tanh(v); }, std::tanh, -5.0, 5.0, 400000);
+    Binary("atan2: 全象限", "atan2", [](n_float a, n_float b) { return Math::atan2(a, b); }, std::atan2, -10.0, 10.0, -10.0, 10.0, 400000);
     PowRange("pow (x>0): 底数[0.01,10] 指数[-3,3]", 400000);
     std::printf("\n%s\n", g_failed ? "FAIL: 有函数超出 ULP 上限" : "PASS: 全部函数在 ULP 上限内");
     return g_failed ? 1 : 0;

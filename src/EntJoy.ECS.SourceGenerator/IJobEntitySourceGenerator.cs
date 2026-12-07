@@ -3,10 +3,12 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using EntJoy.Analyzer;
 
 namespace EntJoy.ECS.SourceGenerator
 {
@@ -16,11 +18,24 @@ namespace EntJoy.ECS.SourceGenerator
     internal sealed class IJobEntitySourceGenerator : IIncrementalGenerator
     {
         private const string JobAdapterSuffix = "_IJobEntityAdapter.g.cs";
-        /// <summary>启用区间达到该长度才整段调用 <c>__EntJoyBody</c>；更短的区间内联执行，避免逐实体调用开销。</summary>
-        private const int MaskedRunBodyThreshold = 8;
         private static readonly DiagnosticDescriptor WritableRelationship = new(
             "EJ2021", "Relationship parameters must be read-only",
             "Relationship parameter '{0}' must be passed by value or in; use an ECB to change relationships.",
+            "EntJoy.ECS.SourceGenerator", DiagnosticSeverity.Error, true);
+
+        private static readonly DiagnosticDescriptor GenericJobEntity = new(
+            "EJ2023", "IJobEntity must not be generic",
+            "Type '{0}' implements IJobEntity but has type parameters; the generated adapter cannot reference an open type. Make it non-generic or close it at the call site.",
+            "EntJoy.ECS.SourceGenerator", DiagnosticSeverity.Error, true);
+
+        private static readonly DiagnosticDescriptor WritesReadOnlyParameter = new(
+            "EJ2022", "Read-only parameters must not be written",
+            "Parameter '{0}' is read-only (in / ref readonly); writing it inside Execute would mutate a column through a read-only path. Use a writable parameter or an EntityCommandBuffer.",
+            "EntJoy.ECS.SourceGenerator", DiagnosticSeverity.Error, true);
+
+        private static readonly DiagnosticDescriptor AmbiguousExecute = new(
+            "EJ2024", "IJobEntity Execute overload is ambiguous",
+            "Type '{0}' has multiple Execute overloads with component parameters; keep one component Execute signature or implement an explicit Execute contract.",
             "EntJoy.ECS.SourceGenerator", DiagnosticSeverity.Error, true);
 
         public void Initialize(IncrementalGeneratorInitializationContext context)
@@ -35,9 +50,12 @@ namespace EntJoy.ECS.SourceGenerator
 
             context.RegisterSourceOutput(collected, static (spc, jobs) =>
             {
+                var seenJobs = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+                var seenHints = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var job in jobs)
                 {
-                    if (job == null) continue;
+                    if (job is null || !seenJobs.Add(job.JobType)) continue;
+
                     var writableRelations = job.Execute.Parameters.Where(p => IsRelationParam(p)
                         && (p.RefKind == RefKind.Ref || p.RefKind == RefKind.Out)).ToArray();
                     if (writableRelations.Length > 0)
@@ -46,36 +64,118 @@ namespace EntJoy.ECS.SourceGenerator
                             spc.ReportDiagnostic(Diagnostic.Create(WritableRelationship, parameter.Locations.FirstOrDefault(), parameter.Name));
                         continue;
                     }
-                    string source = Generate(job.JobType, job.Execute, job.IsNativeTranspiled, job.DefensiveCopyParams);
+                    if (job.JobType.TypeParameters.Length > 0)
+                    {
+                        spc.ReportDiagnostic(Diagnostic.Create(GenericJobEntity,
+                            job.JobType.Locations.FirstOrDefault(), job.JobType.Name));
+                        continue;
+                    }
+                    if (job.AmbiguousExecute)
+                    {
+                        spc.ReportDiagnostic(Diagnostic.Create(AmbiguousExecute,
+                            job.JobType.Locations.FirstOrDefault(), job.JobType.Name));
+                        continue;
+                    }
+
+                    bool reportedWrite = false;
+                    foreach (var (name, location) in FindWritesToReadOnlyParameters(job.Execute))
+                    {
+                        spc.ReportDiagnostic(Diagnostic.Create(WritesReadOnlyParameter, location, name));
+                        reportedWrite = true;
+                    }
+                    if (reportedWrite) continue;
+
+                    string source = Generate(job.JobType, job.Execute, job.SemanticModel, job.IsNativeTranspiled, job.IsEntityJob, job.DefensiveCopyParams);
+                    string hintName = $"{HintNames.Sanitize(job.JobType.ToDisplayString())}{JobAdapterSuffix}";
+                    if (!seenHints.Add(hintName)) continue;
                     spc.AddSource(
-                        $"{Sanitize(job.JobType.ToDisplayString())}{JobAdapterSuffix}",
+                        hintName,
                         SourceText.From(source, Encoding.UTF8));
                 }
             });
         }
 
+        /// <summary>
+        /// 找出对只读参数（in / ref readonly）的写入。生成器把它们绑定成可写 ref，
+        /// 因此 `p.Field = x` 在 C# 层面本应编译失败却会通过，并绕过可写列检查。
+        /// 取赋值/自增/ref 实参目标表达式最左侧的标识符判断归属。
+        /// </summary>
+        private static IEnumerable<(string name, Location location)> FindWritesToReadOnlyParameters(IMethodSymbol execute)
+        {
+            var readOnly = new HashSet<string>(
+                execute.Parameters
+                    .Where(p => p.RefKind == RefKind.In || p.RefKind == RefKind.RefReadOnlyParameter)
+                    .Select(p => p.Name));
+            if (readOnly.Count == 0) yield break;
+
+            foreach (var reference in execute.DeclaringSyntaxReferences)
+            {
+                if (reference.GetSyntax() is not MethodDeclarationSyntax method) continue;
+                var nodes = method.Body?.DescendantNodes() ?? method.ExpressionBody?.DescendantNodes();
+                if (nodes == null) continue;
+
+                foreach (var node in nodes)
+                {
+                    ExpressionSyntax? target = node switch
+                    {
+                        AssignmentExpressionSyntax a => a.Left,
+                        PrefixUnaryExpressionSyntax p when p.IsKind(SyntaxKind.PreIncrementExpression) || p.IsKind(SyntaxKind.PreDecrementExpression) => p.Operand,
+                        PostfixUnaryExpressionSyntax p when p.IsKind(SyntaxKind.PostIncrementExpression) || p.IsKind(SyntaxKind.PostDecrementExpression) => p.Operand,
+                        ArgumentSyntax arg when arg.RefKindKeyword.IsKind(SyntaxKind.RefKeyword) || arg.RefKindKeyword.IsKind(SyntaxKind.OutKeyword) => arg.Expression,
+                        _ => null,
+                    };
+                    if (target == null) continue;
+
+                    IdentifierNameSyntax? root = LeftmostIdentifier(target);
+                    if (root != null && readOnly.Contains(root.Identifier.Text))
+                        yield return (root.Identifier.Text, root.GetLocation());
+                }
+            }
+        }
+
+        private static IdentifierNameSyntax? LeftmostIdentifier(ExpressionSyntax expression)
+        {
+            ExpressionSyntax current = expression;
+            while (true)
+            {
+                switch (current)
+                {
+                    case IdentifierNameSyntax id:
+                        return id;
+                    case MemberAccessExpressionSyntax m:
+                        current = m.Expression;
+                        break;
+                    case ElementAccessExpressionSyntax e:
+                        current = e.Expression;
+                        break;
+                    case ParenthesizedExpressionSyntax p:
+                        current = p.Expression;
+                        break;
+                    default:
+                        return null;
+                }
+            }
+        }
+
         private static bool IsCandidate(SyntaxNode node)
         {
-            return node is StructDeclarationSyntax s &&
-                   s.BaseList != null &&
-                   s.BaseList.Types.Any(t =>
-                       t.Type.ToString().Contains(Config.IJobEntity) ||
-                       t.Type.ToString().Contains(Config.IJobChunk));
+            return node is TypeDeclarationSyntax s &&
+                   (s is StructDeclarationSyntax || s is RecordDeclarationSyntax) &&
+                   s.BaseList != null;
         }
 
         private static JobCandidate? GetJob(GeneratorSyntaxContext context, CancellationToken ct)
         {
-            if (context.Node is not StructDeclarationSyntax candidate)
+            if (context.Node is not TypeDeclarationSyntax candidate)
                 return null;
 
             var model = context.SemanticModel;
             if (model.GetDeclaredSymbol(candidate, ct) is not INamedTypeSymbol jobType)
                 return null;
+            if (jobType.TypeKind != TypeKind.Struct) return null;
 
-            bool isEntity = jobType.AllInterfaces.Any(i =>
-                i.Name == Config.IJobEntity && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
-            bool isChunk = jobType.AllInterfaces.Any(i =>
-                i.Name == Config.IJobChunk && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+            bool isEntity = jobType.AllInterfaces.Any(i => i.ToDisplayString() == Config.IJobEntityFullName);
+            bool isChunk = jobType.AllInterfaces.Any(i => i.ToDisplayString() == Config.IJobChunkFullName);
             if (!isEntity && !isChunk)
                 return null;
 
@@ -83,18 +183,21 @@ namespace EntJoy.ECS.SourceGenerator
             // 非 [NativeTranspile] 的 IJobEntity 走托管路径（IJobChunk 适配器）；
             // 非 [NativeTranspile] 的 IJobChunk 无需生成（ChunkJobExtensions 直接可用）。
             var nativeTranspileAttr = jobType.GetAttributes().FirstOrDefault(a =>
-                a.AttributeClass?.Name == "NativeTranspileAttribute" &&
-                a.AttributeClass?.ContainingNamespace?.ToDisplayString() == "NativeTranspiler");
+                a.AttributeClass?.ToDisplayString() == Config.NativeTranspileAttributeFullName);
             bool isNativeTranspiled = nativeTranspileAttr != null;
             if (isChunk && !isNativeTranspiled)
                 return null;
 
-            var execute = jobType.GetMembers().OfType<IMethodSymbol>()
-                .FirstOrDefault(m => m.Name == Config.Execute && m.Parameters.Length > 0 && m.ReturnsVoid);
-            if (execute == null)
+            var selection = ExecuteMethodSelector.Select(jobType, Config.Execute);
+            var execute = selection.Method;
+            if (execute == null || execute.Parameters.Length == 0)
                 return null;
 
-            return new JobCandidate(jobType, execute, isNativeTranspiled, AnalyzeDefensiveCopies(model, execute, ct));
+            var executeTree = execute.DeclaringSyntaxReferences.FirstOrDefault()?.SyntaxTree;
+            if (executeTree != null && executeTree != model.SyntaxTree)
+                model = model.Compilation.GetSemanticModel(executeTree);
+            return new JobCandidate(jobType, execute, model, isNativeTranspiled, isEntity,
+                AnalyzeDefensiveCopies(model, execute, ct), selection.Ambiguous);
         }
 
         /// <summary>
@@ -173,38 +276,57 @@ namespace EntJoy.ECS.SourceGenerator
             }
         }
 
-        private static string Generate(INamedTypeSymbol jobType, IMethodSymbol execute, bool isNativeTranspiled, bool[] defensiveCopyParams)
+        private static string Generate(INamedTypeSymbol jobType, IMethodSymbol execute, SemanticModel semanticModel, bool isNativeTranspiled, bool isEntityJob, bool[] defensiveCopyParams)
         {
+            // 表达式体 Execute 不被转译（NT034 由转译器报出）：此时原生绑定不会生成，
+            // 这里按无内核算，避免引用未生成的 NativeExports 成员而连带报错。
+            bool markedForTranspilation = isNativeTranspiled;
+            isNativeTranspiled &= execute.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is MethodDeclarationSyntax md && md.ExpressionBody == null;
+            if (!isEntityJob && !isNativeTranspiled) return string.Empty;
             string jobFullName = jobType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-            string adapterName = $"__EntJoy_IJobEntityAdapter_{Sanitize(jobType.ToDisplayString())}";
+            string jobToken = JobIdentifier.Token(jobType);
+            string adapterName = $"__EntJoy_IJobEntityAdapter_{HintNames.Sanitize(jobType.ToDisplayString())}";
             string namespaceName = jobType.ContainingNamespace?.IsGlobalNamespace == false
                 ? jobType.ContainingNamespace.ToDisplayString()
                 : string.Empty;
             var entityParams = execute.Parameters.Where(p => IsEntityParam(p)).ToList();
+            string prefix = CreateSyntheticPrefix(execute);
             // 列基址在 Chunk 级取一次，循环内只做索引偏移：逐实体重读 Span 基址会多出两次加载。
             // 只读列在边界处转成可写 ref：方法形参用 ref 传递是热路径性能的必要条件。
             var componentDeclsSb = new StringBuilder();
-            var baseParams = new List<string>();
-            var baseArgs = new List<string>();
             for (int i = 0; i < execute.Parameters.Length; i++)
             {
                 var parameter = execute.Parameters[i];
                 if (IsEntityParam(parameter)) continue;
                 string type = parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
                 bool readOnly = IsRelationParam(parameter)
+                    || parameter.RefKind == RefKind.None
                     || parameter.RefKind == RefKind.In
                     || parameter.RefKind == RefKind.RefReadOnlyParameter;
                 string method = readOnly ? "GetComponentReadOnlyDataSpan" : "GetComponentDataSpan";
-                componentDeclsSb.AppendLine($"            var {parameter.Name} = __chunk.{method}<{type}>();");
+                string spanName = $"{prefix}Span{i}";
+                componentDeclsSb.AppendLine($"            var {spanName} = {prefix}Chunk.{method}<{type}>();");
                 componentDeclsSb.AppendLine(readOnly
-                    ? $"            ref {type} __ejBase{i} = ref Unsafe.AsRef(in MemoryMarshal.GetReference({parameter.Name}));"
-                    : $"            ref {type} __ejBase{i} = ref MemoryMarshal.GetReference({parameter.Name});");
-                baseParams.Add($"ref {type} __ejBase{i}");
-                baseArgs.Add($"ref __ejBase{i}");
+                    ? $"            ref {type} {prefix}Base{i} = ref Unsafe.AsRef(in MemoryMarshal.GetReference({spanName}));"
+                    : $"            ref {type} {prefix}Base{i} = ref MemoryMarshal.GetReference({spanName});");
             }
+            // 写列在块级置位：与原生 adapter 的 changedColumnMask 语义一致（整块一次 OR）。
+            var writableDeclsSb = new StringBuilder();
+            for (int i = 0; i < execute.Parameters.Length; i++)
+            {
+                var parameter = execute.Parameters[i];
+                if (IsEntityParam(parameter)) continue;
+                bool readOnly = IsRelationParam(parameter)
+                    || parameter.RefKind == RefKind.None
+                    || parameter.RefKind == RefKind.In
+                    || parameter.RefKind == RefKind.RefReadOnlyParameter;
+                if (readOnly) continue;
+                string writableType = parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                writableDeclsSb.AppendLine($"        {prefix}Chunk.MarkColumnChanged<{writableType}>();");
+            }
+            string writableDecls = writableDeclsSb.ToString().TrimEnd('\r', '\n');
             string componentDecls = componentDeclsSb.ToString().TrimEnd('\r', '\n');
-            string inlinedBody = BuildInlinedBody(jobType, execute, "Job", defensiveCopyParams);
-            string methodBody = BuildInlinedBody(jobType, execute, "__job", defensiveCopyParams);
+            string inlinedBody = BuildInlinedBody(jobType, execute, semanticModel, jobFullName, "Job", defensiveCopyParams, prefix);
 
             var sb = new StringBuilder();
             sb.AppendLine("// <auto-generated/>");
@@ -220,36 +342,28 @@ namespace EntJoy.ECS.SourceGenerator
                 sb.AppendLine($"namespace {namespaceName}");
                 sb.AppendLine("{");
             }
-
-            // 生成 JobExtensions（统一入口）
             sb.AppendLine("public static partial class JobExtensions");
             sb.AppendLine("{");
             if (isNativeTranspiled)
             {
-                // [NativeTranspile]：路由到原生路径（world 默认 DefaultWorld，多 World 可显式传入）
+                const string exports = "NativeTranspiler.Bindings.NativeExports";
                 sb.AppendLine($"    public static JobHandle Schedule(this {jobFullName} job, QueryBuilder query, World world = null, JobHandle dependsOn = default)");
-                sb.AppendLine("    {");
-                sb.AppendLine($"        return NativeTranspiler.Bindings.NativeExports.Schedule_{jobType.Name}(ref job, query, dependsOn, world);");
-                sb.AppendLine("    }");
+                sb.AppendLine($"        => {exports}.Schedule_{jobToken}(ref job, query, dependsOn, world);");
                 sb.AppendLine();
                 sb.AppendLine($"    public static JobHandle ScheduleWithWorkerCap(this {jobFullName} job, QueryBuilder query, int workerCap, World world = null, JobHandle dependsOn = default)");
-                sb.AppendLine("    {");
-                sb.AppendLine($"        return NativeTranspiler.Bindings.NativeExports.ScheduleWithWorkerCap_{jobType.Name}(ref job, query, workerCap, dependsOn, world);");
-                sb.AppendLine("    }");
+                sb.AppendLine($"        => {exports}.ScheduleWithWorkerCap_{jobToken}(ref job, query, workerCap, dependsOn, world);");
                 sb.AppendLine();
-                // ScheduleWithWorkerCapAndRangeSize：原生后端（Cpp/Ispc）均已在 NativeExports 生成
-                // ScheduleWithWorkerCapAndRangeSize_{Name}，此处补齐用户域扩展方法（见 docs EntJoy20260820-ai聊天.md：
-                // workerCap + rangeSize 手动指定调度粒度）。
                 sb.AppendLine($"    public static JobHandle ScheduleWithWorkerCapAndRangeSize(this {jobFullName} job, QueryBuilder query, int workerCap, int rangeSize, World world = null, JobHandle dependsOn = default)");
-                sb.AppendLine("    {");
-                sb.AppendLine($"        return NativeTranspiler.Bindings.NativeExports.ScheduleWithWorkerCapAndRangeSize_{jobType.Name}(ref job, query, workerCap, rangeSize, dependsOn, world);");
-                sb.AppendLine("    }");
+                sb.AppendLine($"        => {exports}.ScheduleWithWorkerCapAndRangeSize_{jobToken}(ref job, query, workerCap, rangeSize, dependsOn, world);");
                 sb.AppendLine();
                 sb.AppendLine($"    public static void Run(this {jobFullName} job, QueryBuilder query, World world = null)");
-                sb.AppendLine("    {");
-                // RunImmediate_*：C++ ImmediateNative 主线程直接执行（零 worker 唤醒、无 handle 往返）
-                sb.AppendLine($"        NativeTranspiler.Bindings.NativeExports.RunImmediate_{jobType.Name}(ref job, query, world);");
-                sb.AppendLine("    }");
+                sb.AppendLine($"        => {exports}.RunImmediate_{jobToken}(ref job, query, world);");
+                if (isEntityJob)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine($"    public static JobHandle ScheduleManaged(this {jobFullName} job, QueryBuilder query, World world = null, JobHandle dependsOn = default)");
+                    sb.AppendLine($"        => ChunkJobExtensions.Schedule(new {adapterName} {{ Job = job }}, query, world, dependsOn);");
+                }
             }
             else
             {
@@ -269,98 +383,47 @@ namespace EntJoy.ECS.SourceGenerator
                 sb.AppendLine($"        ChunkJobExtensions.Run(new {adapterName} {{ Job = job }}, query, world);");
                 sb.AppendLine("    }");
             }
+            if (isEntityJob && markedForTranspilation)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"    internal static JobHandle ScheduleManaged({jobFullName} job, QueryBuilder query, int workerCap, int rangeSize, World world, JobHandle dependsOn)");
+                sb.AppendLine("    {");
+                sb.AppendLine($"        var adapter = new {adapterName} {{ Job = job }};");
+                sb.AppendLine("        return ChunkJobScheduler.ScheduleChunkWithWorkerCapAndRangeSize(ref adapter, world.EntityManager, query, workerCap, rangeSize, dependsOn, world: world);");
+                sb.AppendLine("    }");
+                sb.AppendLine();
+                sb.AppendLine($"    internal static void RunManaged({jobFullName} job, QueryBuilder query, World world)");
+                sb.AppendLine($"        => ChunkJobExtensions.Run(new {adapterName} {{ Job = job }}, query, world);");
+            }
             sb.AppendLine("}");
             sb.AppendLine();
 
-            // 只为非 NativeTranspiled 生成 IJobChunk 适配器
-            if (!isNativeTranspiled)
+            // 适配器只对 IJobEntity 成立（IJobChunk 结构体自身就是执行体）；与是否转译无关。
+            // 适配器遍历命中区间，作业体只生成一次。
+            if (isEntityJob)
             {
                 sb.AppendLine($"internal unsafe struct {adapterName} : IJobChunk");
                 sb.AppendLine("{");
                 sb.AppendLine($"    public {jobFullName} Job;");
                 sb.AppendLine();
-                sb.AppendLine("    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]");
-                sb.AppendLine("    public void Execute(ArchetypeChunk __chunk, in ChunkEnabledMask __enabledMask)");
+                sb.AppendLine($"    public void Execute(ArchetypeChunk {prefix}Chunk, in ChunkEnabledMask {prefix}EnabledMask)");
                 sb.AppendLine("    {");
                 sb.AppendLine(componentDecls);
+                if (!string.IsNullOrEmpty(writableDecls))
+                    sb.AppendLine(writableDecls);
                 if (entityParams.Count != 0)
                 {
-                    sb.AppendLine("        var __entities = __chunk.GetEntitySpan();");
-                    sb.AppendLine("        ref Entity __ejEntityBase = ref MemoryMarshal.GetReference(__entities);");
+                    sb.AppendLine($"        var {prefix}Entities = {prefix}Chunk.GetEntitySpan();");
+                    sb.AppendLine($"        ref Entity {prefix}EntityBase = ref MemoryMarshal.GetReference({prefix}Entities);");
                 }
-                var firstComponent = execute.Parameters.FirstOrDefault(p => !IsEntityParam(p));
-                string countExpression = firstComponent != null ? $"{firstComponent.Name}.Length" : "__entities.Length";
-                sb.AppendLine($"        int __count = {countExpression};");
-                // 无过滤（enabledMask.Length == 0）：整块交给独立方法，循环在方法内递减迭代。
-                var bodyCallArgs = new List<string> { "ref Job" };
-                bodyCallArgs.AddRange(baseArgs);
-                if (entityParams.Count != 0) bodyCallArgs.Add("ref __ejEntityBase");
-                bodyCallArgs.Add("__count");
-                sb.AppendLine("        if (__enabledMask.Length == 0)");
+                sb.AppendLine($"        int {prefix}Next = 0;");
+                sb.AppendLine($"        while ({prefix}EnabledMask.TryGetNextRange(ref {prefix}Next, out int {prefix}First, out int {prefix}End))");
                 sb.AppendLine("        {");
-                sb.AppendLine($"            __EntJoyBody({string.Join(", ", bodyCallArgs)});");
-                sb.AppendLine("            return;");
-                sb.AppendLine("        }");
-                // 有过滤：按位图字推进，位图字与基址留在寄存器；长启用区间整段交给 __EntJoyBody。
-                var runCallArgs = new List<string> { "ref Job" };
-                runCallArgs.AddRange(baseArgs.Select(a => $"ref Unsafe.Add(ref {a.Substring(4)}, __idx)"));
-                if (entityParams.Count != 0) runCallArgs.Add("ref Unsafe.Add(ref __ejEntityBase, __idx)");
-                runCallArgs.Add("__run");
-                sb.AppendLine("        Span<ulong> __bits = __enabledMask.Bits;");
-                sb.AppendLine("        int __words = __bits.Length;");
-                sb.AppendLine("        for (int __u = 0; __u < __words; __u++)");
-                sb.AppendLine("        {");
-                sb.AppendLine("            ulong __m = __bits[__u];");
-                sb.AppendLine("            if (__m == 0) continue;");
-                sb.AppendLine("            int __base = __u << 6;");
-                // 全部为孤立置位（交替启用）时无需区间计算，直接逐位推进。
-                sb.AppendLine("            if ((__m & (__m >> 1)) == 0)");
+                sb.AppendLine($"            for (int {prefix}Idx = {prefix}First; {prefix}Idx < {prefix}End; {prefix}Idx++)");
                 sb.AppendLine("            {");
-                sb.AppendLine("                while (__m != 0)");
-                sb.AppendLine("                {");
-                sb.AppendLine("                    int __idx = __base + System.Numerics.BitOperations.TrailingZeroCount(__m);");
-                sb.AppendLine("                    if (__idx >= __count) { __u = __words; break; }");
                 if (!string.IsNullOrEmpty(inlinedBody))
                     sb.Append(inlinedBody);
-                sb.AppendLine("                    __m &= __m - 1;");
-                sb.AppendLine("                }");
-                sb.AppendLine("                continue;");
                 sb.AppendLine("            }");
-                sb.AppendLine("            while (__m != 0)");
-                sb.AppendLine("            {");
-                sb.AppendLine("                int __off = System.Numerics.BitOperations.TrailingZeroCount(__m);");
-                sb.AppendLine("                int __idx = __base + __off;");
-                sb.AppendLine("                if (__idx >= __count) { __u = __words; break; }");
-                sb.AppendLine("                int __run = System.Numerics.BitOperations.TrailingZeroCount(~(__m >> __off));");
-                sb.AppendLine("                if (__run > __count - __idx) __run = __count - __idx;");
-                sb.AppendLine($"                if (__run >= {MaskedRunBodyThreshold})");
-                sb.AppendLine("                {");
-                sb.AppendLine($"                    __EntJoyBody({string.Join(", ", runCallArgs)});");
-                sb.AppendLine("                    ulong __clear = __run >= 64 ? ulong.MaxValue : (1UL << __run) - 1;");
-                sb.AppendLine("                    __m &= ~(__clear << __off);");
-                sb.AppendLine("                    continue;");
-                sb.AppendLine("                }");
-                if (!string.IsNullOrEmpty(inlinedBody))
-                    sb.Append(inlinedBody);
-                sb.AppendLine("                __m &= __m - 1;");
-                sb.AppendLine("            }");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-                sb.AppendLine();
-            // 逐实体循环独立成非内联方法；AggressiveOptimization 让它第一帧就以优化码运行，
-            // 否则分层编译的 tier-0 会覆盖整个测量窗口。
-                var bodyParams = new List<string> { $"ref {jobFullName} __job" };
-                bodyParams.AddRange(baseParams);
-                if (entityParams.Count != 0) bodyParams.Add("ref Entity __ejEntityBase");
-                bodyParams.Add("int __count");
-                sb.AppendLine("    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]");
-                sb.AppendLine($"    private static void __EntJoyBody({string.Join(", ", bodyParams)})");
-                sb.AppendLine("    {");
-                // 正序推进：倒序遍历会关掉硬件预取，流式写回变成逐行回读。
-                sb.AppendLine("        for (int __idx = 0; __idx < __count; __idx++)");
-                sb.AppendLine("        {");
-                if (!string.IsNullOrEmpty(methodBody))
-                    sb.Append(methodBody);
                 sb.AppendLine("        }");
                 sb.AppendLine("    }");
                 sb.AppendLine("}");
@@ -372,12 +435,13 @@ namespace EntJoy.ECS.SourceGenerator
             return sb.ToString();
         }
 
-        private static string BuildInlinedBody(INamedTypeSymbol jobType, IMethodSymbol execute, string jobRefName, bool[] defensiveCopyParams)
+        private static string BuildInlinedBody(INamedTypeSymbol jobType, IMethodSymbol execute, SemanticModel semanticModel,
+            string jobTypeName, string jobRefName, bool[] defensiveCopyParams, string prefix)
         {
             // 取 Execute 方法体，执行"managed 源码级内联"：
             //   形参 p/v (in/ref 组件)  ->  __c{i}[__idx]
             //   Job 自定义字段 (DeltaTime) -> <jobRefName>.DeltaTime（内联后字段在适配器的 Job 字段里）
-            //   this -> <jobRefName>；void return; -> continue; （否则第一实体后整个 Execute 退出，破坏循环）
+            //   this -> <jobRefName>；void return; -> 当前实体循环的末尾
             if (execute.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is not MethodDeclarationSyntax ms)
                 return "";
             var body = ms.Body ?? (ms.ExpressionBody != null
@@ -387,75 +451,104 @@ namespace EntJoy.ECS.SourceGenerator
                 : null);
             if (body == null) return "";
 
-            var paramMap = new Dictionary<string, string>();
-            for (int i = 0; i < execute.Parameters.Length; i++)
-            {
-                if (IsEntityParam(execute.Parameters[i])) continue;
-                paramMap[execute.Parameters[i].Name] = execute.Parameters[i].RefKind == RefKind.None
-                    ? $"__componentValue_{i}"
-                    : defensiveCopyParams[i] ? $"__ejRef{i}" : $"Unsafe.Add(ref __ejBase{i}, __idx)";
-            }
-
-            var localNames = new HashSet<string>();
-            foreach (var node in body.DescendantNodes())
-            {
-                switch (node)
-                {
-                    case LocalDeclarationStatementSyntax ld:
-                        foreach (var v in ld.Declaration.Variables) localNames.Add(v.Identifier.Text);
-                        break;
-                    case ForStatementSyntax f when f.Declaration != null:
-                        foreach (var v in f.Declaration.Variables) localNames.Add(v.Identifier.Text);
-                        break;
-                    case ForEachStatementSyntax fe:
-                        localNames.Add(fe.Identifier.Text);
-                        break;
-                }
-            }
-
-            var fieldNames = new HashSet<string>(
-                jobType.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic).Select(f => f.Name));
-
-            var rewriter = new InlineBodyRewriter(paramMap, localNames, fieldNames, jobRefName);
-            var rewritten = (BlockSyntax)rewriter.Visit(body)!;
-
-            var sb = new StringBuilder();
-            const string indent = "            "; // 12 空格，位于生成的外层 for 内
-            // 形参以 Unsafe.Add(ref __ejBase{i}, __idx) 表达式代入；循环内声明 ref 局部会让热路径变慢。
-            // 需要防御性副本语义的只读参数例外，用 ref readonly 局部访问。
+            // 表达式体 Execute 的语句是合成的，没有源位置：退回箭头表达式自身的行。
+            var fallbackSpan = ms.ExpressionBody != null
+                ? ms.ExpressionBody.GetLocation().GetLineSpan()
+                : default;
+            var paramMap = new Dictionary<ISymbol, string>(SymbolEqualityComparer.Default);
             for (int i = 0; i < execute.Parameters.Length; i++)
             {
                 var parameter = execute.Parameters[i];
                 if (IsEntityParam(parameter))
-                    sb.Append(indent).AppendLine($"var {parameter.Name} = Unsafe.Add(ref __ejEntityBase, __idx);");
+                    paramMap[parameter] = $"{prefix}Entity{i}";
+                else
+                    paramMap[parameter] = parameter.RefKind == RefKind.None
+                        ? $"{prefix}Value{i}"
+                        : defensiveCopyParams[i] ? $"{prefix}Ref{i}" : $"{prefix}Local{i}";
+            }
+
+            var endLabel = CreateEntityEndLabel(body, prefix);
+            var rewriter = new InlineBodyRewriter(semanticModel, paramMap, jobType, jobTypeName, jobRefName, endLabel);
+            // 对表达式体先改写原树节点，再包装语句，确保语义查询仍关联源语法树。
+            var rewritten = ms.Body != null
+                ? (BlockSyntax)rewriter.Visit(ms.Body)!
+                : SyntaxFactory.Block(ms.ExpressionBody!.Expression is ThrowExpressionSyntax thrownExpression
+                    ? (StatementSyntax)SyntaxFactory.ThrowStatement((ExpressionSyntax)rewriter.Visit(thrownExpression.Expression)!)
+                    : SyntaxFactory.ExpressionStatement((ExpressionSyntax)rewriter.Visit(ms.ExpressionBody.Expression)!));
+
+            var sb = new StringBuilder();
+            const string indent = "                ";
+            // 每个形参在循环内取一次 ref 局部，body 里按名字引用：
+            //   与"每处使用都写 Unsafe.Add(ref __ejBase{i}, __idx)"生成的机器码一致（实测 p50 相同），
+            //   但生成物更短，也不再把 body 的每个标识符替换成一个复合表达式。
+            // 需要防御性副本语义的只读参数用 ref readonly 局部。
+            for (int i = 0; i < execute.Parameters.Length; i++)
+            {
+                var parameter = execute.Parameters[i];
+                if (IsEntityParam(parameter))
+                    sb.Append(indent).AppendLine($"var {prefix}Entity{i} = Unsafe.Add(ref {prefix}EntityBase, {prefix}Idx);");
                 else if (defensiveCopyParams[i])
-                    sb.Append(indent).AppendLine($"ref readonly {parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)} __ejRef{i} = ref Unsafe.Add(ref __ejBase{i}, __idx);");
+                    sb.Append(indent).AppendLine($"ref readonly {parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)} {prefix}Ref{i} = ref Unsafe.Add(ref {prefix}Base{i}, {prefix}Idx);");
+                else if (parameter.RefKind != RefKind.None)
+                    sb.Append(indent).AppendLine($"ref {parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)} {prefix}Local{i} = ref Unsafe.Add(ref {prefix}Base{i}, {prefix}Idx);");
             }
             for (int i = 0; i < execute.Parameters.Length; i++)
                 if (!IsEntityParam(execute.Parameters[i]) && execute.Parameters[i].RefKind == RefKind.None)
-                    sb.Append(indent).AppendLine($"var __componentValue_{i} = Unsafe.Add(ref __ejBase{i}, __idx);");
-            foreach (var stmt in rewritten.Statements)
+                    sb.Append(indent).AppendLine($"var {prefix}Value{i} = Unsafe.Add(ref {prefix}Base{i}, {prefix}Idx);");
+            bool mapped = false;
+            // 保留用户方法体的作用域，提前退出时也会离开 using 声明的资源作用域。
+            sb.Append(indent).AppendLine("{");
+            // 位置取自改写前的原始语句：改写会生成合成节点，合成节点不带源位置。
+            var originalStatements = body.Statements;
+            for (int si = 0; si < rewritten.Statements.Count; si++)
             {
+                var stmt = rewritten.Statements[si];
+                // 映射回用户的 Execute 语句行：内联后断点与异常栈仍指向用户代码。
+                var span = si < originalStatements.Count ? originalStatements[si].GetLocation().GetLineSpan() : default;
+                if (string.IsNullOrEmpty(span.Path) && !string.IsNullOrEmpty(fallbackSpan.Path)) span = fallbackSpan;
+                string userPath = span.Path;
+                int userLine = span.StartLinePosition.Line + 1;
+                if (!string.IsNullOrEmpty(userPath) && userLine > 0)
+                {
+                    sb.Append(indent).AppendLine($"#line {userLine} \"{userPath}\"");
+                    mapped = true;
+                }
                 var text = stmt.NormalizeWhitespace().ToFullString();
                 foreach (var line in text.Replace("\r\n", "\n").Split('\n'))
                     sb.Append(indent).AppendLine(line);
+            }
+            sb.Append(indent).AppendLine("}");
+            if (rewriter.HasEntityReturn)
+                sb.Append(indent).Append(endLabel).AppendLine(":;");
+            if (mapped)
+            {
+                sb.Append(indent).AppendLine("#line default");
+                sb.Append(indent).AppendLine("#line hidden");
             }
             return sb.ToString();
         }
 
         private sealed class InlineBodyRewriter : CSharpSyntaxRewriter
         {
-            private readonly Dictionary<string, string> _paramMap;
-            private readonly HashSet<string> _localNames;
-            private readonly HashSet<string> _fieldNames;
+            private readonly SemanticModel _semanticModel;
+            private readonly Dictionary<ISymbol, string> _paramMap;
+            private readonly INamedTypeSymbol _jobType;
+            private readonly string _jobTypeName;
             private readonly string _jobRefName;
+            private readonly string _endLabel;
+            private int _nestedCallableDepth;
 
-            public InlineBodyRewriter(Dictionary<string, string> paramMap, HashSet<string> localNames, HashSet<string> fieldNames, string jobRefName)
+            public bool HasEntityReturn { get; private set; }
+
+            public InlineBodyRewriter(SemanticModel semanticModel, Dictionary<ISymbol, string> paramMap,
+                INamedTypeSymbol jobType, string jobTypeName, string jobRefName, string endLabel)
             {
+                _semanticModel = semanticModel;
                 _paramMap = paramMap;
-                _localNames = localNames;
-                _fieldNames = fieldNames;
+                _jobType = jobType;
+                _jobTypeName = jobTypeName;
                 _jobRefName = jobRefName;
+                _endLabel = endLabel;
             }
 
             public override SyntaxNode? VisitIdentifierName(IdentifierNameSyntax node)
@@ -464,56 +557,128 @@ namespace EntJoy.ECS.SourceGenerator
                 if (node.Parent is MemberAccessExpressionSyntax mem && ReferenceEquals(mem.Name, node)) return node;
                 if (node.Parent is MemberBindingExpressionSyntax) return node;
                 if (node.Parent is NameColonSyntax) return node;
-                if (node.Identifier.Text == "this")
-                    return SyntaxFactory.ParseExpression(_jobRefName).WithTriviaFrom(node);
-
-                if (_localNames.Contains(node.Identifier.Text)) return node;
-
-                if (_paramMap.TryGetValue(node.Identifier.Text, out var repl))
+                if (node.Parent is AssignmentExpressionSyntax assignment && ReferenceEquals(assignment.Left, node)
+                    && assignment.Parent is InitializerExpressionSyntax initializer
+                    && (initializer.IsKind(SyntaxKind.ObjectInitializerExpression)
+                        || initializer.IsKind(SyntaxKind.WithInitializerExpression)))
+                    return node;
+                var symbol = _semanticModel.GetSymbolInfo(node).Symbol;
+                if (symbol != null && _paramMap.TryGetValue(symbol, out var repl))
                     return SyntaxFactory.ParseExpression(repl).WithTriviaFrom(node);
 
-                if (_fieldNames.Contains(node.Identifier.Text))
-                    return SyntaxFactory.ParseExpression(_jobRefName + "." + node.Identifier.Text).WithTriviaFrom(node);
+                if (symbol is (IFieldSymbol or IPropertySymbol or IMethodSymbol or IEventSymbol or INamedTypeSymbol)
+                    && symbol is not IMethodSymbol { MethodKind: MethodKind.LocalFunction }
+                    && SymbolEqualityComparer.Default.Equals(
+                        symbol is ITypeSymbol typeSymbol ? typeSymbol.ContainingType : symbol.ContainingType, _jobType))
+                {
+                    string owner = symbol.IsStatic || symbol is ITypeSymbol ? _jobTypeName : _jobRefName;
+                    return SyntaxFactory.ParseExpression(owner + ".@" + symbol.Name).WithTriviaFrom(node);
+                }
 
                 return node;
             }
+
+            public override SyntaxNode? VisitInvocationExpression(InvocationExpressionSyntax node)
+            {
+                if (node.Expression is IdentifierNameSyntax { Identifier.ValueText: "nameof" }
+                    && node.ArgumentList.Arguments.Count == 1
+                    && node.ArgumentList.Arguments[0].NameColon == null
+                    && _semanticModel.GetSymbolInfo(node.ArgumentList.Arguments[0].Expression).Symbol is { } symbol
+                    && _paramMap.ContainsKey(symbol))
+                    return SyntaxFactory.LiteralExpression(
+                        SyntaxKind.StringLiteralExpression, SyntaxFactory.Literal(symbol.Name)).WithTriviaFrom(node);
+                return base.VisitInvocationExpression(node);
+            }
+
+            public override SyntaxNode? VisitThisExpression(ThisExpressionSyntax node) =>
+                SyntaxFactory.ParseExpression(_jobRefName).WithTriviaFrom(node);
 
             public override SyntaxNode? VisitReturnStatement(ReturnStatementSyntax node)
             {
+                if (_nestedCallableDepth != 0)
+                    return base.VisitReturnStatement(node);
                 if (node.Expression == null)
-                    return SyntaxFactory.ContinueStatement().WithTriviaFrom(node);
+                {
+                    HasEntityReturn = true;
+                    return SyntaxFactory.GotoStatement(SyntaxKind.GotoStatement, SyntaxFactory.IdentifierName(_endLabel)).WithTriviaFrom(node);
+                }
                 return node;
             }
+
+            /// <summary>
+            /// lambda / 局部函数参数在其体内遮蔽同名 Execute 参数（C# 作用域规则）：
+            /// 语义模型会区分其符号与 Execute 参数，此处只需保留 callable 深度来识别 return。
+            /// </summary>
+            public override SyntaxNode? VisitSimpleLambdaExpression(SimpleLambdaExpressionSyntax node) =>
+                VisitNestedCallable(() => base.VisitSimpleLambdaExpression(node));
+
+            public override SyntaxNode? VisitParenthesizedLambdaExpression(ParenthesizedLambdaExpressionSyntax node) =>
+                VisitNestedCallable(() => base.VisitParenthesizedLambdaExpression(node));
+
+            public override SyntaxNode? VisitLocalFunctionStatement(LocalFunctionStatementSyntax node) =>
+                VisitNestedCallable(() => base.VisitLocalFunctionStatement(node));
+
+            public override SyntaxNode? VisitAnonymousMethodExpression(AnonymousMethodExpressionSyntax node) =>
+                VisitNestedCallable(() => base.VisitAnonymousMethodExpression(node));
+
+            private SyntaxNode? VisitNestedCallable(Func<SyntaxNode?> visit)
+            {
+                _nestedCallableDepth++;
+                try { return visit(); }
+                finally { _nestedCallableDepth--; }
+            }
+
         }
 
-        private static string Sanitize(string value)
+        private static string CreateEntityEndLabel(BlockSyntax body, string prefix)
         {
-            var sb = new StringBuilder(value.Length);
-            foreach (char c in value)
-                sb.Append(char.IsLetterOrDigit(c) ? c : '_');
-            return sb.ToString();
+            var identifiers = new HashSet<string>(body.DescendantTokens()
+                .Where(token => token.IsKind(SyntaxKind.IdentifierToken))
+                .Select(token => token.ValueText));
+            string label = prefix + "EntityEnd";
+            for (int suffix = 1; identifiers.Contains(label); suffix++)
+                label = prefix + "EntityEnd" + suffix;
+            return label;
+        }
+
+        private static string CreateSyntheticPrefix(IMethodSymbol execute)
+        {
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            if (execute.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is MethodDeclarationSyntax syntax)
+                foreach (var token in syntax.DescendantTokens())
+                    if (token.IsKind(SyntaxKind.IdentifierToken))
+                        used.Add(token.ValueText);
+            string prefix = "__ej";
+            while (used.Any(name => name.StartsWith(prefix, StringComparison.Ordinal)))
+                prefix += "_";
+            return prefix;
         }
 
         /// <summary>DOTS 式 IJobEntity 的 Entity 参数（按值传，非组件列）。</summary>
         private static bool IsEntityParam(IParameterSymbol p) =>
-            p.Type.Name == "Entity" &&
-            p.Type.ContainingNamespace?.ToDisplayString() == "EntJoy.ECS";
+            p.Type.ToDisplayString() == Config.EntityFullName;
 
         private static bool IsRelationParam(IParameterSymbol parameter) =>
             parameter.Type.AllInterfaces.Any(type => type.ToDisplayString() == "EntJoy.ECS.IRelationComponent");
         private sealed class JobCandidate
         {
-            public JobCandidate(INamedTypeSymbol jobType, IMethodSymbol execute, bool isNativeTranspiled, bool[] defensiveCopyParams)
+            public JobCandidate(INamedTypeSymbol jobType, IMethodSymbol execute, SemanticModel semanticModel, bool isNativeTranspiled, bool isEntityJob, bool[] defensiveCopyParams, bool ambiguousExecute)
             {
                 JobType = jobType;
                 Execute = execute;
+                SemanticModel = semanticModel;
                 IsNativeTranspiled = isNativeTranspiled;
+                IsEntityJob = isEntityJob;
                 DefensiveCopyParams = defensiveCopyParams;
+                AmbiguousExecute = ambiguousExecute;
             }
 
             public INamedTypeSymbol JobType { get; }
             public IMethodSymbol Execute { get; }
+            public SemanticModel SemanticModel { get; }
             public bool IsNativeTranspiled { get; }
+            public bool IsEntityJob { get; }
+            public bool AmbiguousExecute { get; }
             public bool[] DefensiveCopyParams { get; }
         }
     }

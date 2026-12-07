@@ -140,8 +140,8 @@ public static unsafe class UserColumnFixture
             var chunkJob = new UserChunkColumnJob { Ints = iv, Longs = lv };
             for (int mode = 0; mode < 2; mode++)
             {
-                if (mode == 0) NativeTranspiler.Bindings.NativeExports.RunImmediate_UserChunkColumnJob(ref chunkJob, query, world);
-                else NativeTranspiler.Bindings.NativeExports.Schedule_UserChunkColumnJob(ref chunkJob, query, default, world).Complete();
+                if (mode == 0) NativeTranspiler.Bindings.NativeExports.RunImmediate_UserChunkColumnJob_7F89F2509B662F1D(ref chunkJob, query, world);
+                else NativeTranspiler.Bindings.NativeExports.Schedule_UserChunkColumnJob_7F89F2509B662F1D(ref chunkJob, query, default, world).Complete();
                 foreach (var archetype in world.EntityManager.GetAllArchetypes())
                 foreach (var chunk in archetype.GetChunks())
                 {

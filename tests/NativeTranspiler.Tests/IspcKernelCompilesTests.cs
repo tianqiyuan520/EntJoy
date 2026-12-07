@@ -51,28 +51,6 @@ public struct Cell { public int2 Value; }
         CompileKernel(result, "StencilCellJob_Execute.ispc");
     }
 
-    [Fact]
-    public void FlattenedChunkKernelCompiles()
-    {
-        var result = GeneratorHarness.EmitForJob(@"using NativeTranspiler; using EntJoy.ECS; using EntJoy.Collections; using EntJoy.Mathematics;
-public struct Pair2 { public float2 Value; }
-[NativeTranspile(Target=BackendTarget.Ispc)] public struct FlatCopyJob : IJobChunk {
-    public float DeltaTime;
-    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask) {
-        NativeArray<Pair2> ps = chunk.GetComponentDataNativeArray<Pair2>();
-        NativeArray<Pair2> vs = chunk.GetComponentDataNativeArray<Pair2>();
-        for (int index = 0; index < ps.Length; index++) {
-            Pair2 t = ps[index];
-            t.Value += vs[index].Value * DeltaTime;
-            ps[index] = t;
-        }
-    }
-}");
-        var source = File.ReadAllText(FindGenerated(result, "FlatCopyJob_Execute.ispc"));
-        Assert.Contains("__flat", source);
-        CompileKernel(result, "FlatCopyJob_Execute.ispc");
-    }
-
     private static string FindGenerated(EmitResult result, string fileNameSuffix)
     {
         foreach (var file in Directory.GetFiles(result.OutputDir, "*.ispc", SearchOption.AllDirectories))

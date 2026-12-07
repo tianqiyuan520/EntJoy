@@ -13,7 +13,7 @@
     <EntJoyConsumeMode Condition="'$(EntJoyConsumeMode)' == ''">Package</EntJoyConsumeMode>
   </PropertyGroup>
 
-  <!-- 生成目录不参与编译（C++/ISPC 由 NativeTranspiler 生成到 NativeTranspiler_Generated） -->
+  <!-- 排除项目根目录中已有的生成文件。 -->
   <ItemGroup>
     <Compile Remove="NativeTranspiler_Generated\**" />
     <EmbeddedResource Remove="NativeTranspiler_Generated\**" />
@@ -38,7 +38,6 @@
     <_EntJoyPackageRoot>$(MSBuildThisFileDirectory)..\</_EntJoyPackageRoot>
     <!-- build\native\ = 预编译 NativeDll 的链接套件：头文件 + tasksys.cpp + NativeDll.lib -->
     <EntJoyNativeDllDir Condition="'$(EntJoyNativeDllDir)' == ''">$(_EntJoyPackageRoot)build\native\</EntJoyNativeDllDir>
-    <EntJoyPrebuiltNativeDir Condition="'$(EntJoyPrebuiltNativeDir)' == ''">$(_EntJoyPackageRoot)build\native\</EntJoyPrebuiltNativeDir>
     <EntJoyIsPrebuiltNative>true</EntJoyIsPrebuiltNative>
     <_EntJoyTasksAssembly>$(_EntJoyPackageRoot)tools\NativeTranspiler.Tasks.dll</_EntJoyTasksAssembly>
   </PropertyGroup>
@@ -51,10 +50,14 @@
 
   <ItemGroup>
     <CompilerVisibleProperty Include="EntJoyNativeDllDir" />
+    <CompilerVisibleProperty Include="RuntimeIdentifier" />
     <CompilerVisibleProperty Include="EntJoyPrebuiltNativeDir" />
+    <CompilerVisibleProperty Include="EntJoyNativeCodeGenDir" />
+    <CompilerVisibleProperty Include="_EntJoyCmakePlatform" />
+    <CompilerVisibleProperty Include="_EntJoyPackagedRuntime" />
     <!-- B3：AutoSIMD = Enabled 的显式"我已量过"开关。默认不设 ⇒ IJobParallelFor/IJobFor/IJob 上
          开 AutoSIMD 直接 error（NT024：实测比标量基线慢 ~10%）。设 true 才放行。 -->
-    <CompilerVisibleProperty Include="EntJoyAutoSimdMeasured" />
+
     <!-- job 后端清点（NT032）：off（默认，关闭）| warn（混合项目清点一次）| strict（一律报且升级为 error）。
          用来发现"本意原生却漏写 [NativeTranspile]"——漏写会静默降级到托管内核（语义正确、性能量级不同）。 -->
     <CompilerVisibleProperty Include="EntJoyJobIntent" />

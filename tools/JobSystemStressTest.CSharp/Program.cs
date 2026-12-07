@@ -27,6 +27,7 @@ class Program
     static int _rounds = 1;
     static bool _longMode = false;
     static int _workers = 0;
+    static bool _mainThreadAssist = true;
     static bool _contractsOnly;
     static readonly Stopwatch _wallClock = new();
 
@@ -41,6 +42,8 @@ class Program
                 _rounds = int.Parse(args[++i]);
             if (args[i] == "--workers" && i + 1 < args.Length)
                 _workers = int.Parse(args[++i]);
+            if (args[i] == "--main-assist" && i + 1 < args.Length)
+                _mainThreadAssist = args[++i] != "0";
             if (args[i] == "--contracts-only") _contractsOnly = true;
         }
         if (Environment.GetEnvironmentVariable("STRESS_ROUNDS") is { Length: > 0 } r)
@@ -72,7 +75,7 @@ class Program
             // Part B: NativeJobScheduler（C# → C++ P/Invoke）
             // ═══════════════════════════════════════════════════════
             Console.WriteLine("\n── Part B: NativeJobScheduler (C# → C++) ──");
-            try { NativeStressTests.RunAll(_timeoutSec, _longMode, _workers, _contractsOnly); }
+            try { NativeStressTests.RunAll(_timeoutSec, _longMode, _workers, _contractsOnly, _mainThreadAssist); }
             finally { EntJoy.JobSystem.NativeJobScheduler.Shutdown(); }
             NativeStressTests.VerifyDrained();
         }

@@ -1,62 +1,107 @@
 using System;
-using System.Runtime.CompilerServices;
-using System.Threading;
+using System.Collections.Generic;
 
 namespace EntJoy.Collections
 {
-    internal struct BlobHeader
-    {
-        public int RefCount;
-        public int Padding;   // 对齐到 8 字节，保证后续 T 数据满足 8 字节对齐
-    }
-
-    /// <summary>
-    /// 不可变共享数据块 + 引用计数（跨实体共享大块只读数据，如配置/导航网格/动画曲线）。
-    /// 内存布局：[BlobHeader(RefCount)] [数据 T]。复制引用需显式 Clone()（ECS 位拷贝不会自动递增计数）。
-    /// </summary>
+    /// <summary>共享非托管数据。Clone 创建独立持有者，直接复制结构体共享原持有者的生命周期。</summary>
     public unsafe struct SharedBlob<T> : IDisposable where T : unmanaged
     {
-        private BlobHeader* _header;
-
-        public bool IsCreated => _header != null;
-
-        /// <summary>当前引用计数（诊断用）。</summary>
-        public int RefCount => _header != null ? Volatile.Read(ref _header->RefCount) : 0;
-
-        /// <summary>只读访问 blob 数据。</summary>
-        public ref T Value => ref Unsafe.AsRef<T>(_header + 1);
-
-        /// <summary>递增引用计数。</summary>
-        public void AddRef()
+        private sealed class Storage(T* data)
         {
-            if (_header != null) Interlocked.Increment(ref _header->RefCount);
+            public readonly T* Data = data;
+            public int RefCount = 1;
         }
 
-        /// <summary>返回引用计数递增后的副本（复制 SharedBlob 时用，等价 shared_ptr 拷贝）。</summary>
-        public SharedBlob<T> Clone()
+        private readonly record struct Owner(Storage Storage, int Retains = 1);
+        private static readonly object Gate = new();
+        private static readonly Dictionary<nint, Owner> Owners = new();
+        private static nint s_lastOwner;
+        private nint _owner;
+
+        public bool IsCreated
         {
-            AddRef();
-            return this;
+            get { lock (Gate) return Owners.ContainsKey(_owner); }
         }
 
-        /// <summary>递减引用计数，归零释放 blob 内存。</summary>
-        public void Dispose()
+        public int RefCount
         {
-            if (_header == null) return;
-            if (Interlocked.Decrement(ref _header->RefCount) == 0)
+            get { lock (Gate) return Owners.TryGetValue(_owner, out var owner) ? owner.Storage.RefCount : 0; }
+        }
+
+        /// <summary>借用数据引用。使用引用期间须保留一个持有者。</summary>
+        public ref T Value
+        {
+            get
             {
-                UnsafeUtility.Free(_header, Allocator.Persistent);
-                _header = null;
+                lock (Gate) return ref *GetOwner().Storage.Data;
             }
         }
 
-        internal static unsafe SharedBlob<T> Create(in T value)
+        /// <summary>为当前持有者的副本增加一次释放额度。独立持有者使用 Clone。</summary>
+        public void AddRef()
         {
-            int totalSize = sizeof(BlobHeader) + sizeof(T);
-            var ptr = (BlobHeader*)UnsafeUtility.Malloc(totalSize, Allocator.Persistent);
-            ptr->RefCount = 1;
-            Unsafe.CopyBlock(ptr + 1, Unsafe.AsPointer(ref Unsafe.AsRef(in value)), (uint)sizeof(T));
-            return new SharedBlob<T> { _header = ptr };
+            if (_owner == 0) return;
+            lock (Gate)
+            {
+                var owner = GetOwner();
+                int count = checked(owner.Storage.RefCount + 1);
+                Owners[_owner] = owner with { Retains = owner.Retains + 1 };
+                owner.Storage.RefCount = count;
+            }
+        }
+
+        public SharedBlob<T> Clone()
+        {
+            if (_owner == 0) return default;
+            lock (Gate)
+            {
+                var storage = GetOwner().Storage;
+                int count = checked(storage.RefCount + 1);
+                var clone = AddOwner(storage);
+                storage.RefCount = count;
+                return clone;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_owner == 0) return;
+            T* data = null;
+            lock (Gate)
+            {
+                if (!Owners.TryGetValue(_owner, out var owner))
+                    throw new InvalidOperationException("This SharedBlob owner has already been released.");
+                if (owner.Retains == 1) Owners.Remove(_owner);
+                else Owners[_owner] = owner with { Retains = owner.Retains - 1 };
+                if (--owner.Storage.RefCount == 0) data = owner.Storage.Data;
+                _owner = 0;
+            }
+            if (data != null) UnsafeUtility.Free(data, Allocator.Persistent);
+        }
+
+        private Owner GetOwner()
+            => Owners.TryGetValue(_owner, out var owner) ? owner : throw new ObjectDisposedException(nameof(SharedBlob<T>));
+
+        private static SharedBlob<T> AddOwner(Storage storage)
+        {
+            nint key = checked(++s_lastOwner);
+            Owners.Add(key, new Owner(storage));
+            return new SharedBlob<T> { _owner = key };
+        }
+
+        internal static SharedBlob<T> Create(in T value)
+        {
+            T* data = UnsafeUtility.Malloc<T>(sizeof(T), Allocator.Persistent);
+            try
+            {
+                *data = value;
+                lock (Gate) return AddOwner(new Storage(data));
+            }
+            catch
+            {
+                UnsafeUtility.Free(data, Allocator.Persistent);
+                throw;
+            }
         }
     }
 

@@ -11,9 +11,8 @@ namespace EntJoy.ECS
     /// </summary>
     public unsafe partial class EntityManager
     {
-        // P1：遍历 API 分配消除
-        // 每次调用的 List/HashSet 分配。约束：主线程单线程使用、不可重入（遍历中不得再调用
-        // 遍历 API——当前 API 无回调，天然满足）；返回值数组独立 new，调用方可安全持有。
+        // 遍历 API 复用下面这几个容器，避免每次调用都分配 List/HashSet。约束：主线程单线程使用、不可重入
+        // （遍历中不得再调用遍历 API——当前 API 无回调，天然满足）；返回值数组独立 new，调用方可安全持有。
 
         private readonly List<Entity> _relBufferA = new();   // 结果暂存（GetAncestors/Siblings/RelationsOfAll）
         private readonly List<Entity> _relBufferB = new();   // BFS frontier
@@ -22,8 +21,8 @@ namespace EntJoy.ECS
 
         /// <summary>
         /// 建立关系：entity --TRel--> target。
-        /// 首次（实体无 TRel 列）触发结构变更（AddComponentRaw）；已有关系直接覆盖（SetRaw，零结构变更）。
-        /// 同步维护反向索引（覆盖先去旧 target 条目）。
+        /// 单目标关系走 <c>SetRelationshipTargetRaw</c>（覆盖目标）；多目标关系走
+        /// <c>AddMultiRelationshipRaw</c>（追加一条边）。两者都同步维护反向索引。
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public unsafe void AddRelationship<TRel>(Entity entity, Entity target)
@@ -61,7 +60,7 @@ namespace EntJoy.ECS
                 throw new InvalidOperationException($"Use GetRelationships for multi-relation '{type.Type}'.");
             target = default;
             if (!IsAlive(entity) || !GetEntityInfoRef(entity.Id).Archetype.Has(type.Type)) return false;
-            var slot = *(RelationSlot*)GetRelationValue(entity, type);
+            var slot = Unsafe.ReadUnaligned<RelationSlot>(GetRelationValue(entity, type));
             if (!slot.IsValid || !IsAlive(slot.ToEntity())) return false;
             target = slot.ToEntity();
             return true;
@@ -109,9 +108,10 @@ namespace EntJoy.ECS
         }
 
         /// <summary>实体是否存活（Id 范围内 + Archetype 非空 + 版本匹配）。</summary>
-        private bool IsAlive(Entity e)
+        internal bool IsAlive(Entity e)
         {
-            if ((uint)e.Id >= (uint)entities.Length) return false;
+            if (e.Id < 0 || (uint)e.Id >= (uint)EntityCount) return false;
+            if (!_entityLocations.Contains(e.Id)) return false;
             ref var info = ref GetEntityInfoRef(e.Id);
             return info.Archetype != null && info.Version == e.Version;
         }
@@ -257,7 +257,7 @@ namespace EntJoy.ECS
             {
                 if (!t.IsRelation) continue;
                 int compIdx = archetype.GetComponentTypeIndex(t);
-                var chunk = archetype.ChunkList[info.ChunkIndex];
+                var chunk = archetype.ChunkListInternal[info.ChunkIndex];
 
                 if (t.MultiRelationMaxSlots >= 2)
                 {
@@ -266,14 +266,14 @@ namespace EntJoy.ECS
                     var basePtr = (byte*)chunk.GetComponentArrayPointer(compIdx) + info.SlotInChunk * stride;
                     for (int i = 0; i < t.MultiRelationMaxSlots; i++)
                     {
-                        var slot = ((RelationSlot*)(basePtr + i * 8))[0];
+                        var slot = ((RelationSlot*)basePtr)[i];
                         if (slot.IsValid)
                             _relationIndex.RemoveRelTypeId(t.Id, entity, in slot);
                     }
                     continue;
                 }
 
-                var slot0 = chunk.GetComponentReadOnly<RelationSlot>(info.SlotInChunk, compIdx);
+                var slot0 = Unsafe.ReadUnaligned<RelationSlot>((byte*)chunk.GetComponentArrayPointer(compIdx) + info.SlotInChunk * t.Size);
                 _relationIndex.RemoveRelTypeId(t.Id, entity, in slot0);
             }
         }

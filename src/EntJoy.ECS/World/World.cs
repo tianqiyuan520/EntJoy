@@ -3,6 +3,7 @@ using EntJoy.JobSystem;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 
 namespace EntJoy.ECS
 {
@@ -10,6 +11,10 @@ namespace EntJoy.ECS
     {
         private static readonly object _defaultLock = new();
         [ThreadStatic] private static World _defaultWorld;   // 每线程独立：双 SystemRunner 并行不互踩
+        // 进程内所有存活 World：TempAllocator.Reset 释放的是全进程 Temp，
+        // 只等"调用线程的默认 World"会让别的 World 的在飞 job 写到已释放内存。
+        private static readonly List<WeakReference<World>> _liveWorlds = new();
+        private static readonly List<World> s_jobDrainWorlds = new();
         public static World DefaultWorld
         {
             get => _defaultWorld;
@@ -22,6 +27,7 @@ namespace EntJoy.ECS
         public ref EntityManager EntityManager => ref _entityManager;
 
         private DeferredCommandBuffer _deferredBuffer;
+        private bool _playingDeferred;
 
         /// <summary>
         /// 开启延迟作用域：作用域内的结构变更写入命令队列，离开作用域时统一回放。
@@ -29,47 +35,110 @@ namespace EntJoy.ECS
         /// </summary>
         public DeferredScope BeginDeferred()
         {
+            _entityManager.CheckDisposed();
+            if (_playingDeferred) throw new InvalidOperationException("Cannot begin a deferred scope during playback.");
+            var scope = new DeferredScope(this);
             _deferredBuffer ??= new DeferredCommandBuffer();
             _entityManager.EnterDeferred(_deferredBuffer);
-            return new DeferredScope(this, _deferredBuffer);
+            return scope;
         }
 
-        internal void EndDeferred(DeferredCommandBuffer buffer)
+        internal void EndDeferred()
         {
             if (!_entityManager.ExitDeferred()) return;
+            var buffer = _deferredBuffer;
             if (buffer.CommandCount == 0) return;
-            buffer.Playback(_entityManager);
+            _playingDeferred = true;
+            try
+            {
+                buffer.Playback(_entityManager);
+            }
+            catch
+            {
+                // 回放被拒或中途失败：把尚未回放的命令整批丢弃，不能留到下一个作用域在无关帧结算。
+                // 已经生效的命令不会回滚（ECB 不是事务），这是丢弃的边界。
+                buffer.DiscardPending();
+                throw;
+            }
+            finally { _playingDeferred = false; }
         }
 
-        private bool _disposed;
+        private volatile bool _disposed;
+
+        private static void RegisterLiveWorld(World world)
+        {
+            lock (_defaultLock)
+            {
+                _liveWorlds.RemoveAll(w => !w.TryGetTarget(out _));
+                _liveWorlds.Add(new WeakReference<World>(world));
+            }
+        }
+
+        private static void UnregisterLiveWorld(World world)
+        {
+            lock (_defaultLock)
+            {
+                for (int i = _liveWorlds.Count - 1; i >= 0; i--)
+                {
+                    if (!_liveWorlds[i].TryGetTarget(out var target) || ReferenceEquals(target, world))
+                        _liveWorlds.RemoveAt(i);
+                }
+            }
+        }
+
+        /// <summary>完成全部存活 World 的在飞 job（TempAllocator 释放前调用）。</summary>
+        private static ExceptionDispatchInfo? CompleteAllLiveWorldsJobs()
+        {
+            // TempAllocator 串行执行回收。快照在等待期间持有 World，完成后清空并复用。
+            var snapshot = s_jobDrainWorlds;
+            try
+            {
+                lock (_defaultLock)
+                {
+                    _liveWorlds.RemoveAll(w => !w.TryGetTarget(out _));
+                    foreach (var reference in _liveWorlds)
+                        if (reference.TryGetTarget(out var world)) snapshot.Add(world);
+                }
+                ExceptionDispatchInfo? firstFailure = null;
+                List<Exception>? failures = null;
+                // A job in a later World can submit work into a World already visited.
+                bool pending;
+                do
+                {
+                    foreach (var world in snapshot)
+                    {
+                        var failure = world._entityManager.DrainActiveJobs();
+                        if (failure == null) continue;
+                        if (firstFailure == null) firstFailure = failure;
+                        else (failures ??= new List<Exception> { firstFailure.SourceException }).Add(failure.SourceException);
+                    }
+
+                    pending = false;
+                    foreach (var world in snapshot)
+                        pending |= !world._entityManager.JobTrackingIsIdle;
+                } while (pending);
+                return failures == null ? firstFailure : ExceptionDispatchInfo.Capture(new AggregateException(failures));
+            }
+            finally { snapshot.Clear(); }
+        }
 
         // Event Channel
-        private readonly ConcurrentDictionary<Type, object> _eventStreams = new();
+        private readonly object _eventStreamsGate = new();
+        private volatile ConcurrentDictionary<Type, IEventStream>? _eventStreams;
+
+        static World()
+        {
+            TempAllocator.DrainJobsBeforeReset = CompleteAllLiveWorldsJobs;
+            TempAllocator.OnAfterReset ??= NativeJobScheduler.FlushRecordedExceptions;
+        }
 
         public World(string worldName = "Default", bool threadSafe = true)
         {
             Name = worldName;
             _entityManager = new EntityManager(threadSafe);
+            RegisterLiveWorld(this);
 
-            // 线程安全地设置 DefaultWorld：只有第一个 World 会成为默认
-            lock (_defaultLock)
-            {
-                if (DefaultWorld == null)
-                {
-                    DefaultWorld = this;
-
-                    // 注册 TempAllocator 回调：Collections 项目不引用 ECS/Jobs，
-                    // 通过静态回调实现依赖反转。
-                    TempAllocator.OnBeforeReset = () =>
-                    {
-                        DefaultWorld?._entityManager.CompleteActiveJobs();
-                    };
-                    TempAllocator.OnAfterReset = () =>
-                    {
-                        NativeJobScheduler.FlushRecordedExceptions();
-                    };
-                }
-            }
+            DefaultWorld ??= this;
         }
 
         public EntityQuery CreateEntityQuery(QueryBuilder builder) => new EntityQuery(this, builder);
@@ -126,7 +195,7 @@ namespace EntJoy.ECS
 
         /// <summary>实体级查询（复用已构建的 <see cref="QueryBuilder"/>，避免热路径分配）。</summary>
         public QuerySelection<T0, T1> Query<T0, T1>(QueryBuilder builder) where T0 : struct where T1 : struct
-            => new QuerySelection<T0, T1>(_entityManager, builder);
+            => new QuerySelection<T0, T1>(_entityManager, builder.WithAll<T0, T1>());
 
         /// <summary>单组件查询选择器，支持链式附加过滤条件。</summary>
         /// <example>
@@ -138,11 +207,36 @@ namespace EntJoy.ECS
         /// </code>
         /// </example>
         public QuerySelection<T0> Query<T0>() where T0 : struct
-            => new QuerySelection<T0>(_entityManager);
+            => new QuerySelection<T0>(_entityManager, new QueryBuilder().WithAll<T0>());
+
+        /// <summary>单组件查询（复用已构建的 <see cref="QueryBuilder"/>，避免热路径分配）。</summary>
+        public QuerySelection<T0> Query<T0>(QueryBuilder builder) where T0 : struct
+            => new QuerySelection<T0>(_entityManager, builder.WithAll<T0>());
+
+        /// <summary>Chunk 级查询：一元组件。</summary>
+        public ChunkEnumerable<T0> QueryChunks<T0>() where T0 : struct
+        {
+            var builder = new QueryBuilder().WithAll<T0>();
+            return new ChunkEnumerable<T0>(_entityManager.GetArchetypeQuery(builder), builder);
+        }
+
+        /// <summary>复用已解析查询的一元 Chunk 级遍历。</summary>
+        public ChunkEnumerable<T0> QueryChunks<T0>(EntityQuery query) where T0 : struct
+            => new ChunkEnumerable<T0>(query, query.CaptureRules());
 
         /// <summary>Chunk 级查询（chunk 遍历面，等价原 SystemAPI.QueryChunks）。</summary>
         public ChunkEnumerable<T0, T1> QueryChunks<T0, T1>() where T0 : struct where T1 : struct
-            => new ChunkEnumerable<T0, T1>(_entityManager, new QueryBuilder().WithAll<T0, T1>());
+        {
+            var builder = new QueryBuilder().WithAll<T0, T1>();
+            return new ChunkEnumerable<T0, T1>(_entityManager.GetArchetypeQuery(builder), builder);
+        }
+
+        /// <summary>
+        /// 复用已解析查询的 Chunk 级遍历：每帧少付一次查询解析（QueryKey + 缓存锁 + 字典）。
+        /// <paramref name="query"/> 必须由同一组 <c>WithAll&lt;T0, T1&gt;</c> 规则解析而来。
+        /// </summary>
+        public ChunkEnumerable<T0, T1> QueryChunks<T0, T1>(EntityQuery query) where T0 : struct where T1 : struct
+            => new ChunkEnumerable<T0, T1>(query, query.CaptureRules());
 
         // Event Channel API
 
@@ -150,23 +244,12 @@ namespace EntJoy.ECS
         /// 注册事件类型。World 初始化时调用，每种事件类型调用一次。
         /// </summary>
         public void RegisterEvent<T>() where T : unmanaged
-        {
-            if (_disposed) throw new ObjectDisposedException(nameof(World));
-            _eventStreams.GetOrAdd(typeof(T), _ => new EventStream<T>());
-        }
+            => GetEventStream<T>();
 
         /// <summary>生产者：发送事件（零结构变更，写入双缓冲）。返回 false 表示事件流已满、事件被丢弃，
         /// 累计丢弃数见 <see cref="EventStream{T}.OverflowCount"/>。</summary>
         public bool SendEvent<T>(in T evt) where T : unmanaged
-        {
-            if (_disposed) throw new ObjectDisposedException(nameof(World));
-            if (!_eventStreams.TryGetValue(typeof(T), out var obj))
-            {
-                RegisterEvent<T>();
-                obj = _eventStreams[typeof(T)];
-            }
-            return ((EventStream<T>)obj).SendEvent(evt);
-        }
+            => GetEventStream<T>().SendEvent(evt);
 
         /// <summary>
         /// 消费者：获取事件流，调用 ReadBuffer() 读取上一帧的所有事件。
@@ -174,19 +257,20 @@ namespace EntJoy.ECS
         public EventStream<T> GetEventStream<T>() where T : unmanaged
         {
             if (_disposed) throw new ObjectDisposedException(nameof(World));
-            if (!_eventStreams.TryGetValue(typeof(T), out var obj))
+            if (_eventStreams?.TryGetValue(typeof(T), out var obj) == true) return (EventStream<T>)obj;
+            lock (_eventStreamsGate)
             {
-                RegisterEvent<T>();
-                obj = _eventStreams[typeof(T)];
+                if (_disposed) throw new ObjectDisposedException(nameof(World));
+                var streams = _eventStreams ??= new ConcurrentDictionary<Type, IEventStream>();
+                return (EventStream<T>)streams.GetOrAdd(typeof(T), static _ => new EventStream<T>());
             }
-            return (EventStream<T>)obj;
         }
 
         /// <summary>非泛型版本：通过 Type 获取事件流（供 drain 路径使用）。</summary>
         internal IEventStream? GetEventStream(Type eventType)
         {
-            if (_eventStreams.TryGetValue(eventType, out var obj))
-                return (IEventStream)obj;
+            if (_eventStreams?.TryGetValue(eventType, out var stream) == true)
+                return stream;
             return null;
         }
 
@@ -196,28 +280,27 @@ namespace EntJoy.ECS
         public void NextFrameEvents()
         {
             if (_disposed) throw new ObjectDisposedException(nameof(World));
-            foreach (var kv in _eventStreams)
-                ((IEventStream)kv.Value).NextFrame();
+            var streams = _eventStreams;
+            if (streams == null) return;
+            foreach (var kv in streams)
+                kv.Value.NextFrame();
         }
 
         /// <summary>把上一帧各事件流的 ReadCount 累加进计数器（SystemRunner 帧末调用，供 RunWhen 门控）。</summary>
         internal void RefreshEventCounter(EventCounter counter)
         {
-            foreach (var kv in _eventStreams)
-                counter.Add(kv.Key, ((IEventStream)kv.Value).ReadCount);
+            var streams = _eventStreams;
+            if (streams == null) return;
+            foreach (var kv in streams)
+                counter.Add(kv.Key, kv.Value.ReadCount);
         }
 
-        /// <summary>完成所有在飞的 Native 事件 buffer：等价于 CompleteActiveJobs。
-        /// 异步 Schedule 之后必须调用一次，否则事件不会写进 EventStream。</summary>
+        /// <summary>在交换帧缓冲之前，等待此 World 的在飞作业完成和事件投递。</summary>
         public void CompletePendingNativeEvents()
         {
             _entityManager.CompleteActiveJobs();
         }
 
-        public void DrainNativeEvents(Type jobType, IntPtr contextPtr)
-        {
-            JobSystem.ChunkJobScheduler.DrainAndFreeEventBuffers(contextPtr, this, jobType);
-        }
 
         // Observer 门面（注册表在 EntityManager，见 EntityManager.Observer.cs）
 
@@ -226,33 +309,45 @@ namespace EntJoy.ECS
             where TComponent : unmanaged
             => _entityManager.AddObserver(events, callback);
 
-        public void RemoveObserver<TComponent>(ObserverHandle handle) where TComponent : unmanaged
+        public ObserverHandle AddManagedSharedObserver<TComponent>(ObserverEvents events,
+            ManagedSharedObserverCallback<TComponent> callback)
+            where TComponent : ISharedComponentData
+            => _entityManager.AddManagedSharedObserver(events, callback);
+
+        public void RemoveObserver<TComponent>(ObserverHandle handle)
             => _entityManager.RemoveObserver<TComponent>(handle);
 
         /// <summary>清空某组件类型的所有 observer。</summary>
-        public void ClearObservers<TComponent>() where TComponent : unmanaged
+        public void ClearObservers<TComponent>()
             => _entityManager.ClearObservers<TComponent>();
-
-        /// <summary>当前是否正在派发 observer 回调（供结构变更 API 做 reentrancy 检测）。</summary>
-        internal bool IsInObserverCallback => EntityManager.ObserverDepth > 0;
 
         public void Dispose()
         {
             if (_disposed) return;
-            _entityManager?.CompleteActiveJobs();
-            _entityManager?.Dispose();
+            if (_playingDeferred) throw new InvalidOperationException("Cannot dispose a World during deferred playback.");
+            try { _entityManager.Dispose(); }
+            finally
+            {
+                if (_entityManager.IsDisposed) ReleaseWorldResources();
+            }
+        }
+
+        private void ReleaseWorldResources()
+        {
             _disposed = true;
-            // 先解除 DefaultWorld：避免 TempAllocator.Reset 的 OnBeforeReset 回调访问已释放的 World
-            lock (_defaultLock)
+            _deferredBuffer?.Dispose();
+            _deferredBuffer = null;
+            UnregisterLiveWorld(this);
+            if (ReferenceEquals(DefaultWorld, this))
+                DefaultWorld = null;
+            lock (_eventStreamsGate)
             {
-                if (ReferenceEquals(DefaultWorld, this))
-                    DefaultWorld = null;
+                var streams = _eventStreams;
+                _eventStreams = null;
+                if (streams == null) return;
+                foreach (var kv in streams)
+                    kv.Value.Dispose();
             }
-            foreach (var kv in _eventStreams)
-            {
-                if (kv.Value is IDisposable d) d.Dispose();
-            }
-            _eventStreams.Clear();
         }
 
 

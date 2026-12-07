@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 
 namespace NativeTranspiler.Analyzer
 {
@@ -15,6 +16,27 @@ namespace NativeTranspiler.Analyzer
     /// </summary>
     internal static class CppNumericLiteral
     {
+        internal static string FormatConstant(object? value) => value switch
+        {
+            null => "nullptr",
+            float f when float.IsNaN(f) => "std::numeric_limits<float>::quiet_NaN()",
+            float f when float.IsInfinity(f) => (f < 0 ? "-" : "") + "std::numeric_limits<float>::infinity()",
+            float f => RealLiteral(f.ToString("R", CultureInfo.InvariantCulture)) + "f",
+            double d when double.IsNaN(d) => "std::numeric_limits<double>::quiet_NaN()",
+            double d when double.IsInfinity(d) => (d < 0 ? "-" : "") + "std::numeric_limits<double>::infinity()",
+            double d => RealLiteral(d.ToString("R", CultureInfo.InvariantCulture)),
+            int i when i == int.MinValue => "(-2147483647 - 1)",
+            uint u => u.ToString(CultureInfo.InvariantCulture) + "u",
+            long l when l == long.MinValue => "(-9223372036854775807ll - 1ll)",
+            long l => l.ToString(CultureInfo.InvariantCulture) + "ll",
+            ulong u => u.ToString(CultureInfo.InvariantCulture) + "ull",
+            bool b => b ? "true" : "false",
+            _ => Convert.ToString(value, CultureInfo.InvariantCulture)!
+        };
+
+        private static string RealLiteral(string number)
+            => number.IndexOfAny(new[] { '.', 'e', 'E' }) >= 0 ? number : number + ".0";
+
         /// <summary>把 C# 的 64 位整型后缀改成 C++/LLP64 下同为 64 位的写法。</summary>
         internal static string NormalizeSuffix(string text)
         {

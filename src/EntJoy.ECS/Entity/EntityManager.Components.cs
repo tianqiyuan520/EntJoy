@@ -20,9 +20,10 @@ namespace EntJoy.ECS
         /// </summary>
         public unsafe void AddComponent<T0>(Entity entity, T0 t0) where T0 : struct
         {
-            if (_deferring != null)
+            var deferred = CurrentDeferredBuffer();
+            if (deferred != null)
             {
-                _deferring.AddComponent(entity, t0);
+                deferred.AddComponent(entity, t0);
                 return;
             }
             // 走字节路径：泛型值直接取地址，不经 object 装箱，也不重复查类型字典。
@@ -35,9 +36,10 @@ namespace EntJoy.ECS
         /// </summary>
         public void RemoveComponent<T0>(Entity entity) where T0 : struct
         {
-            if (_deferring != null)
+            var deferred = CurrentDeferredBuffer();
+            if (deferred != null)
             {
-                _deferring.RemoveComponent<T0>(entity);
+                deferred.RemoveComponent<T0>(entity);
                 return;
             }
             RemoveComponentRaw(entity, ComponentTypeManager.GetComponentType<T0>());
@@ -52,6 +54,73 @@ namespace EntJoy.ECS
         public unsafe void AddComponentRaw(Entity entity, int componentTypeId, byte* value, int elemSize)
         {
             AddComponentRaw(entity, ComponentTypeManager.GetComponentType(componentTypeId), value, elemSize);
+        }
+
+        /// <summary>批量添加同一组件：一次结构作用域、一次元数据解析，逐实体搬移。<paramref name="applied"/> 逐实体推进，供调用方报告失败位置。</summary>
+        internal unsafe void AddComponentRawBatch(Entity* entities, byte* values, int componentTypeId, int count, int compSize,
+            ref int applied)
+        {
+            var metadata = ComponentTypeManager.GetComponentType(componentTypeId);
+            if (count <= 0) return;
+            if (metadata.IsRelation)
+            {
+                // 关系组件要走完整入口：关系写作业的完成与关系变更作用域都在那条路径上。
+                for (int i = 0; i < count; i++)
+                {
+                    AddComponentRaw(entities[i], metadata, values + (nint)i * compSize, compSize);
+                    applied++;
+                }
+                return;
+            }
+            CheckDisposed();
+            using var mutation = BeginStructuralMutation();
+            using (EnterStructural())
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    Entity entity = entities[i];
+                    Archetype? targetArch = ResolveAddTarget(entity, metadata);
+                    if (!JobBookkeepingIdle()) CompleteEntityJobs(entity, targetArch);
+                    AddComponentRawCore(entity, metadata, null, values + (nint)i * compSize, compSize, knownTarget: targetArch);
+                    applied++;
+                }
+            }
+        }
+
+        /// <summary>批量移除同一组件：一次结构作用域，逐实体解析迁移目标后搬移。<paramref name="applied"/> 逐实体推进，供调用方报告失败位置。</summary>
+        internal unsafe void RemoveComponentRawBatch(Entity* entities, int componentTypeId, int count, ref int applied)
+        {
+            var metadata = ComponentTypeManager.GetComponentType(componentTypeId);
+            if (count <= 0) return;
+            if (metadata.IsRelation)
+            {
+                // 关系组件要走完整入口：解除关系要连带更新反向索引与关系版本。
+                for (int i = 0; i < count; i++)
+                {
+                    RemoveComponentRaw(entities[i], metadata);
+                    applied++;
+                }
+                return;
+            }
+            CheckDisposed();
+            using var mutation = BeginStructuralMutation();
+            using (EnterStructural())
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    Entity entity = entities[i];
+                    Archetype? targetArch = null;
+                    if (_entityLocations.Contains(entity.Id))
+                    {
+                        ref var info = ref GetEntityInfoRef(entity.Id);
+                        if (info.Archetype != null && info.Archetype.HasComponent(metadata))
+                            targetArch = info.Archetype.GetRemoveEdge(metadata);
+                    }
+                    if (!JobBookkeepingIdle()) CompleteEntityJobs(entity, targetArch);
+                    RemoveComponentRawCore(entity, metadata, knownTarget: targetArch);
+                    applied++;
+                }
+            }
         }
 
         /// <summary>按已解析的组件元数据添加：泛型入口不必再查类型字典。</summary>
@@ -92,7 +161,7 @@ namespace EntJoy.ECS
         // 组件不存在时才需要迁移目标原型；已存在则原地写值，只等实体所属原型。
         private Archetype? ResolveAddTarget(Entity entity, ComponentType metadata)
         {
-            if ((uint)entity.Id >= (uint)entities.Length) return null;
+            if (!_entityLocations.Contains(entity.Id)) return null;
             ref var info = ref GetEntityInfoRef(entity.Id);
             return info.Archetype != null && !info.Archetype.HasComponent(metadata)
                 ? info.Archetype.GetAddEdge(metadata)
@@ -104,9 +173,32 @@ namespace EntJoy.ECS
         /// </summary>
         private static unsafe void WriteColumnBytes(Archetype arch, int chunkIndex, int slotInChunk, ComponentType componentType, byte* src, int elemSize)
         {
-            ref readonly var chunk = ref CollectionsMarshal.AsSpan(arch.ChunkList)[chunkIndex];
-            byte* colBase = (byte*)chunk.GetComponentArrayPointer(arch.GetComponentTypeIndex(componentType));
+            ref readonly var chunk = ref CollectionsMarshal.AsSpan(arch.ChunkListInternal)[chunkIndex];
+            int componentIndex = arch.GetComponentTypeIndex(componentType);
+            byte* colBase = (byte*)chunk.GetComponentArrayPointer(componentIndex);
             BufferCopy.Copy(colBase + (long)slotInChunk * elemSize, src, elemSize);
+            chunk.MarkEntityChanged(slotInChunk);
+            chunk.MarkColumnChanged(componentIndex);
+        }
+
+        // 跨 Chunk/原型迁移时保留源槽的实体变更位、按类型映射的列变更位与块变更世代。
+        private static unsafe void CopyEntityChangeState(Archetype sourceArch, int sourceChunkIndex, int sourceSlot,
+            Archetype targetArch, int targetChunkIndex, int targetSlot)
+        {
+            var sourceChunk = sourceArch.ChunkListInternal[sourceChunkIndex];
+            var targetChunk = targetArch.ChunkListInternal[targetChunkIndex];
+            ulong sourceVersion = sourceChunk.ChangeVersion;
+            if (sourceChunk.IsEntityChanged(sourceSlot))
+                targetChunk.MarkEntityChanged(targetSlot);
+            var sourceTypes = sourceArch.Types;
+            for (int i = 0; i < sourceTypes.Length; i++)
+            {
+                if (!sourceChunk.HasColumnChanged(i)) continue;
+                if (targetArch.TryGetComponentTypeIndex(sourceTypes[i], out int targetColumn))
+                    targetChunk.MarkColumnChanged(targetColumn);
+            }
+            if (sourceVersion > targetChunk.ChangeVersion)
+                targetChunk.BumpChangeVersionTo(sourceVersion);
         }
 
         /// <summary>解析并缓存增删组件后的目标 Archetype。</summary>
@@ -132,6 +224,13 @@ namespace EntJoy.ECS
         private unsafe void AddComponentRawCore(Entity entity, ComponentType metadata, object value, byte* rawValue = null, int rawSize = 0,
             bool relationStorageOnly = false, PreparedChunk preparedChunk = default, Archetype knownTarget = null)
         {
+            if (metadata.IsShared)
+                throw new NotSupportedException(
+                    $"Shared component '{metadata.Type.FullName}' cannot be added through AddComponent; create the entity with its shared value or update it through SetSharedComponent<T>.");
+            if (rawValue != null && rawSize != metadata.Size)
+                throw new ArgumentException(
+                    $"Raw component value size {rawSize} does not match component '{metadata.Type.FullName}' size {metadata.Size}.",
+                    nameof(rawSize));
             if (metadata.IsRelation && !relationStorageOnly)
             {
                 if (rawValue != null) SetSingleRelationCore(entity, metadata, rawValue, rawSize);
@@ -150,7 +249,13 @@ namespace EntJoy.ECS
             if (oldArch.HasComponent(metadata))
             {
                 if (rawValue != null)
+                {
+                    ref readonly var oldChunk = ref CollectionsMarshal.AsSpan(oldArch.ChunkListInternal)[entityInfoRef.ChunkIndex];
+                    int oldColumn = oldArch.GetComponentTypeIndex(metadata);
+                    byte* destination = (byte*)oldChunk.GetComponentArrayPointer(oldColumn) + (long)entityInfoRef.SlotInChunk * metadata.Size;
+                    ComponentTypeManager.DestroyComponentValue(metadata, destination);
                     WriteColumnBytes(oldArch, entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk, metadata, rawValue, rawSize);
+                }
                 else
                     oldArch.SetStorageRaw(entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk, metadata, value);
                 return;
@@ -163,9 +268,12 @@ namespace EntJoy.ECS
 
             // 复制组件数据
             oldArch.CopyComponentsTo(entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk, targetArch, chunkIndex, slotInChunk);
+            CopyEntityChangeState(oldArch, entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk,
+                targetArch, chunkIndex, slotInChunk);
 
             // 从旧原型移除（含 swap-pop 搬移实体与空 chunk 压缩的位置修正）
-            RemoveAndFixup(oldArch, entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk, skipDisposal: metadata.IsRelation);
+            RemoveAndFixup(oldArch, entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk,
+                continueOnDisposeError: true, skipDisposal: metadata.IsRelation);
 
             UpdateEntityLocation(entity.Id, targetArch, chunkIndex, slotInChunk);
             if (rawValue != null)
@@ -176,11 +284,20 @@ namespace EntJoy.ECS
 
             // Observer：Added（迁移完成后派发，回调内实体可查、新组件已存在；count=1）
             if (!metadata.IsRelation && _observerCount > 0 && _observers != null &&
-                _observers.TryGetValue(compType.Id, out var reg) && reg.Added.Count > 0)
+                _observers.TryGetValue(compType.Id, out var reg) &&
+                (reg.Added.Count > 0 || reg.ManagedAdded.Count > 0))
             {
                 int compIdx = targetArch.GetComponentTypeIndex(compType);
-                void* valPtr = (void*)(targetArch.ChunkList[chunkIndex].GetComponentArrayPointer(compIdx) + slotInChunk * compType.Size);
-                DispatchAdded(reg.Added, &entity, valPtr, 1);
+                if (compType.IsManagedShared)
+                {
+                    if (reg.ManagedAdded.Count != 0)
+                        DispatchManagedSharedEntities(reg.ManagedAdded, &entity, 1, compIdx);
+                }
+                else if (reg.Added.Count != 0)
+                {
+                    void* valPtr = (void*)(targetArch.ChunkListInternal[chunkIndex].GetComponentArrayPointer(compIdx) + slotInChunk * compType.Size);
+                    DispatchAdded(reg.Added, &entity, valPtr, 1);
+                }
             }
         }
 
@@ -202,7 +319,7 @@ namespace EntJoy.ECS
             using var relationChanges = relationship ? BeginRelationChanges() : default;
             // 组件存在时才解析迁移目标 Archetype（不存在时核心直接 return，只等实体所属 Archetype）。
             Archetype? targetArch = null;
-            if ((uint)entity.Id < (uint)entities.Length)
+            if (_entityLocations.Contains(entity.Id))
             {
                 ref var info = ref GetEntityInfoRef(entity.Id);
                 if (info.Archetype != null && info.Archetype.HasComponent(metadata))
@@ -232,15 +349,38 @@ namespace EntJoy.ECS
 
             // 快照必须在迁移前取：迁移后旧值就从原位置搬走了。
             byte* oldValueSnapshot = SnapshotRemovedValue(metadata, oldArch, entityInfoRef);
-            var targetArch = knownTarget ?? GetComponentDestination(oldArch, metadata, adding: false);
-            AddToPreparedChunk(targetArch, entity, preparedChunk, out var chunkIndex, out var slotInChunk);
-            oldArch.CopyComponentsTo(entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk, targetArch, chunkIndex, slotInChunk);
-            RemoveAndFixup(oldArch, entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk, skipDisposal: metadata.IsRelation);
-            UpdateEntityLocation(entity.Id, targetArch, chunkIndex, slotInChunk);
-            ref var targetChunk = ref CollectionsMarshal.AsSpan(targetArch.ChunkList)[chunkIndex];
-            targetChunk.MarkEntityChanged(slotInChunk);
-            InvalidateStructuralQueries();
-            DispatchRemovedValue(metadata, entity, oldValueSnapshot);
+            object managedOldValue = null;
+            bool dispatchManagedRemoved = false;
+            if (metadata.IsManagedShared && _observerCount > 0 && _observers != null
+                && _observers.TryGetValue(metadata.Id, out var managedRegistry)
+                && managedRegistry.ManagedRemoved.Count != 0)
+            {
+                int managedColumn = oldArch.GetComponentTypeIndex(metadata);
+                managedOldValue = ReadManagedSharedValue(oldArch.ChunkListInternal[entityInfoRef.ChunkIndex], managedColumn);
+                dispatchManagedRemoved = true;
+            }
+            try
+            {
+                var targetArch = knownTarget ?? GetComponentDestination(oldArch, metadata, adding: false);
+                AddToPreparedChunk(targetArch, entity, preparedChunk, out var chunkIndex, out var slotInChunk);
+                oldArch.CopyComponentsTo(entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk, targetArch, chunkIndex, slotInChunk);
+                CopyEntityChangeState(oldArch, entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk,
+                    targetArch, chunkIndex, slotInChunk);
+                RemoveAndFixup(oldArch, entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk,
+                    continueOnDisposeError: true, skipDisposal: metadata.IsRelation);
+                UpdateEntityLocation(entity.Id, targetArch, chunkIndex, slotInChunk);
+                ref var targetChunk = ref CollectionsMarshal.AsSpan(targetArch.ChunkListInternal)[chunkIndex];
+                targetChunk.MarkEntityChanged(slotInChunk);
+                InvalidateStructuralQueries();
+                if (oldValueSnapshot != null && _observers!.TryGetValue(metadata.Id, out var registry) && registry.Removed.Count > 0)
+                    DispatchRemoved(registry.Removed, &entity, oldValueSnapshot, 1);
+                if (dispatchManagedRemoved && _observers!.TryGetValue(metadata.Id, out var managed))
+                    DispatchManagedRemoved(managed.ManagedRemoved, &entity, new[] { managedOldValue }, 1);
+            }
+            finally
+            {
+                NativeMemory.AlignedFree(oldValueSnapshot);
+            }
         }
 
         // 关系列的移除走各自的关系 API：多值关系先清列表/列，单值关系交给 RemoveRelationCore。
@@ -264,28 +404,19 @@ namespace EntJoy.ECS
         private unsafe byte* SnapshotRemovedValue(ComponentType metadata, Archetype oldArch, in EntityIndexInWorld info)
         {
             if (metadata.IsRelation || metadata.IsDisposable || _observerCount == 0 || _observers == null) return null;
+            if (metadata.IsManagedShared) return null;
             if (!_observers.TryGetValue(metadata.Id, out var registry) || registry.Removed.Count == 0) return null;
             int compIdx = oldArch.GetComponentTypeIndex(metadata);
-            var chunk = oldArch.ChunkList[info.ChunkIndex];
-            void* srcPtr = (void*)(chunk.GetComponentArrayPointer(compIdx) + info.SlotInChunk * metadata.Size);
-            var snapshot = (byte*)Marshal.AllocHGlobal(metadata.Size);
+            var chunk = oldArch.ChunkListInternal[info.ChunkIndex];
+            void* srcPtr = metadata.IsShared
+                ? (void*)chunk.GetSharedValuePointer(compIdx)
+                : (void*)(chunk.GetComponentArrayPointer(compIdx) + info.SlotInChunk * metadata.Size);
+            int alignment = Math.Max(IntPtr.Size, ManagedValueLayout.AlignmentOf(metadata.Type));
+            var snapshot = (byte*)NativeMemory.AlignedAlloc(
+                (nuint)ManagedValueLayout.Align(Math.Max(1, metadata.Size), alignment), (nuint)alignment);
             Unsafe.CopyBlock(snapshot, srcPtr, (uint)metadata.Size);
             return snapshot;
         }
 
-        // 迁移完成后派发 Removed，回调内实体已在目标原型里可查（count = 1）。
-        private unsafe void DispatchRemovedValue(ComponentType metadata, Entity entity, byte* snapshot)
-        {
-            if (snapshot == null) return;
-            try
-            {
-                if (_observers!.TryGetValue(metadata.Id, out var registry) && registry.Removed.Count > 0)
-                    DispatchRemoved(registry.Removed, &entity, snapshot, 1);
-            }
-            finally
-            {
-                Marshal.FreeHGlobal((IntPtr)snapshot);
-            }
-        }
     }
 }

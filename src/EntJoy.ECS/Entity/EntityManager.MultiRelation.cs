@@ -47,7 +47,7 @@ namespace EntJoy.ECS
                 var arch = info.Archetype!;
                 if (!arch.Has(compType.Type)) return false;
                 int compIdx = arch.GetComponentTypeIndex(compType);
-                var chunk = arch.ChunkList[info.ChunkIndex];
+                var chunk = arch.ChunkListInternal[info.ChunkIndex];
                 ref var col = ref chunk.GetComponentStorage<TRel>(info.SlotInChunk, compIdx);
                 return ColumnHasTarget(ref col, compType.MultiRelationMaxSlots, in slotValue);
             }

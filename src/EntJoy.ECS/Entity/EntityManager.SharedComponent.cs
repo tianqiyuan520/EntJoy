@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -17,7 +18,8 @@ namespace EntJoy.ECS
 
         /// <summary>managed shared 值本体（全局去重数组）。World.Dispose 时清空。</summary>
         private object[] _managedSharedValues = new object[16];
-        private int _managedSharedValueCount;
+        // 索引 0 固定表示未设置/默认的 managed shared 值。
+        private int _managedSharedValueCount = 1;
 
         /// <summary>per-type 查找表：typeId → (value → globalIndex)。Dictionary 简洁可靠，值种类通常 &lt;200。</summary>
         private Dictionary<int, Dictionary<object, int>> _managedLookup = new();
@@ -32,6 +34,7 @@ namespace EntJoy.ECS
         /// <summary>查找或添加 managed shared 值（O(1)，去重）。index 只增不减。</summary>
         private int FindOrAddManagedValue(int typeId, object value)
         {
+            if (value == null) return 0;
             if (!_managedLookup.TryGetValue(typeId, out var dict))
             {
                 dict = new Dictionary<object, int>();
@@ -58,13 +61,13 @@ namespace EntJoy.ECS
             var info = GetEntityInfoRef(entity.Id);
             var arch = info.Archetype;
             int compIdx = arch.GetComponentTypeIndex(ComponentTypeManager.GetComponentType(typeof(T)));
-            var chunk = arch.ChunkList[info.ChunkIndex];
+            var chunk = arch.ChunkListInternal[info.ChunkIndex];
             var ct = arch.Types[compIdx];
 
             if (ct.IsManagedShared)
             {
                 int idx = chunk.GetSharedValueIndex(compIdx);
-                return (T)_managedSharedValues[idx];
+                return _managedSharedValues[idx] is T value ? value : default;
             }
             // 类型已知就不装箱：boxed 读取要走反射写入后再拆箱。
             return Unsafe.AsRef<T>((void*)chunk.GetSharedValuePointer(compIdx));
@@ -89,7 +92,7 @@ namespace EntJoy.ECS
                 int compIdx = arch.GetComponentTypeIndex(metadata);
                 var ct = arch.Types[compIdx];
                 int srcChunkIndex = info.ChunkIndex;
-                var srcChunk = arch.ChunkList[srcChunkIndex];
+                var srcChunk = arch.ChunkListInternal[srcChunkIndex];
 
                 if (ct.IsManagedShared)
                 {
@@ -99,41 +102,100 @@ namespace EntJoy.ECS
                     if (srcChunk.EntityCount == 1)
                     {
                         srcChunk.SetSharedValueIndex(compIdx, newIdx);
-                        CommitInPlaceSharedChange(srcChunk, info.SlotInChunk);
+                        CommitInPlaceSharedChange(srcChunk, compIdx, info.SlotInChunk);
+                        DispatchSharedSet(entity, metadata, value);
                         return;
                     }
                     // 多实体：按完整 shared 组合找/建目标块，否则其他 shared 组件值会丢。
                     MoveEntityWithShared(arch, entity, srcChunkIndex, compIdx, newIdx, null);
+                    DispatchSharedSet(entity, metadata, value);
                 }
                 else
                 {
                     // 类型已知：就地读比较与写入，不装箱、不 pin。
                     ref var current = ref Unsafe.AsRef<T>((void*)srcChunk.GetSharedValuePointer(compIdx));
-                    if (EqualityComparer<T>.Default.Equals(current, value)) return;
+                    if (EqualityComparer<object>.Default.Equals(current, value)) return;
                     if (srcChunk.EntityCount == 1)
                     {
                         current = value;
-                        CommitInPlaceSharedChange(srcChunk, info.SlotInChunk);
+                        CommitInPlaceSharedChange(srcChunk, compIdx, info.SlotInChunk);
+                        DispatchSharedSet(entity, metadata, value);
                         return;
                     }
                     MoveEntityWithShared(arch, entity, srcChunkIndex, compIdx, null, value);
+                    DispatchSharedSet(entity, metadata, value);
                 }
             }
         }
 
         // 单实体块就地改值：标记实体已变更，并推进结构版本。后者不可省——EntityQuery 与调度缓存
         // 只在结构版本变化时刷新匹配集合，否则 WithShared(旧值) 的查询仍会返回这个块（静默错值）。
-        private void CommitInPlaceSharedChange(Chunk chunk, int slotInChunk)
+        private void CommitInPlaceSharedChange(Chunk chunk, int compIdx, int slotInChunk)
         {
             chunk.MarkEntityChanged(slotInChunk);
+            chunk.MarkColumnChanged(compIdx);
             InvalidateStructuralQueries();
+        }
+
+        private unsafe void DispatchSharedSet<T>(Entity entity, ComponentType metadata, in T value)
+        {
+            if (_observerCount == 0 || _observers == null) return;
+            if (!_observers.TryGetValue(metadata.Id, out var reg)) return;
+            if (metadata.IsManagedShared)
+            {
+                if (reg.ManagedSet.Count == 0) return;
+                ref var info = ref GetEntityInfoRef(entity.Id);
+                var chunk = info.Archetype.ChunkListInternal[info.ChunkIndex];
+                int compIdx = info.Archetype.GetComponentTypeIndex(metadata);
+                var values = new[] { ReadManagedSharedValue(chunk, compIdx) };
+                Entity item = entity;
+                DispatchManagedAdded(reg.ManagedSet, &item, values, 1);
+                return;
+            }
+            if (RuntimeHelpers.IsReferenceOrContainsReferences<T>() || reg.Set.Count == 0) return;
+            var handle = GCHandle.Alloc(value, GCHandleType.Pinned);
+            try
+            {
+                DispatchAdded(reg.Set, &entity, (void*)handle.AddrOfPinnedObject(), 1);
+            }
+            finally
+            {
+                handle.Free();
+            }
+        }
+
+        private object ReadManagedSharedValue(Chunk chunk, int compIdx)
+        {
+            int idx = chunk.GetSharedValueIndex(compIdx);
+            return (uint)idx < (uint)_managedSharedValueCount ? _managedSharedValues[idx] : null;
+        }
+
+        private unsafe void DispatchManagedSharedEntities(List<IManagedSharedObserver> observers,
+            Entity* entities, int count, int compIdx)
+        {
+            var values = ArrayPool<object>.Shared.Rent(count);
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    ref var info = ref GetEntityInfoRef(entities[i].Id);
+                    var chunk = info.Archetype.ChunkListInternal[info.ChunkIndex];
+                    values[i] = ReadManagedSharedValue(chunk, compIdx);
+                }
+                DispatchManagedAdded(observers, entities, values, count);
+            }
+            finally
+            {
+                Array.Clear(values, 0, count);
+                ArrayPool<object>.Shared.Return(values);
+            }
         }
 
         /// <summary>在 Archetype 内查找持有指定 managed index 的未满 chunk；无返回 -1。
         /// 缓存优先（O(1) 期望），lazy 验证失败回退全扫描。</summary>
         private int FindChunkWithManagedValue(Archetype arch, int compIdx, int index)
         {
-            var list = arch.ChunkList;
+            var list = arch.ChunkListInternal;
             var key = (arch, compIdx, (object)index);
 
             // 缓存命中路径：验证 chunk 仍存在、未满、值匹配。
@@ -164,7 +226,7 @@ namespace EntJoy.ECS
         /// 缓存优先（O(1) 期望），lazy 验证失败回退全扫描。</summary>
         private int FindChunkWithBlittableBoxed(Archetype arch, int compIdx, object value, Type compType)
         {
-            var list = arch.ChunkList;
+            var list = arch.ChunkListInternal;
             var key = (arch, compIdx, value);
 
             // 缓存命中路径同上：验证存活、未满、值匹配，失败则移除该条目。
@@ -201,11 +263,12 @@ namespace EntJoy.ECS
             ref var info = ref GetEntityInfoRef(entity.Id);
             int srcSlot = info.SlotInChunk;
 
-            var dstChunk = arch.ChunkList[dstChunkIndex];
+            var dstChunk = arch.ChunkListInternal[dstChunkIndex];
             int dstSlot = dstChunk.EntityCount;
             arch.AddEntityToChunk(entity, dstChunkIndex);
 
             arch.CopyComponentsTo(srcChunkIndex, srcSlot, arch, dstChunkIndex, dstSlot);
+            CopyEntityChangeState(arch, srcChunkIndex, srcSlot, arch, dstChunkIndex, dstSlot);
 
             RemoveAndFixup(arch, srcChunkIndex, srcSlot);
 
@@ -223,7 +286,7 @@ namespace EntJoy.ECS
             Array.Fill(managedIdx, -1);
             object?[] slotValue = new object?[arch.ComponentCount];
 
-            var srcChunk = arch.ChunkList[srcChunkIndex];
+            var srcChunk = arch.ChunkListInternal[srcChunkIndex];
             for (int c = 0; c < arch.ComponentCount; c++)
             {
                 var t = types[c];
@@ -239,7 +302,7 @@ namespace EntJoy.ECS
             if (targetChunk < 0)
             {
                 targetChunk = arch.CreateChunk();
-                var newChunk = arch.ChunkList[targetChunk];
+                var newChunk = arch.ChunkListInternal[targetChunk];
                 for (int c = 0; c < arch.ComponentCount; c++)
                 {
                     if (!slotSet[c]) continue;
@@ -248,7 +311,9 @@ namespace EntJoy.ECS
                 }
             }
             MoveEntityToChunk(entity, arch, srcChunkIndex, targetChunk);
-            arch.ChunkList[targetChunk].MarkEntityChanged(arch.ChunkList[targetChunk].EntityCount - 1);
+            var destinationChunk = arch.ChunkListInternal[targetChunk];
+            destinationChunk.MarkEntityChanged(destinationChunk.EntityCount - 1);
+            destinationChunk.MarkColumnChanged(compIdx);
         }
 
 
@@ -287,6 +352,13 @@ namespace EntJoy.ECS
         }
 
         /// <summary>
+        /// chunk 级匹配的唯一入口：非空 + shared 过滤 + 变更过滤。
+        /// EntityQuery、ChunkJobCollector、ChunkJobScheduler 三处扫描共用，避免谓词各自漂移。
+        /// </summary>
+        public bool MatchesChunk(QueryBuilder query, Chunk chunk)
+            => chunk.EntityCount > 0 && MatchesSharedFilter(query, chunk) && MatchesChangedFilter(query, chunk);
+
+        /// <summary>
         /// SharedComponent chunk 级过滤（单一真值来源）：
         /// 无过滤器恒 true；有则 chunk 的 shared 值与过滤值相等才通过。
         /// EntityQuery（托管查询）与 ChunkJobCollector（Job 收集）共用。
@@ -295,45 +367,30 @@ namespace EntJoy.ECS
         {
             if (!query.HasSharedFilter) return true;
             var arch = chunk.Archetype;
-            int compIdx = arch.GetComponentTypeIndex(query.SharedFilterType);
+            if (!arch.TryGetComponentTypeIndex(query.SharedFilterType, out int compIdx)) return false;
+            // 查询快照不携带动态过滤值（值由每次枚举的游标提供）：此时只按静态条件匹配，
+            // 不能拿 null 去比对，否则快照恒为空、与 foreach 结果不一致。
+            if (!query.HasSharedFilterValue) return true;
             var ct = arch.Types[compIdx];
             if (ct.IsManagedShared)
             {
                 int idx = chunk.GetSharedValueIndex(compIdx);
                 if (idx < 0) return false;
                 object value = GetManagedSharedValueById(ct.Id, idx);
-                return value != null && Equals(value, query.SharedFilterValue);
+                return Equals(value, query.SharedFilterValue);
             }
             return Equals(ReadBlittableSharedBoxed(chunk, compIdx, ct.Type), query.SharedFilterValue);
         }
 
         /// <summary>
-        /// Change Tracking chunk 级过滤（单一真值来源）：
-        /// 无 ChangedComponents 恒 true；有则 chunk 内任何实体被标记即通过。
-        /// EntityQuery（托管查询）与 ChunkJobCollector（Job 收集）共用。
+        /// Change Tracking chunk 级过滤（单一真值来源）：未要求变更过滤时恒 true；按实体过滤时 chunk 内任何实体被标记即通过；
+        /// 按列过滤时看列级掩码。EntityQuery（托管查询）与 ChunkJobCollector（Job 收集）共用。
         /// </summary>
         public bool MatchesChangedFilter(QueryBuilder query, Chunk chunk)
         {
-            if (query.ChangedComponents == null || query.ChangedComponents.Length == 0) return true;
-            return chunk.HasAnyEntityChanged();
+            return QueryRuleSet.MatchesChanged(chunk, query.HasChangedSince, query.ChangedSinceVersion,
+                query.ChangedColumns, query.RequiresChanged);
         }
 
-        /// <summary>分配实体 id（复用回收栈或递增）。</summary>
-        private Entity AllocateEntityId()
-        {
-            var newEntity = new Entity();
-            if (TryPopRecycled(out var recycledEnt))
-            {
-                newEntity.Id = recycledEnt.Id;
-                newEntity.Version = recycledEnt.Version + 1;
-            }
-            else
-            {
-                newEntity.Id = entityCount++;
-                if (newEntity.Id >= entities.Length)
-                    ResizeEntityTable(entities.Length * 2);
-            }
-            return newEntity;
-        }
     }
 }

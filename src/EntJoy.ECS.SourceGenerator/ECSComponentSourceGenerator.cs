@@ -47,54 +47,51 @@ namespace EntJoy.ECS.SourceGenerator
                 .CreateSyntaxProvider(
                     predicate: static (node, _) => IsCandidate(node),
                     transform: static (ctx, ct) => Transform(ctx, ct));
+            var collected = provider.Where(static r => r is not null).Collect();
 
-            context.RegisterSourceOutput(provider, static (spc, result) =>
+            context.RegisterSourceOutput(collected, static (spc, results) =>
             {
-                if (result is null) return;
-                foreach (var d in result.Diagnostics)
-                    spc.ReportDiagnostic(d);
-                if (result.Source is not null && result.HintName is not null)
-                    spc.AddSource(result.HintName, SourceText.From(result.Source, Encoding.UTF8));
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var result in results)
+                {
+                    if (result is null) continue;
+                    foreach (var d in result.Diagnostics)
+                        spc.ReportDiagnostic(d);
+                    if (result.Source is not null && result.HintName is not null && seen.Add(result.HintName))
+                        spc.AddSource(result.HintName, SourceText.From(result.Source, Encoding.UTF8));
+                }
             });
         }
 
-        /// <summary>语法预筛：struct 声明带 [ECSComponent]（或 [ECSComponentAttribute] / 全限定）。</summary>
+        /// <summary>语法预筛：任何带特性的 struct/record struct；Transform 再按语义确认 [ECSComponent]。</summary>
         private static bool IsCandidate(SyntaxNode node)
         {
-            if (node is not StructDeclarationSyntax s || s.AttributeLists.Count == 0)
-                return false;
-
-            foreach (var attrList in s.AttributeLists)
-            {
-                foreach (var attr in attrList.Attributes)
-                {
-                    string name = attr.Name.ToString();
-                    if (name == "ECSComponent" ||
-                        name == "ECSComponentAttribute" ||
-                        name.EndsWith(".ECSComponent", StringComparison.Ordinal))
-                        return true;
-                }
-            }
-            return false;
+            return node is TypeDeclarationSyntax s
+                && (s is StructDeclarationSyntax || s is RecordDeclarationSyntax)
+                && s.AttributeLists.Count > 0;
         }
 
-        private static ComponentResult? Transform(GeneratorSyntaxContext context, CancellationToken ct)
+        private static GeneratedCode? Transform(GeneratorSyntaxContext context, CancellationToken ct)
         {
-            if (context.Node is not StructDeclarationSyntax structDecl)
+            if (context.Node is not TypeDeclarationSyntax declaration)
+                return null;
+            if (declaration is not StructDeclarationSyntax && declaration is not RecordDeclarationSyntax)
                 return null;
 
             var model = context.SemanticModel;
-            if (model.GetDeclaredSymbol(structDecl, ct) is not INamedTypeSymbol typeSymbol)
+            if (model.GetDeclaredSymbol(declaration, ct) is not INamedTypeSymbol typeSymbol)
                 return null;
+            if (typeSymbol.TypeKind != TypeKind.Struct) return null;
 
             // 语义确认：特性必须是 EntJoy.ECS.ECSComponentAttribute（防同名特性误判）
             bool hasAttr = typeSymbol.GetAttributes().Any(a =>
-                a.AttributeClass?.Name == Config.ECSComponentAttribute &&
-                a.AttributeClass.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+                a.AttributeClass?.ToDisplayString() == Config.ECSComponentAttributeFullName);
             if (!hasAttr)
                 return null;
 
-            var result = new ComponentResult();
+            var structDecl = declaration;
+
+            var result = new GeneratedCode();
 
             // EJ2003：泛型 struct
             if (typeSymbol.TypeParameters.Length > 0)
@@ -128,7 +125,7 @@ namespace EntJoy.ECS.SourceGenerator
                 return result;
             }
 
-            result.HintName = $"{SanitizeHintName(typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat))}{Suffix}";
+            result.HintName = $"{HintNames.Sanitize(typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat))}{Suffix}";
             result.Source = Generate(typeSymbol);
             return result;
         }
@@ -140,9 +137,10 @@ namespace EntJoy.ECS.SourceGenerator
             {
                 if (iface.ContainingNamespace?.ToDisplayString() != Config.NamespaceEntJoyECS)
                     continue;
-                string name = iface.Name;
-                if (name == "IComponentData" || name == "ISharedComponentData" ||
-                    name == "IRelationComponent" || name == "IEnableableComponent")
+                // 只有 IComponentData 是"已经实现了标签接口"的充分条件。
+                // ISharedComponentData / IRelationComponent / IEnableableComponent 都不继承它，
+                // 把它们当成替代会让 [ECSComponent] 什么都不补，调用方却以为已实现。
+                if (iface.ToDisplayString() == Config.IComponentDataFullName)
                     return true;
             }
             return false;
@@ -201,15 +199,6 @@ namespace EntJoy.ECS.SourceGenerator
             return false;
         }
 
-        /// <summary>把全限定名转成安全的 HintName 片段（非字母数字下划线 → 下划线），消除同名组件跨命名空间的 HintName 冲突。</summary>
-        private static string SanitizeHintName(string fullName)
-        {
-            var sb = new StringBuilder(fullName.Length);
-            foreach (char c in fullName)
-                sb.Append(char.IsLetterOrDigit(c) || c == '_' ? c : '_');
-            return sb.ToString();
-        }
-
         private static string Generate(INamedTypeSymbol typeSymbol)
         {
             string accessibility = typeSymbol.DeclaredAccessibility switch
@@ -234,7 +223,8 @@ namespace EntJoy.ECS.SourceGenerator
             }
 
             string indent = hasNamespace ? "    " : "";
-            sb.AppendLine($"{indent}{accessibility} partial struct {typeSymbol.Name} : global::EntJoy.ECS.IComponentData");
+            string declarationKeyword = typeSymbol.IsRecord ? "partial record struct" : "partial struct";
+            sb.AppendLine($"{indent}{accessibility} {declarationKeyword} {typeSymbol.Name} : global::EntJoy.ECS.IComponentData");
             sb.AppendLine($"{indent}{{");
             sb.AppendLine($"{indent}}}");
 
@@ -244,11 +234,7 @@ namespace EntJoy.ECS.SourceGenerator
             return sb.ToString();
         }
 
-        private sealed class ComponentResult
-        {
-            public string? HintName;
-            public string? Source;
-            public List<Diagnostic> Diagnostics = new();
-        }
+        /// <summary>
+        /// 生成结果。按内容相等（<see cref="IEquatable{T}"/>）：Roslyn 据此判断"输入未变"，
     }
 }

@@ -1,27 +1,51 @@
 ﻿using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace EntJoy.Collections
 {
     public static unsafe class UnsafeUtility
     {
+        // Owning collection buffers preserve the 128-bit SIMD alignment guarantee.
+        internal const int MinimumBufferAlignment = 128 / 8;
+
         /// <summary>分配内存，对于 Temp/TempJob 需要提供安全句柄索引。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void* Malloc(int size, Allocator allocator, int safetyHandleIndex = -1)
+            => Malloc(size, allocator, safetyHandleIndex, IntPtr.Size);
+
+        internal static T* Malloc<T>(int size, Allocator allocator, int safetyHandleIndex = -1) where T : unmanaged
+            => (T*)Malloc(size, allocator, safetyHandleIndex, ValueAlignment<T>.Bytes);
+
+        private static void* Malloc(int size, Allocator allocator, int safetyHandleIndex, int alignment)
         {
             switch (allocator)
             {
                 case Allocator.Persistent:
-                    return PersistentAllocator.Alloc(size);
+                    return PersistentAllocator.Alloc(size, alignment);
                 case Allocator.Temp:
                 case Allocator.TempJob:
                     if (safetyHandleIndex < 0)
                         throw new ArgumentException("Temp allocator requires a valid safety handle index.");
-                    return (void*)TempAllocator.Alloc(size, safetyHandleIndex);
+                    return (void*)TempAllocator.Alloc(size, safetyHandleIndex, alignment);
                 default:
                     throw new ArgumentException($"Invalid allocator: {allocator}");
             }
         }
+
+        internal static nuint AlignAddress(nuint address, int alignment)
+            => (address + (nuint)alignment - 1) & ~(nuint)(alignment - 1);
+
+        // The underlying heap already guarantees pointer alignment.
+        internal static int AlignmentPadding(int alignment) => Math.Max(0, alignment - IntPtr.Size);
+
+        internal static IntPtr AllocateBufferBacking(long bytes)
+        {
+            var size = checked((nuint)bytes);
+            return (IntPtr)NativeMemory.AlignedAlloc(AlignAddress(size, MinimumBufferAlignment), MinimumBufferAlignment);
+        }
+
+        internal static void FreeBufferBacking(IntPtr pointer) => NativeMemory.AlignedFree((void*)pointer);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void Free(void* buffer, Allocator allocator)

@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 
 namespace EntJoy.ECS
 {
@@ -8,15 +9,17 @@ namespace EntJoy.ECS
     /// </summary>
     public readonly struct DeferredScope : IDisposable
     {
-        private readonly World _world;
-        private readonly DeferredCommandBuffer _buffer;
+        private readonly Lease _lease;
 
-        internal DeferredScope(World world, DeferredCommandBuffer buffer)
+        internal DeferredScope(World world) => _lease = new Lease(world);
+
+        public void Dispose() => _lease?.Dispose();
+
+        private sealed class Lease(World world)
         {
-            _world = world;
-            _buffer = buffer;
-        }
+            private World _world = world;
 
-        public void Dispose() => _world.EndDeferred(_buffer);
+            public void Dispose() => Interlocked.Exchange(ref _world, null)?.EndDeferred();
+        }
     }
 }

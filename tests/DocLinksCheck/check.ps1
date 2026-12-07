@@ -29,7 +29,11 @@ function Get-Slug([string]$text) {
     $sb = New-Object System.Text.StringBuilder
     foreach ($ch in $text.Trim().ToLowerInvariant().ToCharArray()) {
         if ([char]::IsLetterOrDigit($ch) -or $ch -eq '-' -or $ch -eq '_') { [void]$sb.Append($ch) }
-        elseif ([int]$ch -gt 0x2FFF -and -not [char]::IsWhiteSpace($ch)) { [void]$sb.Append($ch) }
+        # CJK letters are covered by IsLetterOrDigit; this branch keeps other non-ASCII word
+        # characters, but punctuation/symbols (full-width brackets, commas, quotes) must be
+        # dropped — GitHub's slugger drops them, and keeping them makes every CJK heading
+        # with punctuation unresolvable as an anchor.
+        elseif ([int]$ch -gt 0x2FFF -and -not [char]::IsPunctuation($ch) -and -not [char]::IsSymbol($ch) -and -not [char]::IsWhiteSpace($ch)) { [void]$sb.Append($ch) }
         elseif ($ch -eq ' ' -or $ch -eq "`t") { [void]$sb.Append('-') }
     }
     return $sb.ToString()

@@ -1,8 +1,25 @@
 using EntJoy.Collections;
+using EntJoy.ECS;
 using EntJoy.JobSystem;
 using NativeTranspiler;
 
 namespace NativeTranspilerFixture;
+
+[NativeTranspile]
+public struct NativeLocationJob : IJobParallelFor
+{
+    public NativeEntityLookup EntityLookup;
+    public NativeComponentLookup<ChunkLoopValue> ComponentLookup;
+    public NativeArray<int> Output;
+    public int EntityId;
+
+    public void Execute(int index)
+    {
+        var location = EntityLookup.Locate[EntityId];
+        var componentLocation = ComponentLookup.Locate[EntityId];
+        Output[index] = location.Version + componentLocation.SlotInChunk;
+    }
+}
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct TranslationVariantJob : IJobParallelFor

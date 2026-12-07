@@ -1,7 +1,7 @@
 using EntJoy.Collections;
 using System;
 using System.Collections.Generic;
-using System.Numerics;
+using System.Collections.ObjectModel;
 using System.Runtime.CompilerServices;
 
 namespace EntJoy.ECS
@@ -13,117 +13,26 @@ namespace EntJoy.ECS
     /// </summary>
     public readonly struct QueryKey : IEquatable<QueryKey>
     {
-        private readonly ComponentType[] _allIds;
-        private readonly ComponentType[] _anyIds;
-        private readonly ComponentType[] _noneIds;
-        private readonly ComponentType[] _allEnabledIds;
-        private readonly ComponentType[] _changedIds;
-        private readonly int _minChangedVersion;
-        private readonly int _limitCount;
-        private readonly int _sharedTypeId;
-        private readonly bool _hasSharedFilter;
-        // SharedFilterValue 参与指纹——同类型不同值（Material(2) vs Material(3)）是不同查询
-        private readonly object _sharedFilterValue;
-        private readonly int _sharedFilterValueHash;
-        // 关系过滤（TRel.Id + target.Id + target.Version）
-        private readonly int _relTypeId;
-        private readonly int _relTargetId;
-        private readonly int _relTargetVersion;
-        private readonly bool _hasRelationshipFilter;
+        private readonly QueryRuleSet _rules;
         private readonly int _hash;
 
         public QueryKey(QueryBuilder builder) : this(builder, true) { }
 
         internal QueryKey(QueryBuilder builder, bool snapshot)
         {
-            _allIds = snapshot ? Snapshot(builder.All) : builder.All;
-            _anyIds = snapshot ? Snapshot(builder.Any) : builder.Any;
-            _noneIds = snapshot ? Snapshot(builder.None) : builder.None;
-            _allEnabledIds = snapshot ? Snapshot(builder.AllEnabled) : builder.AllEnabled;
-            _changedIds = snapshot ? Snapshot(builder.ChangedComponents) : builder.ChangedComponents;
-            _minChangedVersion = builder.MinChangedVersion;
-            _limitCount = builder.LimitCount;
-            _sharedTypeId = builder.SharedFilterType.Id;
-            _hasSharedFilter = builder.HasSharedFilter;
-            _sharedFilterValue = builder.SharedFilterValue;
-            _sharedFilterValueHash = _hasSharedFilter ? builder.SharedFilterValue?.GetHashCode() ?? 0 : 0;
-            _relTypeId = builder.RelationshipFilterType.Id;
-            _relTargetId = builder.RelationshipFilterTarget.TargetId;
-            _relTargetVersion = builder.RelationshipFilterTarget.TargetVersion;
-            _hasRelationshipFilter = builder.HasRelationshipFilter;
-
-            unchecked
-            {
-                int hash = 17;
-                hash = hash * 31 + HashIds(_allIds);
-                hash = hash * 31 + HashIds(_anyIds);
-                hash = hash * 31 + HashIds(_noneIds);
-                hash = hash * 31 + HashIds(_allEnabledIds);
-                hash = hash * 31 + HashIds(_changedIds);
-                hash = hash * 31 + _minChangedVersion;
-                hash = hash * 31 + _limitCount;
-                hash = hash * 31 + _sharedTypeId;
-                hash = hash * 31 + (_hasSharedFilter ? 1 : 0);
-                hash = hash * 31 + _sharedFilterValueHash;
-                hash = hash * 31 + _relTypeId;
-                hash = hash * 31 + _relTargetId;
-                hash = hash * 31 + _relTargetVersion;
-                hash = hash * 31 + (_hasRelationshipFilter ? 1 : 0);
-                _hash = hash;
-            }
+            _rules = QueryRuleSet.Capture(builder, snapshot);
+            _hash = _rules.CalculateHash();
         }
 
-        private static ComponentType[] Snapshot(ComponentType[] types)
-            => types == null || types.Length == 0 ? Array.Empty<ComponentType>() : (ComponentType[])types.Clone();
+        internal QueryBuilder CreateBuilder(bool snapshot = false) => _rules.ToBuilder(snapshot);
 
-        private static int HashIds(ComponentType[] types)
-        {
-            int hash = 0;
-            if (types != null)
-                foreach (var type in types) hash = unchecked(hash + HashCode.Combine(type.Id));
-            return hash;
-        }
-
-        private static bool SequenceEquals(ComponentType[] a, ComponentType[] b)
-        {
-            if (ReferenceEquals(a, b)) return true;
-            int length = a?.Length ?? 0;
-            if (length != (b?.Length ?? 0)) return false;
-            for (int i = 0; i < length; i++)
-            {
-                if (a[i].Id == b[i].Id) continue;
-                int occurrences = 0;
-                for (int j = 0; j < length; j++)
-                {
-                    if (a[j].Id == a[i].Id) occurrences++;
-                    if (b[j].Id == a[i].Id) occurrences--;
-                }
-                if (occurrences != 0) return false;
-            }
-            return true;
-        }
-
-        public bool Equals(QueryKey other)
-        {
-            return _hasSharedFilter == other._hasSharedFilter
-                && _sharedTypeId == other._sharedTypeId
-                && (_hasSharedFilter ? Equals(_sharedFilterValue, other._sharedFilterValue) : true)
-                && SequenceEquals(_allIds, other._allIds)
-                && SequenceEquals(_anyIds, other._anyIds)
-                && SequenceEquals(_noneIds, other._noneIds)
-                && SequenceEquals(_allEnabledIds, other._allEnabledIds)
-                && SequenceEquals(_changedIds, other._changedIds)
-                && _minChangedVersion == other._minChangedVersion
-                && _limitCount == other._limitCount
-                && _hasRelationshipFilter == other._hasRelationshipFilter
-                && _relTypeId == other._relTypeId
-                && _relTargetId == other._relTargetId
-                && _relTargetVersion == other._relTargetVersion;
-        }
+        public bool Equals(QueryKey other) => _rules.Equals(other._rules);
 
         public override bool Equals(object obj) => obj is QueryKey other && Equals(other);
 
-        public override int GetHashCode() => _hash;
+        public override int GetHashCode()
+            => _rules.All == null ? _rules.CalculateHash() : _hash;
+
     }
 
     /// <summary>
@@ -136,28 +45,46 @@ namespace EntJoy.ECS
         private readonly EntityManager _entityManager;
         private readonly QueryBuilder _builder;
         private readonly QueryKey _key;
+        private readonly object _archetypeRefreshLock = new();
         private readonly List<Archetype> _matchingArchetypes = new();
+        private Archetype[] _matchingArchetypesSnapshot = Array.Empty<Archetype>();
         private readonly List<Chunk> _chunks = new();
+        // 对外只读视图是刷新时发布的独立快照；调用方长期持有的旧视图不会看到内部集合 Clear/Add。
+        private ReadOnlyCollection<Archetype> _matchingArchetypesView = Array.AsReadOnly(Array.Empty<Archetype>());
+        private ReadOnlyCollection<Chunk> _chunksView = Array.AsReadOnly(Array.Empty<Chunk>());
         private readonly Dictionary<ComponentType[], QueryTraversalPlan> _traversalPlans = new();
         private int _cachedStructuralVersion = -1;
         private long _cachedRelationshipVersion = -1;
-        // 已扫描过的 Archetype 总数（判定是否需要重扫签名匹配集合）
-        private int _scannedArchetypeCount = 0;
-        private int _scannedArchetypeVersion = -1;
+        private volatile int _scannedArchetypeVersion = -1;
+        // 最近一次取用的 plan；只在 _traversalPlans 锁内写入，命中判据是 plan.Columns 引用相等 + 状态仍有效。
+        private QueryTraversalPlan _cachedPlan;
 
         /// <summary>当前查询的规则指纹（共享注册表键）。</summary>
         public QueryKey Key => _key;
 
+        /// <summary>构造时捕获的完整规则副本；调用方只能传给游标读取，不得修改其中的数组。</summary>
+        internal QueryBuilder CaptureRules() => _builder;
+
+        /// <summary>供跨程序集生成代码复用本查询的完整规则；返回数组副本，修改副本不会影响查询。</summary>
+        public QueryBuilder SnapshotRules() => _key.CreateBuilder(snapshot: true);
+
+        public EntityManager EntityManager => _entityManager;
+
         internal QueryTraversalPlan GetTraversalPlan(ComponentType[] columns)
         {
+            // 上一次用过的 plan 仍匹配时免锁；plan 自己保存列数组，判据不会出现「新列 + 旧 plan」。
+            var cached = _cachedPlan;
+            if (cached != null && cached.Matches(columns)) return cached;
             lock (_traversalPlans)
             {
-                if (!_traversalPlans.TryGetValue(columns, out var plan))
+                if (!_traversalPlans.TryGetValue(columns, out var plan) || !plan.MatchesColumns(columns))
                 {
+                    if (_traversalPlans.Count >= 128) _traversalPlans.Clear();
                     plan = new QueryTraversalPlan(this, _entityManager, _builder, columns);
-                    _traversalPlans.Add(columns, plan);
+                    _traversalPlans[columns] = plan;
                 }
                 plan.Refresh();
+                _cachedPlan = plan;
                 return plan;
             }
         }
@@ -167,15 +94,8 @@ namespace EntJoy.ECS
         {
             var builder = _builder;
             builder.SharedFilterValue = value;
+            builder.HasSharedFilterValue = true;
             return _entityManager.MatchesSharedFilter(builder, chunk);
-        }
-
-        /// <summary>用当前枚举器的关系目标筛选候选实体。</summary>
-        public bool MatchesRelationshipTarget(Chunk chunk, int slot, RelationSlot target)
-        {
-            var builder = _builder;
-            builder.RelationshipFilterTarget = target;
-            return _entityManager.MatchesRelationshipFilter(builder, chunk, slot);
         }
 
         public EntityQuery(World world, QueryBuilder builder)
@@ -184,9 +104,8 @@ namespace EntJoy.ECS
         internal EntityQuery(EntityManager entityManager, QueryBuilder builder)
         {
             _entityManager = entityManager;
-            _builder = builder;
             _key = new QueryKey(builder);
-            Refresh();
+            _builder = _key.CreateBuilder();
         }
 
         public int StructuralVersion
@@ -205,17 +124,30 @@ namespace EntJoy.ECS
             {
                 _entityManager.CheckDisposed();
                 if (_scannedArchetypeVersion != _entityManager.ArchetypeSetVersion)
-                    Refresh();
-                return _matchingArchetypes;
+                    RefreshArchetypes();
+                return _matchingArchetypesView;
             }
         }
 
+        /// <summary>命中原型的数组快照：只在重扫时重建，供调度路径按引用复用、避免逐次复制。</summary>
+        internal Archetype[] MatchingArchetypesSnapshot
+        {
+            get
+            {
+                _entityManager.CheckDisposed();
+                if (_scannedArchetypeVersion != _entityManager.ArchetypeSetVersion)
+                    RefreshArchetypes();
+                return _matchingArchetypesSnapshot;
+            }
+        }
+
+        /// <summary>命中的块视图（只读包装，避免调用方把内部 List 强转后改写）。块内存的寿命由 <see cref="Chunk"/> 的视图代次把关。</summary>
         public IReadOnlyList<Chunk> Chunks
         {
             get
             {
                 EnsureUpToDate();
-                return _chunks;
+                return _chunksView;
             }
         }
 
@@ -224,26 +156,29 @@ namespace EntJoy.ECS
         /// </summary>
         public void Refresh()
         {
-            _matchingArchetypes.Clear();
-            _chunks.Clear();
+            _entityManager.CheckDisposed();
+            RefreshArchetypes(force: true);
+            RefreshChunks();
+        }
 
-            var entityManager = _entityManager;
-            for (int archetypeIndex = 0; archetypeIndex < entityManager.ArchetypeCount; archetypeIndex++)
+        private void RefreshArchetypes(bool force = false)
+        {
+            lock (_archetypeRefreshLock)
             {
-                var archetype = entityManager.Archetypes[archetypeIndex];
-                if (archetype == null || !archetype.IsMatch(_builder))
+                var entityManager = _entityManager;
+                int archetypeSetVersion = entityManager.ArchetypeSetVersion;
+                if (!force && _scannedArchetypeVersion == archetypeSetVersion) return;
+                _matchingArchetypes.Clear();
+                for (int i = 0; i < entityManager.ArchetypeCount; i++)
                 {
-                    continue;
+                    var archetype = entityManager.Archetypes[i];
+                    if (archetype != null && archetype.IsMatch(_builder))
+                        _matchingArchetypes.Add(archetype);
                 }
-
-                _matchingArchetypes.Add(archetype);
-                CollectChunks(archetype);
+                _matchingArchetypesSnapshot = _matchingArchetypes.ToArray();
+                _matchingArchetypesView = Array.AsReadOnly(_matchingArchetypesSnapshot);
+                _scannedArchetypeVersion = archetypeSetVersion;
             }
-
-            _scannedArchetypeCount = entityManager.ArchetypeCount;
-            _scannedArchetypeVersion = entityManager.ArchetypeSetVersion;
-            _cachedStructuralVersion = entityManager.StructuralVersion;
-            _cachedRelationshipVersion = entityManager.RelationshipVersion;
         }
 
         // 收集该原型中满足 shared 与变更过滤的非空块。
@@ -252,9 +187,7 @@ namespace EntJoy.ECS
             var entityManager = _entityManager;
             foreach (var chunk in archetype.ChunkSpan)
             {
-                if (chunk.EntityCount > 0
-                    && entityManager.MatchesSharedFilter(_builder, chunk)
-                    && entityManager.MatchesChangedFilter(_builder, chunk))
+                if (entityManager.MatchesChunk(_builder, chunk))
                 {
                     _chunks.Add(chunk);
                 }
@@ -267,38 +200,36 @@ namespace EntJoy.ECS
         /// </summary>
         public void RefreshIncremental()
         {
-            var entityManager = _entityManager;
-            int archCount = entityManager.ArchetypeCount;
+            _entityManager.CheckDisposed();
+            if (_entityManager.ArchetypeSetVersion != _scannedArchetypeVersion)
+                RefreshArchetypes();
+            RefreshChunks();
+        }
 
-            // 判据必须是 Archetype 集合身份：只比数量时，Restore 后重建或一增一删抵消会复用已释放的
-            // Archetype，查询静默返回 0 个实体。
-            if (archCount == _scannedArchetypeCount
-                && entityManager.ArchetypeSetVersion == _scannedArchetypeVersion)
-            {
-                _chunks.Clear();
-                for (int i = 0; i < _matchingArchetypes.Count; i++)
-                    CollectChunks(_matchingArchetypes[i]);
-            }
-            else
-            {
-                Refresh();
-            }
-
-            _cachedStructuralVersion = entityManager.StructuralVersion;
-            _cachedRelationshipVersion = entityManager.RelationshipVersion;
+        private void RefreshChunks()
+        {
+            int structuralVersion = _entityManager.StructuralVersion;
+            long relationshipVersion = _entityManager.RelationshipVersion;
+            _chunks.Clear();
+            foreach (var archetype in _matchingArchetypesSnapshot)
+                CollectChunks(archetype);
+            _chunksView = Array.AsReadOnly(_chunks.ToArray());
+            _cachedStructuralVersion = structuralVersion;
+            _cachedRelationshipVersion = relationshipVersion;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void EnsureUpToDate()
         {
             // 带变更过滤（WithChanged）的查询必须每次访问都重评 chunk 过滤：
-            // 变更位是帧级数据态（Set/SetSharedComponent 就地改值、ClearAllChangedBitMasks
-            // 都不 bump 结构版本），仅靠结构版本检查会导致结果陈旧。
+            // 变更位是帧级数据态（Set 就地改值、ClearAllChangedBitMasks 都不 bump 结构版本），
+            // 仅靠结构版本检查会导致结果陈旧。Shared 值的变化走就地改值或搬块，两条路都 bump
+            // 结构版本，因此不需要每次重收 chunk 列表。
             _entityManager.CheckDisposed();
-            if (_cachedStructuralVersion != _entityManager.StructuralVersion
+            if (_scannedArchetypeVersion != _entityManager.ArchetypeSetVersion
+                || _cachedStructuralVersion != _entityManager.StructuralVersion
                 || (_builder.HasRelationshipFilter && _cachedRelationshipVersion != _entityManager.RelationshipVersion)
-                || _builder.HasSharedFilter
-                || (_builder.ChangedComponents != null && _builder.ChangedComponents.Length > 0))
+                || _builder.HasChangeFilter)
             {
                 RefreshIncremental();
             }
@@ -308,17 +239,21 @@ namespace EntJoy.ECS
 
         public int CalculateEntityCount()
         {
-            EnsureUpToDate();
             int total = 0;
+            bool needsEntityFilter = NeedsEntityFilter;
+            if (!needsEntityFilter && !_builder.HasSharedFilter && !_builder.HasChangeFilter)
+            {
+                foreach (var archetype in MatchingArchetypesSnapshot)
+                    total = checked(total + archetype.EntityCount);
+                return total;
+            }
+
+            EnsureUpToDate();
             Span<ulong> stackScratch = stackalloc ulong[64];
             foreach (var chunk in _chunks)
             {
-                if (!NeedsEntityFilter) { total = checked(total + chunk.EntityCount); continue; }
-                int words = (chunk.EntityCount + 63) / 64;
-                var mask = QueryFilterMask.Compute(chunk, _builder.AllEnabled,
-                    _builder, words <= stackScratch.Length ? stackScratch[..words] : new ulong[words]);
-                if (mask.Length == 0) { total = checked(total + chunk.EntityCount); continue; }
-                foreach (ulong word in mask.Bits) total = checked(total + BitOperations.PopCount(word));
+                var mask = ComputeChunkMask(chunk, stackScratch);
+                total = checked(total + CountMask(mask));
             }
             return total;
         }
@@ -327,17 +262,14 @@ namespace EntJoy.ECS
         public NativeArray<T> ToComponentDataArray<T>(Allocator allocator = Allocator.Persistent) where T : unmanaged
         {
             EnsureUpToDate();
+            if (ComponentTypeManager.GetComponentType(typeof(T)).IsShared)
+                throw new NotSupportedException("ToComponentDataArray does not support shared components; use GetSharedComponent<T>.");
             int total = 0;
             Span<ulong> stackScratch = stackalloc ulong[64];
             foreach (var chunk in _chunks)
             {
                 if (!TryGetComponentTypeIndex<T>(chunk.Archetype, out _)) continue;
-                if (!NeedsEntityFilter) { total = checked(total + chunk.EntityCount); continue; }
-                int words = (chunk.EntityCount + 63) / 64;
-                var mask = QueryFilterMask.Compute(chunk, _builder.AllEnabled,
-                    _builder, words <= stackScratch.Length ? stackScratch[..words] : new ulong[words]);
-                if (mask.Length == 0) { total = checked(total + chunk.EntityCount); continue; }
-                foreach (ulong word in mask.Bits) total = checked(total + BitOperations.PopCount(word));
+                total = checked(total + CountMask(ComputeChunkMask(chunk, stackScratch)));
             }
             var result = new NativeArray<T>(total, allocator);
             int destination = 0;
@@ -347,39 +279,32 @@ namespace EntJoy.ECS
                 if (!TryGetComponentTypeIndex<T>(chunk.Archetype, out int column)) continue;
                 byte* source = (byte*)chunk.GetComponentArrayPointer(column);
                 byte* target = (byte*)result.GetUnsafePtr();
-                if (!NeedsEntityFilter)
+                var mask = ComputeChunkMask(chunk, stackScratch);
+                int next = 0;
+                while (mask.TryGetNextRange(ref next, out int start, out int end))
                 {
-                    Unsafe.CopyBlock(target + (long)destination * size, source, (uint)(chunk.EntityCount * size));
-                    destination += chunk.EntityCount;
-                    continue;
-                }
-                int words = (chunk.EntityCount + 63) / 64;
-                var mask = QueryFilterMask.Compute(chunk, _builder.AllEnabled,
-                    _builder, words <= stackScratch.Length ? stackScratch[..words] : new ulong[words]);
-                if (mask.Length == 0)
-                {
-                    Unsafe.CopyBlock(target + (long)destination * size, source, (uint)(chunk.EntityCount * size));
-                    destination += chunk.EntityCount;
-                    continue;
-                }
-                for (int word = 0; word < mask.UlongCount; word++)
-                {
-                    ulong candidates = mask.Bits[word];
-                    int wordStart = word << 6;
-                    while (candidates != 0)
-                    {
-                        // 连续命中段整段拷贝：全启用时每字一次，而不是逐实体一次。
-                        int slot = wordStart + BitOperations.TrailingZeroCount(candidates);
-                        int end = QueryEntityRange.End(candidates, slot, chunk.EntityCount);
-                        int runLength = end - slot;
-                        Unsafe.CopyBlock(target + (long)destination * size, source + (long)slot * size, (uint)(runLength * size));
-                        destination += runLength;
-                        int consumed = end - wordStart;
-                        candidates &= consumed >= 64 ? 0UL : ~((1UL << consumed) - 1);
-                    }
+                    int runLength = end - start;
+                    Unsafe.CopyBlock(target + (long)destination * size, source + (long)start * size, (uint)(runLength * size));
+                    destination += runLength;
                 }
             }
             return result;
+        }
+
+        private ChunkEnabledMask ComputeChunkMask(Chunk chunk, Span<ulong> stackScratch)
+        {
+            int words = ChunkEnabledMask.GetWordCount(chunk.EntityCount);
+            Span<ulong> scratch = words <= stackScratch.Length ? stackScratch[..words] : new ulong[words];
+            return QueryFilterMask.Compute(chunk, _builder.AllEnabled, _builder, scratch);
+        }
+
+        private static int CountMask(ChunkEnabledMask mask)
+        {
+            int count = 0;
+            int next = 0;
+            while (mask.TryGetNextRange(ref next, out int start, out int end))
+                count += end - start;
+            return count;
         }
 
         private static bool TryGetComponentTypeIndex<T>(Archetype archetype, out int componentIndex) where T : unmanaged

@@ -34,7 +34,7 @@ namespace NativeTranspiler.Analyzer
             "ArrayElementAsRef", "AsRef", "GetRef",
             // System.Math / System.MathF 的 PascalCase 形式（TranslateMathFFunction 的 case 集合）。
             // 缺了它们，`Math.Max(cx, Math.Min(cx, n))` 这种常见钳位写法会被误判成"不可向量化"。
-            "Min", "Max", "Clamp", "Sqrt", "Abs", "Ceiling", "Round", "Truncate",
+            "Min", "Max", "Clamp", "Sqrt", "Abs", "Ceiling", "Floor", "Round", "Truncate",
             "Sin", "Cos", "Tan", "Asin", "Acos", "Atan", "Atan2",
             "Sinh", "Cosh", "Tanh", "Exp", "Log", "Log10", "Pow",
         };
@@ -56,8 +56,30 @@ namespace NativeTranspiler.Analyzer
                 if (HasUnsupportedLoopControl(loop, varAnalyzer.SemanticModel, out reason))
                     return true;
             }
-            foreach (var inv in node.DescendantNodes().OfType<InvocationExpressionSyntax>())
+            foreach (var expr in node.DescendantNodesAndSelf().OfType<ExpressionSyntax>())
             {
+                if (expr.Parent is not ExpressionStatementSyntax and not ForStatementSyntax
+                    && (expr is PrefixUnaryExpressionSyntax pre
+                        && pre.Kind() is SyntaxKind.PreIncrementExpression or SyntaxKind.PreDecrementExpression
+                        && pre.Operand is not IdentifierNameSyntax
+                        || expr is PostfixUnaryExpressionSyntax post
+                        && post.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression
+                        && post.Operand is not IdentifierNameSyntax))
+                {
+                    reason = "increment or decrement of a non-local used as a value";
+                    return true;
+                }
+            }
+            foreach (var inv in node.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>())
+            {
+                if (SymbolHelper.GetBoundSymbol(varAnalyzer.SemanticModel, inv) is IMethodSymbol math
+                    && SystemMathCall.IsMapped(math)
+                    && math.Parameters[0].Type.SpecialType is not (SpecialType.System_Double or SpecialType.System_Single or SpecialType.System_Int32)
+                    && inv.ArgumentList.Arguments.Any(arg => varAnalyzer.ClassifyExpression(arg.Expression) >= VarKind.Varying))
+                {
+                    reason = $"varying math argument of type {math.Parameters[0].Type}";
+                    return true;
+                }
                 string name = null;
                 if (inv.Expression is MemberAccessExpressionSyntax ma)
                     name = ma.Name.Identifier.Text;
@@ -106,7 +128,7 @@ namespace NativeTranspiler.Analyzer
                 if (ea.ArgumentList?.Arguments.Count == 0) continue;
                 if (ea.Expression is not IdentifierNameSyntax baseId) continue;
                 if (PointerElemCpp(baseId.Identifier.Text, varAnalyzer) is not { } elemCpp) continue;
-                if (elemCpp == "float" || elemCpp == "int" || elemCpp == "unsigned char" || elemCpp == "signed char"
+                if (elemCpp == "double" || elemCpp == "float" || elemCpp == "int" || elemCpp == "unsigned char" || elemCpp == "signed char"
                     || elemCpp == "unsigned int" || elemCpp == "short" || elemCpp == "unsigned short" || elemCpp == "bool")
                     continue;
                 try

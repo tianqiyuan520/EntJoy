@@ -9,6 +9,14 @@
 #include <functional>
 #include "NativeSIMD_math.h"
 
+#if SIMD_MATH_PRECISION == 1
+using Math = entjoy_simd_math::Fastest;
+#elif SIMD_MATH_PRECISION == 2
+using Math = entjoy_simd_math::High;
+#else
+using Math = entjoy_simd_math::IEEE;
+#endif
+
 namespace
 {
     using Clock = std::chrono::steady_clock;
@@ -65,36 +73,36 @@ int main()
     std::printf("每元素耗时（%d 元素 x 7 轮，取中位）\n", N);
 
     Compare("exp", in.data(),
-        [](const float* x, float* o) { n_store_ps(o, N_EXP(n_load_ps(x))); },
+        [](const float* x, float* o) { n_store_ps(o, Math::exp(n_load_ps(x))); },
         [](float x) { return ::expf(x); });
     Compare("log", inPos.data(),
-        [](const float* x, float* o) { n_store_ps(o, N_LOG(n_load_ps(x))); },
+        [](const float* x, float* o) { n_store_ps(o, Math::log(n_load_ps(x))); },
         [](float x) { return ::logf(x); });
     Compare("tan", in.data(),
-        [](const float* x, float* o) { n_store_ps(o, N_TAN(n_load_ps(x))); },
+        [](const float* x, float* o) { n_store_ps(o, Math::tan(n_load_ps(x))); },
         [](float x) { return ::tanf(x); });
     Compare("atan", in.data(),
-        [](const float* x, float* o) { n_store_ps(o, N_ATAN(n_load_ps(x))); },
+        [](const float* x, float* o) { n_store_ps(o, Math::atan(n_load_ps(x))); },
         [](float x) { return ::atanf(x); });
     Compare("asin", in.data(),
-        [](const float* x, float* o) { n_store_ps(o, N_ASIN(n_load_ps(x))); },
+        [](const float* x, float* o) { n_store_ps(o, Math::asin(n_load_ps(x))); },
         [](float x) { return ::asinf(x); });
     Compare("acos", in.data(),
-        [](const float* x, float* o) { n_store_ps(o, N_ACOS(n_load_ps(x))); },
+        [](const float* x, float* o) { n_store_ps(o, Math::acos(n_load_ps(x))); },
         [](float x) { return ::acosf(x); });
     Compare("sinh", in.data(),
-        [](const float* x, float* o) { n_store_ps(o, N_SINH(n_load_ps(x))); },
+        [](const float* x, float* o) { n_store_ps(o, Math::sinh(n_load_ps(x))); },
         [](float x) { return ::sinhf(x); });
     Compare("cosh", in.data(),
-        [](const float* x, float* o) { n_store_ps(o, N_COSH(n_load_ps(x))); },
+        [](const float* x, float* o) { n_store_ps(o, Math::cosh(n_load_ps(x))); },
         [](float x) { return ::coshf(x); });
     Compare("tanh", in.data(),
-        [](const float* x, float* o) { n_store_ps(o, N_TANH(n_load_ps(x))); },
+        [](const float* x, float* o) { n_store_ps(o, Math::tanh(n_load_ps(x))); },
         [](float x) { return ::tanhf(x); });
     Compare("pow", inPos.data(),
         [](const float* x, float* o) {
             n_float b = n_set1_ps(1.7f);
-            n_store_ps(o, N_POW(n_load_ps(x), b));
+            n_store_ps(o, Math::pow(n_load_ps(x), b));
         },
         [](float x) { return ::powf(x, 1.7f); }, true);
     return 0;

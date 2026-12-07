@@ -4,14 +4,7 @@ using System.Runtime.CompilerServices;
 namespace EntJoy.JobSystem.Managed
 {
     /// <summary>
-    /// Chase-Lev 调度器的范围任务结构体（对齐 C++ TileTask + RangeTask）。
-    ///
-    /// 存储在 ManagedWorkStealingDeque 的结构体数组中：
-    /// - Owner（worker）通过 PushBottom/PopBottom 操作
-    /// - Thief（其他 worker）通过 StealTop 操作
-    ///
-    /// 含引用字段（Job/Runner/Completion），GC 会扫描。
-    /// 按值存储于固定容量队列，描述符本身不产生堆分配。
+    /// 托管作业的直接执行描述符或并行批次令牌，按值存入任务队列。
     /// </summary>
     internal struct ManagedTileTask
     {

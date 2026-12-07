@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Runtime.CompilerServices;
 
 namespace EntJoy.Mathematics
@@ -240,18 +240,25 @@ namespace EntJoy.Mathematics
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float lengthsq(float2 v) => dot(v, v);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float length(float2 v) => (float)Math.Sqrt(lengthsq(v));
+        public static float length(float2 v) => (float)Math.Sqrt(LengthSquaredDouble(v));
+
+        // float 分量的平方可能超出 float 的范围，但始终能用 double 表示。
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static double LengthSquaredDouble(float2 v) => (double)v.x * v.x + (double)v.y * v.y;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float2 normalize(float2 v)
         {
-            float lenSq = lengthsq(v);
-            if (lenSq > 0) { float invLen = 1.0f / (float)Math.Sqrt(lenSq); return v * invLen; }
-            return float2.zero;
+            double lengthSquared = LengthSquaredDouble(v);
+            if (lengthSquared <= 0 || double.IsNaN(lengthSquared) || double.IsInfinity(lengthSquared)) return float2.zero;
+            double invLength = 1.0 / Math.Sqrt(lengthSquared);
+            return new float2((float)(v.x * invLength), (float)(v.y * invLength));
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float2 abs(float2 v) => new float2(Math.Abs(v.x), Math.Abs(v.y));
+        // 与 operator- 同语义：int.MinValue 取反回绕而不是抛异常，避免同一运算两种失败方式。
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int2 abs(int2 v) => new int2(Math.Abs(v.x), Math.Abs(v.y));
+        public static int2 abs(int2 v) => new int2(v.x < 0 ? unchecked(-v.x) : v.x, v.y < 0 ? unchecked(-v.y) : v.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float2 min(float2 a, float2 b) => new float2(Math.Min(a.x, b.x), Math.Min(a.y, b.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -26,7 +26,9 @@ namespace NativeTranspiler.Tests
             string marker = "// ===== " + jobFunctionName + ".cpp =====";
             int fileStart = text.IndexOf(marker, System.StringComparison.Ordinal);
             if (fileStart < 0) return "";
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION", fileStart, System.StringComparison.Ordinal);
+            string signature = "static void " + jobFunctionName + "_Matched(";
+            int fn = text.IndexOf(signature, fileStart, System.StringComparison.Ordinal);
+            if (fn >= 0) fn = text.IndexOf(signature, fn + signature.Length, System.StringComparison.Ordinal);
             if (fn < 0) return "";
             int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
             return end > fn ? text.Substring(fn, end - fn) : text.Substring(fn);
@@ -56,13 +58,7 @@ public struct UnsafePtrJob : IJobChunk
 ");
             _out.WriteLine(result.DiagnosticSummary);
             _out.WriteLine(result.Cpp);
-            string text = result.Cpp.Replace("\r\n", "\n");
-
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__UnsafePtrJob_Execute(",
-                System.StringComparison.Ordinal);
-            Assert.True(fn >= 0, GeneratorHarness.Fail(result, "形状没有被生成"));
-            int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
-            string body = end > fn ? text.Substring(fn, end - fn) : text.Substring(fn);
+            string body = CppFunctionBody(result.Cpp, "SharpNative_Job_g_UnsafePtrJob_Execute");
 
             Assert.DoesNotContain("GetUnsafePtr", body);
             Assert.Contains("arr_ptr", body);
@@ -95,15 +91,7 @@ public struct ThisFieldJob : IJobChunk
 ");
             _out.WriteLine(result.DiagnosticSummary);
             _out.WriteLine(result.Cpp);
-            string text = result.Cpp.Replace("\r\n", "\n");
-
-            Assert.True(text.Contains("ThisFieldJob_Execute"), GeneratorHarness.Fail(result, "形状没有被生成"));
-            // 只看**产物函数体**：CMakeLists.txt 样板里本来就含 `__ENTJOY_UNSUPPORTED` 字样。
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__ThisFieldJob_Execute(",
-                System.StringComparison.Ordinal);
-            Assert.True(fn >= 0, GeneratorHarness.Fail(result, "找不到产物函数定义"));
-            int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
-            string body = end > fn ? text.Substring(fn, end - fn) : text.Substring(fn);
+            string body = CppFunctionBody(result.Cpp, "SharpNative_Job_g_ThisFieldJob_Execute");
             Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", body);
             // 与裸字段访问**逐字一致**（该 ABI 下字段名被绑定为引用：裸写 `Src[k]` → `Src[k]`）
             Assert.Contains("Src[k]", body);
@@ -170,13 +158,7 @@ public struct UnsafeBlockJob : IJobChunk
 ");
             _out.WriteLine(result.DiagnosticSummary);
             _out.WriteLine(result.Cpp);
-            string text = result.Cpp.Replace("\r\n", "\n");
-
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__UnsafeBlockJob_Execute(",
-                System.StringComparison.Ordinal);
-            Assert.True(fn >= 0, GeneratorHarness.Fail(result, "形状没有被生成"));
-            int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
-            string body = end > fn ? text.Substring(fn, end - fn) : text.Substring(fn);
+            string body = CppFunctionBody(result.Cpp, "SharpNative_Job_g_UnsafeBlockJob_Execute");
 
             Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", body);
             Assert.DoesNotContain("GetUnsafePtr", body);
@@ -208,12 +190,7 @@ public struct UncheckedChunkJob : IJobChunk
 }
 ");
             _out.WriteLine(chunk.Cpp);
-            string text = chunk.Cpp.Replace("\r\n", "\n");
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__UncheckedChunkJob_Execute(",
-                System.StringComparison.Ordinal);
-            Assert.True(fn >= 0, GeneratorHarness.Fail(chunk, "chunk 形状没有被生成"));
-            int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
-            string body = end > fn ? text.Substring(fn, end - fn) : text.Substring(fn);
+            string body = CppFunctionBody(chunk.Cpp, "SharpNative_Job_g_UncheckedChunkJob_Execute");
             Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", body);
             Assert.Contains("Result_ptr[0] =", body);
 
@@ -237,7 +214,7 @@ public struct UncheckedEntityJob : IJobEntity
 }
 ");
             _out.WriteLine(entity.Cpp);
-            string entityBody = CppFunctionBody(entity.Cpp, "SharpNative_Job__global_namespace__UncheckedEntityJob_Execute");
+            string entityBody = CppFunctionBody(entity.Cpp, "SharpNative_Job_g_UncheckedEntityJob_Execute");
             Assert.True(entityBody.Length > 0, GeneratorHarness.Fail(entity, "entity 形状没有被生成"));
             Assert.Contains("__ENTJOY_UNSUPPORTED", entityBody);
         }
@@ -277,12 +254,7 @@ public struct SwitchConstJob : IJobChunk
 }
 ");
             _out.WriteLine(constant.Cpp);
-            string text = constant.Cpp.Replace("\r\n", "\n");
-            int fn = text.IndexOf("GENERATED_API void CALLINGCONVENTION SharpNative_Job__global_namespace__SwitchConstJob_Execute(",
-                System.StringComparison.Ordinal);
-            Assert.True(fn >= 0, GeneratorHarness.Fail(constant, "switch 形状没有被生成"));
-            int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
-            string body = end > fn ? text.Substring(fn, end - fn) : text.Substring(fn);
+            string body = CppFunctionBody(constant.Cpp, "SharpNative_Job_g_SwitchConstJob_Execute");
             Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", body);
             Assert.Contains("switch (arr_ptr[k])", body);
             Assert.Contains("case 1:", body);
@@ -315,7 +287,7 @@ public struct SwitchPatternJob : IJobChunk
     }
 }
 ");
-            string patternBody = CppFunctionBody(pattern.Cpp, "SharpNative_Job__global_namespace__SwitchPatternJob_Execute");
+            string patternBody = CppFunctionBody(pattern.Cpp, "SharpNative_Job_g_SwitchPatternJob_Execute");
             Assert.True(patternBody.Length > 0, GeneratorHarness.Fail(pattern, "pattern 形状没有被生成"));
             Assert.Contains("__ENTJOY_UNSUPPORTED", patternBody);
         }

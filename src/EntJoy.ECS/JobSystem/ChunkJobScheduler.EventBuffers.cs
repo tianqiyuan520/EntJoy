@@ -1,8 +1,4 @@
-using EntJoy.JobSystem;
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -10,159 +6,97 @@ namespace EntJoy.ECS.JobSystem
 {
     public static unsafe partial class ChunkJobScheduler
     {
-        // Event Buffer 注册 / 分配 / Drain
+        private const int NativeEventCapacity = 1024;
 
-        /// <summary>
-        /// 注册 NativeTranspile Job 的事件类型元数据（由 BindingsGenerator 在启动时调用）。
-        /// </summary>
+        private sealed record EventDestination(World World, Type[] EventTypes);
+
+        /// <summary>注册生成代码使用的事件类型，顺序与原生缓冲索引一致。</summary>
         public static void RegisterEventBufferMeta(Type jobType, Type[] eventTypes)
         {
-            EventMetaCache[jobType] = new EventBufferMeta { Count = eventTypes.Length, EventTypes = eventTypes };
+            var types = (Type[])eventTypes.Clone();
+            EventMetaCache[jobType] = new EventBufferMeta { Count = types.Length, EventTypes = types };
         }
 
-        /// <summary>
-        /// 为指定 Job 类型分配 EventBuffer 并返回 headers 列表。
-        /// </summary>
-        internal static List<EventBufferHeader> AllocateEventBuffers(Type jobType)
+        private static void AttachContextEvents<T>(ChunkContextHeader* header, World world, bool managedCallback)
         {
-            var headers = new List<EventBufferHeader>();
-            if (!EventMetaCache.TryGetValue(jobType, out var meta) || meta.Count == 0)
-                return headers;
-
-            // 前置校验所有事件类型 4 字节对齐，避免分配中途抛异常泄漏已分配的 dataPtr/countPtr
-            for (int i = 0; i < meta.Count; i++)
+            if (managedCallback)
             {
-                int elemSize = ManagedValueLayout.SizeOf(meta.EventTypes[i]);
-                if ((elemSize & 3) != 0)
-                    throw new InvalidOperationException(
-                        $"Event type {meta.EventTypes[i].FullName} has C# element size {elemSize}, " +
-                        $"not divisible by 4. Native EventBuffer requires a four-byte-aligned unmanaged element layout.");
+                if (world != null) header->eventWorldHandle = GCHandle.ToIntPtr(GCHandle.Alloc(world));
+                return;
             }
 
-            for (int i = 0; i < meta.Count; i++)
+            if (!EventMetaCache.TryGetValue(typeof(T), out var meta) || meta.Count == 0) return;
+            var types = meta.EventTypes;
+            if (types == null || types.Length != meta.Count)
+                throw new InvalidOperationException("Invalid native event buffer metadata.");
+
+            header->eventBufferHeaders = (IntPtr)AllocateEventBuffers(types);
+            header->eventBufferCount = types.Length;
+            if (world != null)
+                header->eventWorldHandle = GCHandle.ToIntPtr(GCHandle.Alloc(new EventDestination(world, types)));
+        }
+
+        internal static EventBufferHeader** AllocateEventBuffers(ReadOnlySpan<Type> types)
+        {
+            int count = types.Length;
+            if (count == 0) return null;
+            Span<(int Offset, int Size)> layouts = count <= 32 ? stackalloc (int, int)[count] : new (int, int)[count];
+            int headerBytes = checked(count * (sizeof(nint) + sizeof(EventBufferHeader)));
+            long bytes = headerBytes + (long)count * sizeof(int);
+            int alignment = Math.Max(IntPtr.Size, ManagedValueLayout.AlignmentOf<EventBufferHeader>());
+            for (int i = 0; i < count; i++)
             {
-                int elemSize = ManagedValueLayout.SizeOf(meta.EventTypes[i]);
-                var dataPtr = Marshal.AllocHGlobal(1024 * elemSize);
-                var countPtr = Marshal.AllocHGlobal(sizeof(int));
-                *(int*)countPtr = 0;
-                headers.Add(new EventBufferHeader
+                int elementSize = ManagedValueLayout.SizeOf(types[i]);
+                int elementAlignment = ManagedValueLayout.AlignmentOf(types[i]);
+                alignment = Math.Max(alignment, elementAlignment);
+                bytes = ManagedValueLayout.Align(bytes, elementAlignment);
+                layouts[i] = (checked((int)bytes), elementSize);
+                bytes += (long)NativeEventCapacity * elementSize;
+            }
+
+            // ABI 为指针表。表、描述、计数和数据区由同一块内存持有。
+            nuint allocationSize = (nuint)checked((int)ManagedValueLayout.Align(bytes, alignment));
+            var table = (EventBufferHeader**)NativeMemory.AlignedAlloc(allocationSize, (nuint)alignment);
+            NativeMemory.Clear(table, allocationSize);
+            var headers = (EventBufferHeader*)(table + count);
+            var counters = (int*)((byte*)table + headerBytes);
+            for (int i = 0; i < count; i++)
+            {
+                headers[i] = new EventBufferHeader
                 {
-                    dataPtr = dataPtr,
-                    countPtr = countPtr,
-                    capacity = 1024,
-                    elementSize = elemSize
-                });
+                    dataPtr = (IntPtr)((byte*)table + layouts[i].Offset),
+                    countPtr = (IntPtr)(counters + i),
+                    capacity = NativeEventCapacity,
+                    elementSize = layouts[i].Size
+                };
+                table[i] = headers + i;
             }
-            return headers;
+            return table;
         }
 
-        /// <summary>释放尚未接管的事件 buffer（无匹配 Chunk 等提前返回路径用）。</summary>
-        private static void FreeEventBuffers(List<EventBufferHeader>? headers)
+        internal static void ReleaseContextEvents(ChunkContextHeader* header, bool deliverEvents)
         {
-            if (headers == null) return;
-            foreach (var hdr in headers)
+            var buffers = (EventBufferHeader**)header->eventBufferHeaders;
+            var handle = header->eventWorldHandle == IntPtr.Zero ? default : GCHandle.FromIntPtr(header->eventWorldHandle);
+            try
             {
-                if (hdr.dataPtr != IntPtr.Zero) Marshal.FreeHGlobal(hdr.dataPtr);
-                if (hdr.countPtr != IntPtr.Zero) Marshal.FreeHGlobal(hdr.countPtr);
-            }
-        }
-
-        /// <summary>
-        /// Drain EventBuffer → EventStream，然后释放非托管内存。
-        /// </summary>
-        internal static void DrainAndFreeEventBuffers(IntPtr contextPtr, World world, Type jobType)
-        {
-            if (!LiveEventBuffers.TryRemove(contextPtr, out var headers)) return;
-
-            // world/meta 不可用时仍必须释放缓冲，否则 World.Dispose 置 DefaultWorld=null 后会泄漏。
-            bool canDrain = EventMetaCache.TryGetValue(jobType, out var meta);
-            world ??= World.DefaultWorld;
-            if (world == null) canDrain = false;
-
-            ReleaseContextEventResources(contextPtr);
-            for (int i = 0; i < headers.Count; i++)
-            {
-                var hdr = headers[i];
-                try { DrainOne(canDrain && i < meta.Count, world, meta, i, hdr); }
-                finally { FreeEventBufferHeader(hdr); }
-            }
-        }
-
-        // 释放独立分配的指针数组（eventBufferHeaders → __EntJoyEventBuffer*[]）与绑定的 World 句柄。
-        private static unsafe void ReleaseContextEventResources(IntPtr contextPtr)
-        {
-            var ctxHeader = (ChunkContextHeader*)contextPtr;
-            if (ctxHeader->eventBufferHeaders != IntPtr.Zero)
-            {
-                var ptrArr = (IntPtr*)ctxHeader->eventBufferHeaders;
-                int bufCount = ctxHeader->eventBufferCount;
-                for (int i = 0; i < bufCount; i++)
+                if (!deliverEvents || buffers == null || !handle.IsAllocated) return;
+                var destination = (EventDestination)handle.Target;
+                for (int i = 0; i < header->eventBufferCount; i++)
                 {
-                    if (ptrArr[i] != IntPtr.Zero) Marshal.FreeHGlobal(ptrArr[i]);
+                    var buffer = buffers[i];
+                    int attempted = Volatile.Read(ref *(int*)buffer->countPtr);
+                    int written = Math.Min(attempted, buffer->capacity);
+                    if (written > 0)
+                        destination.World.GetEventStream(destination.EventTypes[i])
+                            ?.DrainFromBuffer((void*)buffer->dataPtr, written, buffer->elementSize, attempted - written);
                 }
-                Marshal.FreeHGlobal(ctxHeader->eventBufferHeaders);
-                ctxHeader->eventBufferHeaders = IntPtr.Zero;
             }
-            // 清掉句柄：避免 ChunkCleanup 二次 drain 或重复释放。
-            if (ctxHeader->eventWorldHandle == IntPtr.Zero) return;
-            try { GCHandle.FromIntPtr(ctxHeader->eventWorldHandle).Free(); } catch { }
-            ctxHeader->eventWorldHandle = IntPtr.Zero;
-        }
-
-        private static unsafe void DrainOne(bool canDrain, World world, EventBufferMeta meta, int index, in EventBufferHeader hdr)
-        {
-            if (!canDrain) return;
-            int count = Math.Min(Volatile.Read(ref *(int*)hdr.countPtr), hdr.capacity);
-            if (count <= 0 || meta.EventTypes[index] == null) return;
-            world!.GetEventStream(meta.EventTypes[index])?.DrainFromBuffer((void*)hdr.dataPtr, count, hdr.elementSize);
-        }
-
-        /// <summary>存储活跃 EventBuffer（调度后、Complete 前，供 drain 释放）。</summary>
-        internal static void StoreLiveEventBuffers(IntPtr contextPtr, List<EventBufferHeader>? headers, Type[]? eventTypes = null)
-        {
-            if (headers != null && headers.Count > 0)
+            finally
             {
-                LiveEventBuffers[contextPtr] = headers;
-                if (eventTypes != null) LiveEventBufferTypes[contextPtr] = eventTypes;
+                if (buffers != null) NativeMemory.AlignedFree(buffers);
+                if (handle.IsAllocated) handle.Free();
             }
         }
-
-        /// <summary>
-        /// ChunkCleanup 回调调用的自动 drain：C++ 执行完自动回读事件。
-        /// 从 LiveEventBufferTypes 取事件类型 → drain 到 World.EventStream → 释放 buffer 内存。
-        /// </summary>
-        internal static void DrainEventBuffersFromCleanup(IntPtr contextPtr, World world)
-        {
-            LiveEventBufferTypes.TryRemove(contextPtr, out var eventTypes);
-            if (!LiveEventBuffers.TryRemove(contextPtr, out var headers)) return;
-
-            int typedCount = Math.Min(headers.Count, eventTypes?.Length ?? 0);
-            for (int i = 0; i < typedCount; i++)
-            {
-                var hdr = headers[i];
-                try
-                {
-                    int count = Math.Min(Volatile.Read(ref *(int*)hdr.countPtr), hdr.capacity);
-                    if (world != null && count > 0 && eventTypes[i] != null)
-                    {
-                        var stream = world.GetEventStream(eventTypes[i]);
-                        stream?.DrainFromBuffer((void*)hdr.dataPtr, count, hdr.elementSize);
-                    }
-                }
-                finally { FreeEventBufferHeader(hdr); }
-            }
-            for (int i = typedCount; i < headers.Count; i++)
-            {
-                var hdr = headers[i];
-                FreeEventBufferHeader(hdr);
-            }
-        }
-
-        private static void FreeEventBufferHeader(EventBufferHeader hdr)
-        {
-            if (hdr.dataPtr != IntPtr.Zero) Marshal.FreeHGlobal(hdr.dataPtr);
-            if (hdr.countPtr != IntPtr.Zero) Marshal.FreeHGlobal(hdr.countPtr);
-        }
-
     }
 }

@@ -6,6 +6,7 @@ using Xunit;
 
 namespace EntJoy.ECS.Tests
 {
+    [Collection(nameof(SchedulerLifecycleCollection))]
     public class ManagedCompletionPublicationTests
     {
         [Fact]

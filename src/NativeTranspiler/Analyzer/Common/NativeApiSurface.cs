@@ -124,7 +124,7 @@ namespace NativeTranspiler.Analyzer.Common
         /// <summary>ArchetypeChunk 上允许在原生内核里调用的方法。</summary>
         internal static bool IsAllowedChunkMethod(IMethodSymbol method, Compilation compilation)
             => method.ContainingType.ToDisplayString() == Config.TypeChunkEnabledMask
-                   && (method.Name == "IsEnabled" || method.Name == "TryGetNextRange")
+                   && (method.Name == Config.IsEnabled || method.Name == Config.TryGetNextRange)
                || SymbolEqualityComparer.Default.Equals(method.ContainingType, compilation.GetTypeByMetadataName(Config.TypeArchetypeChunk))
                && (Config.IsChunkArrayAccess(method.Name)
                    || method.Name == Config.GetEnableBitMapPtr);

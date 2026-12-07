@@ -148,16 +148,21 @@ namespace EntJoy.Mathematics
 }
 namespace EntJoy.JobSystem
 {
-    public interface IJob { }
-    public interface IJobFor { }
-    public interface IJobParallelFor { }
-    public interface IJobParallelForBatch { }
+    public interface IJob { void Execute(); }
+    public interface IJobFor { void Execute(int index); }
+    public interface IJobParallelFor { void Execute(int index); }
+    public interface IJobParallelForBatch { void Execute(int startIndex, int count); }
 }
 namespace EntJoy.ECS
 {
     using EntJoy.Collections;
     public struct Entity { public int Id; public int Version; }
-    public class World { }   // 生成器自校验用 Config.TypeWorld == EntJoy.ECS.World
+    // 生成器自校验用 Config.TypeWorld == EntJoy.ECS.World；DefaultWorld/SendEvent 供 SendEvent 链豁免测试。
+    public class World
+    {
+        public static World DefaultWorld => null;
+        public void SendEvent<T>(T evt) where T : unmanaged { }
+    }
     // SendEvent stub: 生成器按 命名空间+名字 识别，这里只需让测试源码能编译出可解析的方法符号
     // （类型实参由泛型推断）。用于 IspcMarkerGateTests 的 ISPC 标记缺口回归。
     public static class SystemAPI { public static void SendEvent<T>(T evt) where T : unmanaged { } }
@@ -178,15 +183,16 @@ namespace EntJoy.ECS
         public NativeArray<T>.ReadOnly GetComponentReadOnlyDataNativeArray<T>() where T : unmanaged => default;
         public T* GetComponentDataPtr<T>() where T : unmanaged => null;
     }
-    public interface IJobChunk { }
+    public interface IJobChunk { void Execute(ArchetypeChunk chunk, in ChunkEnabledMask enabledMask); }
     public interface IJobEntity { }
 }
 ";
 
         /// <summary>建一次"待生成的编译"（替身 + 用户代码）。</summary>
-        public static CSharpCompilation CreateCompilation(string userSource, out string projectDir, string extraSource = null)
+        public static CSharpCompilation CreateCompilation(string userSource, out string projectDir, string extraSource = null,
+            string existingProjectDir = null)
         {
-            projectDir = Path.Combine(Path.GetTempPath(), "entjoy-nt-tests", Guid.NewGuid().ToString("N"));
+            projectDir = existingProjectDir ?? Path.Combine(Path.GetTempPath(), "entjoy-nt-tests", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(projectDir);
 
             var parseOptions = new CSharpParseOptions(LanguageVersion.Latest);
@@ -212,9 +218,9 @@ namespace EntJoy.ECS
         /// <summary>调试用：暴露驱动过程的原始对象。</summary>
         public static (CSharpCompilation compilation, GeneratorDriver driver, GeneratorDriverRunResult run, string projectDir)
             RawRun(string userSource, string extraSource = null, bool autoSimdMeasured = true,
-                IReadOnlyDictionary<string, string> extraProperties = null)
+                IReadOnlyDictionary<string, string> extraProperties = null, string existingProjectDir = null)
         {
-            var compilation = CreateCompilation(userSource, out var projectDir, extraSource);
+            var compilation = CreateCompilation(userSource, out var projectDir, extraSource, existingProjectDir);
             var parseOptions = new CSharpParseOptions(LanguageVersion.Latest);
             var optionsProvider = CreateOptions(projectDir, autoSimdMeasured, extraProperties);
 
@@ -237,9 +243,9 @@ namespace EntJoy.ECS
         /// 由 NT05 的专项用例显式传 false 覆盖。
         /// </summary>
         public static EmitResult EmitFor(string userSource, string extraSource = null, bool autoSimdMeasured = true,
-            IReadOnlyDictionary<string, string> extraProperties = null)
+            IReadOnlyDictionary<string, string> extraProperties = null, string existingProjectDir = null)
         {
-            var (compilation, _, run, projectDir) = RawRun(userSource, extraSource, autoSimdMeasured, extraProperties);
+            var (compilation, _, run, projectDir) = RawRun(userSource, extraSource, autoSimdMeasured, extraProperties, existingProjectDir);
 
             var bindings = new StringBuilder();
             foreach (var tree in run.GeneratedTrees)
@@ -271,9 +277,10 @@ namespace EntJoy.ECS
         /// ⇒ 以"某段文本必须存在"为判据的测试会**假绿**，甚至被误读成"生成器静默产出空集"的缺陷。
         /// 凡是要断言**发射面存在**的用例，一律走这个方法。
         /// </summary>
-        public static EmitResult EmitForJob(string userSource, string extraSource = null, bool autoSimdMeasured = true)
+        public static EmitResult EmitForJob(string userSource, string extraSource = null, bool autoSimdMeasured = true,
+            string existingProjectDir = null)
         {
-            var result = EmitFor(userSource, extraSource, autoSimdMeasured);
+            var result = EmitFor(userSource, extraSource, autoSimdMeasured, existingProjectDir: existingProjectDir);
             if (!result.Cpp.Contains("GENERATED_API"))
                 throw new InvalidOperationException(
                     "EmitForJob：没有识别到任何 job —— 源码是否漏写 [NativeTranspile]（或属性名拼错）？" +

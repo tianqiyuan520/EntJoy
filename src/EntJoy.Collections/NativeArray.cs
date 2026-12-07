@@ -3,6 +3,17 @@ using System.Runtime.CompilerServices;
 
 namespace EntJoy.Collections
 {
+    internal enum NativeArrayState : byte
+    {
+        Disposed = 0,
+        Owner = 1,
+        View = 2,
+        External = 3,
+        BorrowedRead = 4,
+        BorrowedWrite = 5,
+        LegacyView = 6,
+    }
+
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     public unsafe partial struct NativeArray<T> : IDisposable where T : unmanaged
     {
@@ -10,15 +21,32 @@ namespace EntJoy.Collections
         private int _length;
         private Allocator _allocator;
         private AtomicSafetyHandle _safety;
-        private bool _isOwner;
-
-#if DEBUG
-        private int _sentinelRegistered;   // 0 = 未注册，1 = 已注册（仅 owner）
-#endif
+        private NativeArrayState _state;
+        private uint _bufferVersion;
 
         public int Length => _length;
-        public bool IsCreated => _buffer != null;
-        public bool IsOwner => _isOwner;
+        public bool IsCreated
+        {
+            get
+            {
+                if (_state == NativeArrayState.External) return true;
+                if (_state == NativeArrayState.Disposed) return false;
+                if (_bufferVersion != 0)
+                    return SafetyHandleManager.IsBufferVersionCurrent(_safety, _bufferVersion);
+                return SafetyHandleManager.IsLive(_safety);
+            }
+        }
+        public bool IsOwner => _state == NativeArrayState.Owner;
+        public bool IsTracked => _state is NativeArrayState.Owner or NativeArrayState.View
+            or NativeArrayState.BorrowedRead or NativeArrayState.BorrowedWrite;
+        public NativeArrayAccess Access => _state switch
+        {
+            NativeArrayState.Owner or NativeArrayState.View or NativeArrayState.BorrowedWrite
+                or NativeArrayState.LegacyView => NativeArrayAccess.ReadWrite,
+            NativeArrayState.BorrowedRead => NativeArrayAccess.Read,
+            NativeArrayState.External => NativeArrayAccess.PointerOnly,
+            _ => NativeArrayAccess.None,
+        };
 
         public T this[int index]
         {
@@ -28,7 +56,7 @@ namespace EntJoy.Collections
                 unchecked
                 {
                     // 句柄检查在 SafetyHandleManager 方法体内按 ENTJOY_SAFETY 裁剪
-                    SafetyHandleManager.CheckReadAndThrow(_safety);
+                    CheckRead();
 #if ENTJOY_SAFETY || ENTJOY_SAFETY_BOUNDS
                     if (index < 0 || index >= _length)
                         throw new IndexOutOfRangeException();
@@ -41,7 +69,7 @@ namespace EntJoy.Collections
             {
                 unchecked
                 {
-                    SafetyHandleManager.CheckWriteAndThrow(_safety);
+                    CheckWrite();
 #if ENTJOY_SAFETY || ENTJOY_SAFETY_BOUNDS
                     if (index < 0 || index >= _length)
                         throw new IndexOutOfRangeException();
@@ -67,7 +95,7 @@ namespace EntJoy.Collections
             _safety = SafetyHandleManager.Allocate();
             try
             {
-                _buffer = UnsafeUtility.Malloc(size, allocator, _safety.Index);
+                _buffer = UnsafeUtility.Malloc<T>(size, allocator, _safety.Index);
             }
             catch
             {
@@ -80,65 +108,43 @@ namespace EntJoy.Collections
                 UnsafeUtility.MemClear(_buffer, size); // 如果需要，清零内存
             }
 
-            _isOwner = true;
+            _state = NativeArrayState.Owner;
 #if DEBUG
-            if (_isOwner)
-            {
-                DisposeSentinel.Register(_safety.Index, Environment.StackTrace ?? "");
-                _sentinelRegistered = 1;
-            }
+            DisposeSentinel.Register(_safety.Index, Environment.StackTrace ?? "");
 #endif
         }
 
-        // 从数组构造的构造函数保持不变（已委托给 this(length, allocator)）
         public NativeArray(T[] array, Allocator allocator = Allocator.Persistent)
-            : this(array.Length, allocator)
+            : this((array ?? throw new ArgumentNullException(nameof(array))).Length, allocator)
         {
             fixed (void* src = array)
                 UnsafeUtility.MemCpy(_buffer, src, array.Length * sizeof(T));
         }
 
         // 内部构造函数（视图，不拥有内存）
-        private NativeArray(void* buffer, int length, Allocator allocator, AtomicSafetyHandle safety, bool isOwner)
+        private NativeArray(void* buffer, int length, Allocator allocator, AtomicSafetyHandle safety, NativeArrayState state, uint bufferVersion = 0)
         {
             _buffer = buffer;
             _length = length;
             _allocator = allocator;
             _safety = safety;
-            _isOwner = isOwner;
-#if DEBUG
-            // 视图不注册 sentinel（不拥有内存，无泄漏责任）
-            _sentinelRegistered = 0;
-#endif
+            _state = state;
+            _bufferVersion = bufferVersion;
         }
 
+
         /// <summary>
-        /// 从外部内存创建非拥有视图（isOwner=false，Dispose 不释放外部内存）。
-        /// 页锁定内存（CUDA cuMemAllocHost 等 CPU 可直写、GPU 可直读）请传 pinned:true ——
-        /// 指针登记进 <see cref="PinnedMemory"/>，GPU 调度（ScheduleCuda 等）识别后
-        /// 上传/回读直连单跳，免 C# 侧拷贝。外部内存生命周期由调用方负责。
+        /// 从裸指针创建 PointerOnly 视图：只能通过 <see cref="GetUnsafePtr"/> 访问，索引与拷贝操作
+        /// 会因无效安全句柄失败。内存生命周期与同步由调用方负责。
         /// </summary>
-        /// <summary>
-        /// 从外部内存创建非拥有视图（isOwner=false，Dispose 不释放外部内存）。
-        /// 页锁定内存（CUDA cuMemAllocHost 等 CPU 可直写、GPU 可直读）请传 pinned:true ——
-        /// 指针登记进 <see cref="PinnedMemory"/>，GPU 调度（ScheduleCuda 等）识别后
-        /// 上传/回读直连单跳，免 C# 侧拷贝。外部内存生命周期由调用方负责。
-        ///
-        /// ⚠ 本方法用无效安全句柄 index=-1，因此索引器不可用：`arr[i]` 的 get/set 会先走
-        /// <c>SafetyHandleManager.CheckReadAndThrow</c>，它对 <c>index &lt; 0</c> 直接抛
-        /// <c>InvalidOperationException("Invalid handle index.")</c>。这个视图只能用
-        /// <see cref="GetUnsafePtr"/> 裸指针访问。
-        /// 需要能走索引器的外部内存视图（例如把 ECS chunk 的组件列交给仿真代码）请用
-        /// <see cref="CreateView"/> —— 它带一个共享的"写跟踪豁免"句柄。
-        /// </summary>
-        public static NativeArray<T> FromExternalPtr(T* ptr, int length, bool pinned = false)
+        public static NativeArray<T> FromRawPointer(T* ptr, int length)
         {
-            if (length < 0) throw new ArgumentOutOfRangeException(nameof(length));
-            if (pinned) PinnedMemory.Register(ptr);
-            // 外部内存视图：不分配安全句柄（原实现会 Allocate 却因 isOwner=false 永不 Release → 每次泄漏一个句柄）。
-            // 用无效句柄 index=-1 ⇒ 只可 GetUnsafePtr()，不可索引（见上面的 ⚠）。
-            return new NativeArray<T>(ptr, length, Allocator.None, new AtomicSafetyHandle(-1, 1, isReadOnly: false), isOwner: false);
+            ValidateExternalBuffer(ptr, length);
+            return new NativeArray<T>(ptr, length, Allocator.None, new AtomicSafetyHandle(-1, 1, isReadOnly: false), NativeArrayState.External);
         }
+
+        /// <summary>兼容别名；新代码使用 <see cref="FromRawPointer"/>。</summary>
+        public static NativeArray<T> FromExternalPtr(T* ptr, int length) => FromRawPointer(ptr, length);
 
         /// <summary>用于 <see cref="CreateView"/> 的共享安全句柄（写跟踪豁免）。
         /// 非拥有视图的内存由调用方负责，且典型用途是"把外部内存（如 ECS chunk 的组件列）
@@ -148,69 +154,82 @@ namespace EntJoy.Collections
         private static AtomicSafetyHandle CreateSharedViewSafety()
         {
             var h = SafetyHandleManager.Allocate();
-            SafetyHandleManager.ExemptWriteTracking(h.Index);
+            SafetyHandleManager.ExemptWriteTracking(h);
             return h;
         }
 
         /// <summary>
-        /// 从外部内存创建非拥有视图，带可用的共享安全句柄（写跟踪豁免）——
-        /// 与 <c>ArchetypeChunk.GetComponentDataNativeArray</c> 读 chunk 组件列的做法同源。
-        ///
-        /// 与 <see cref="FromExternalPtr"/> 的区别：那个用无效句柄（-1），因此不能用索引器
-        /// （`arr[i]` 会走 `CheckWriteAndThrow` 抛 "Invalid handle index."），只能走 `GetUnsafePtr()`；
-        /// 本方法返回的视图可以正常用索引器（本工程百万单位的仿真代码全是索引器访问）。
-        ///
-        /// 生命周期：`Dispose()` 不释放外部内存（isOwner=false）；外部内存必须先于视图失效。
+        /// 兼容旧入口：返回可索引但不追踪生命周期与作业冲突的 LegacyView。
+        /// 新代码应先用 <see cref="NativeViewToken.Create"/> 建立凭证，再用 <see cref="Borrow"/>。
         /// </summary>
         public static NativeArray<T> CreateView(void* buffer, int length)
         {
+            ValidateExternalBuffer(buffer, length);
+            return new NativeArray<T>(buffer, length, Allocator.None, s_sharedViewSafety, NativeArrayState.LegacyView);
+        }
+
+        public static NativeArray<T> Borrow(void* buffer, int length, in NativeViewToken token,
+            NativeArrayAccess access = NativeArrayAccess.ReadWrite)
+        {
+            if (access is not (NativeArrayAccess.Read or NativeArrayAccess.ReadWrite))
+                throw new ArgumentOutOfRangeException(nameof(access), "Borrow requires Read or ReadWrite access.");
+            ValidateExternalBuffer(buffer, length);
+            var handle = token.Handle;
+            if (!SafetyHandleManager.IsLive(handle))
+                throw new ObjectDisposedException(nameof(NativeViewToken));
+            if (access == NativeArrayAccess.Read)
+                handle = new AtomicSafetyHandle(handle.Index, handle.Version, isReadOnly: true);
+            return new NativeArray<T>(buffer, length, Allocator.None, handle,
+                access == NativeArrayAccess.Read ? NativeArrayState.BorrowedRead : NativeArrayState.BorrowedWrite);
+        }
+
+        private static void ValidateExternalBuffer(void* buffer, int length)
+        {
             if (length < 0) throw new ArgumentOutOfRangeException(nameof(length));
-            return new NativeArray<T>(buffer, length, Allocator.None, s_sharedViewSafety, isOwner: false);
+            if ((long)length * sizeof(T) > int.MaxValue)
+                throw new OverflowException($"NativeArray<{typeof(T).Name}> view exceeds the supported byte size.");
+            if (length != 0 && buffer == null)
+                throw new ArgumentNullException(nameof(buffer));
+            if (length != 0 && ((nuint)buffer & (nuint)(ValueAlignment<T>.Bytes - 1)) != 0)
+                throw new ArgumentException($"The buffer must be aligned to {ValueAlignment<T>.Bytes} bytes for {typeof(T)}.", nameof(buffer));
         }
 
         // 释放
-        public void Dispose()        {
-            if (_buffer == null) return;
-#if DEBUG
-            // 先保存原始 index：Release 会把 _safety 置为 (-1, false)，此时再取 Index 得 -1，
-            // 会导致 DisposeSentinel.Unregister(-1) 注销不到注册时的 index（sentinel 残留）。
-            int safetyIndex = _safety.Index;
-#endif
-            if (_isOwner)
+        public void Dispose()
+        {
+            if (_state == NativeArrayState.Owner)
             {
-                // 释放前把关：仍被活动 Job 持有时拒绝释放（否则 Job 的写入会落到复用后的新容器内存上）
-                SafetyHandleManager.CheckDeallocateAndThrow(_safety);
-                // Temp/TempJob 由帧末统一回收（TempAllocator.Reset 会 MarkReleased 并
-                //   归还内存）。若调用方此后仍对陈旧容器 Dispose，绝不能再 Release（index 可能已被新容器
-                //   复用 ⇒ 重复入队）或按地址 Free（那块内存可能已属于别人 ⇒ 释放别人的块）。
-                //   陈旧判据 = 句柄不再"活着"（状态非 Active 或 version 已变）⇒ 幂等空操作。
-                if ((_allocator == Allocator.Temp || _allocator == Allocator.TempJob) &&
-                    !SafetyHandleManager.IsLive(_safety))
+                var safety = _safety;
+                if (SafetyHandleManager.Release(ref _safety))
                 {
-                    _buffer = null;
-                    _length = 0;
-                    return;
+                    if (_buffer != null)
+                    {
+                        if (_allocator is Allocator.Temp or Allocator.TempJob)
+                            TempAllocator.Free((IntPtr)_buffer, safety);
+                        else
+                            UnsafeUtility.Free(_buffer, _allocator);
+                    }
                 }
-                SafetyHandleManager.Release(ref _safety);
-                UnsafeUtility.Free(_buffer, _allocator);
+                _state = NativeArrayState.Disposed;
+                _buffer = null;
+                _length = 0;
+                return;
             }
-            _buffer = null;
-            _length = 0;
-            // 注意：不设置 _safety = default — Release() 已将其设为 (-1, false)
-            // 避免索引 0 被回收后 use-after-free
-#if DEBUG
-            if (_sentinelRegistered == 1)
+            if (_state != NativeArrayState.Disposed)
             {
-                DisposeSentinel.Unregister(safetyIndex);
-                _sentinelRegistered = 0;
+                // 视图不释放共享句柄，只让当前副本失效。
+                _safety = SafetyHandleManager.DisposedHandle;
+                _state = NativeArrayState.Disposed;
+                _buffer = null;
+                _length = 0;
             }
-#endif
         }
 
         // 复制方法
         public void CopyTo(T[] array)
         {
-            SafetyHandleManager.CheckReadAndThrow(_safety);
+            ArgumentNullException.ThrowIfNull(array);
+            CheckRead();
             if (array.Length < _length) throw new ArgumentException("目标数组太小");
             fixed (void* dst = array)
                 UnsafeUtility.MemCpy(dst, _buffer, _length * sizeof(T));
@@ -218,7 +237,8 @@ namespace EntJoy.Collections
 
         public void CopyFrom(T[] array)
         {
-            SafetyHandleManager.CheckWriteAndThrow(_safety);
+            ArgumentNullException.ThrowIfNull(array);
+            CheckWrite();
             if (array.Length < _length) throw new ArgumentException("源数组太小");
             fixed (void* src = array)
                 UnsafeUtility.MemCpy(_buffer, src, _length * sizeof(T));
@@ -226,70 +246,122 @@ namespace EntJoy.Collections
 
         public T[] ToArray()
         {
-            SafetyHandleManager.CheckReadAndThrow(_safety);
+            CheckRead();
             var arr = new T[_length];
             fixed (void* dst = arr)
                 UnsafeUtility.MemCpy(dst, _buffer, _length * sizeof(T));
             return arr;
         }
 
-        public void* GetUnsafePtr() => _buffer;
+        public void* GetUnsafePtr()
+        {
+            if (_buffer == null) return null;
+            if (_bufferVersion != 0)
+                CheckBufferVersion(_safety, _bufferVersion);
+            else if (_safety.Index >= 0 && !SafetyHandleManager.IsLive(_safety))
+                throw new ObjectDisposedException("NativeArray has been disposed.");
+            return _buffer;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void CheckBufferVersion(AtomicSafetyHandle safety, uint version)
+        {
+            if (version != 0 && !SafetyHandleManager.IsBufferVersionCurrent(safety, version))
+                throw new ObjectDisposedException("NativeList array view");
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private readonly void CheckRead()
+            => SafetyHandleManager.CheckReadAndThrow(_safety, _bufferVersion);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private readonly void CheckWrite()
+            => SafetyHandleManager.CheckWriteAndThrow(_safety, _bufferVersion);
 
         // 子数组（视图）
         public NativeArray<T> GetSubArray(int start, int length)
         {
+            CheckRead();
             ValidateRange(start, length, _length);
             void* subBuffer = (byte*)_buffer + start * sizeof(T);
-            return new NativeArray<T>(subBuffer, length, _allocator, _safety, isOwner: false);
+            return new NativeArray<T>(subBuffer, length, _allocator, _safety, NativeArrayState.View, _bufferVersion);
         }
 
-        // 类型重新解释
+        /// <summary>将具有相同元素大小且符合目标类型对齐要求的缓冲区借用为另一类型的视图。</summary>
         public NativeArray<U> Reinterpret<U>() where U : unmanaged
         {
+            CheckRead();
             if (sizeof(T) != sizeof(U))
                 throw new InvalidOperationException("类型大小不匹配");
-            return new NativeArray<U>(_buffer, _length, _allocator, _safety, isOwner: false);
+            NativeArray<U>.ValidateExternalBuffer(_buffer, _length);
+            return new NativeArray<U>(_buffer, _length, _allocator, _safety, NativeArrayState.View, _bufferVersion);
         }
 
         // Span 互操作
+        /// <summary>
+        /// 返回可写 Span 并登记写声明：Span 本身可写，所以按写入对待，跨 job 的写冲突会被检测到。
+        /// 只读用途用 <see cref="AsReadOnlySpan"/>——两个只读方用本方法会互相报冲突。
+        /// </summary>
         public Span<T> AsSpan()
         {
-            SafetyHandleManager.CheckReadAndThrow(_safety);
+            CheckWrite();
             return new Span<T>(_buffer, _length);
         }
+
+        /// <summary>返回只读 Span 并登记读声明：可与其它读者并行。</summary>
+        public ReadOnlySpan<T> AsReadOnlySpan()
+        {
+            CheckRead();
+            return new ReadOnlySpan<T>(_buffer, _length);
+        }
+
         public static implicit operator Span<T>(NativeArray<T> arr) => arr.AsSpan();
-        public static implicit operator ReadOnlySpan<T>(NativeArray<T> arr) => new ReadOnlySpan<T>(arr._buffer, arr._length);
+        public static implicit operator ReadOnlySpan<T>(NativeArray<T> arr) => arr.AsReadOnlySpan();
 
         // 只读视图
         public ReadOnly AsReadOnly()
         {
-            return new ReadOnly(_buffer, _length, _safety);
+            return new ReadOnly(_buffer, _length, _safety, _bufferVersion);
         }
 
         public readonly struct ReadOnly
         {
-        internal readonly unsafe void* _bufferRO;
+            internal readonly unsafe void* _bufferRO;
             internal readonly int _length;
             internal readonly AtomicSafetyHandle _safety;
+            private readonly uint _bufferVersion;
 
-            internal unsafe ReadOnly(void* buffer, int length, AtomicSafetyHandle safety)
+            internal unsafe ReadOnly(void* buffer, int length, AtomicSafetyHandle safety, uint bufferVersion = 0)
             {
                 _bufferRO = buffer;
                 _length = length;
                 _safety = SafetyHandleManager.ToReadOnly(safety);
+                _bufferVersion = bufferVersion;
             }
 
             public int Length => _length;
 
             /// <summary>借用原始地址；调用方保证拥有者存活、访问同步并遵守只读约定。</summary>
-            public void* GetUnsafeReadOnlyPtr() => _bufferRO;
+            public void* GetUnsafeReadOnlyPtr()
+            {
+                if (_bufferRO == null) return null;
+                if (_bufferVersion != 0)
+                    CheckBufferVersion(_safety, _bufferVersion);
+                else if (_safety.Index >= 0 && !SafetyHandleManager.IsLive(_safety))
+                    throw new ObjectDisposedException("NativeArray has been disposed.");
+                return _bufferRO;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal void CheckRead()
+                => SafetyHandleManager.CheckReadAndThrow(_safety, _bufferVersion);
 
             public T this[int index]
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
                 get
                 {
-                    SafetyHandleManager.CheckReadAndThrow(_safety);
+                    CheckRead();
 #if ENTJOY_SAFETY || ENTJOY_SAFETY_BOUNDS
                     if ((uint)index >= (uint)_length)
                         throw new IndexOutOfRangeException();
@@ -298,13 +370,27 @@ namespace EntJoy.Collections
                 }
             }
 
-            public void CopyTo(T[] array) => NativeArray<T>.Copy(this, array);
-            public void CopyTo(NativeArray<T> array) => NativeArray<T>.Copy(this, array);
+            public void CopyTo(T[] array)
+            {
+                ArgumentNullException.ThrowIfNull(array);
+                CheckRead();
+                if (array.Length < _length) throw new ArgumentException("目标数组太小");
+                fixed (void* dst = array)
+                    UnsafeUtility.MemCpy(dst, _bufferRO, _length * sizeof(T));
+            }
+
+            public void CopyTo(NativeArray<T> array)
+            {
+                CheckRead();
+                array.CheckWrite();
+                if (array.Length < _length) throw new ArgumentException("Destination array is too small.");
+                UnsafeUtility.MemCpy(array._buffer, _bufferRO, _length * sizeof(T));
+            }
             public T[] ToArray()
             {
                 // F-05：与索引器/ToArray（拥有者）保持一致——必须做安全句柄检查，
                 // 否则 Disposed/帧末 Reset 之后的 ReadOnly 视图会静默拷贝已释放内存。
-                SafetyHandleManager.CheckReadAndThrow(_safety);
+                CheckRead();
                 var arr = new T[_length];
                 fixed (void* dst = arr)
                     UnsafeUtility.MemCpy(dst, _bufferRO, _length * sizeof(T));
@@ -312,24 +398,6 @@ namespace EntJoy.Collections
             }
         }
 
-        // 释放作业
-        //        internal unsafe struct NativeArrayDisposeJob : IJob
-        //        {
-        //            public Allocator Allocator;
-        //            public void* Buffer;
-        //            public AtomicSafetyHandle Safety;
-        //#if DEBUG
-        //            public DisposeSentinel Sentinel;
-        //#endif
-        //            public void Execute()
-        //            {
-        //                SafetyHandleManager.Release(ref Safety);
-        //                UnsafeUtility.Free(Buffer, Allocator);
-        //#if DEBUG
-        //                Sentinel?.Dispose();
-        //#endif
-        //            }
-        //        }
     }
 
     // 静态
@@ -345,8 +413,8 @@ namespace EntJoy.Collections
         // 从 NativeArray 到 NativeArray
         public static void Copy(NativeArray<T> src, NativeArray<T> dst)
         {
-            SafetyHandleManager.CheckReadAndThrow(src._safety);
-            SafetyHandleManager.CheckWriteAndThrow(dst._safety);
+            src.CheckRead();
+            dst.CheckWrite();
             if (src.Length != dst.Length)
                 throw new ArgumentException("Source and destination lengths must be equal.");
             UnsafeUtility.MemCpy(dst._buffer, src._buffer, src.Length * sizeof(T));
@@ -354,8 +422,8 @@ namespace EntJoy.Collections
 
         public static void Copy(NativeArray<T> src, int srcIndex, NativeArray<T> dst, int dstIndex, int length)
         {
-            SafetyHandleManager.CheckReadAndThrow(src._safety);
-            SafetyHandleManager.CheckWriteAndThrow(dst._safety);
+            src.CheckRead();
+            dst.CheckWrite();
             ValidateRange(srcIndex, length, src.Length);
             ValidateRange(dstIndex, length, dst.Length);
             byte* srcPtr = (byte*)src._buffer + srcIndex * sizeof(T);
@@ -366,7 +434,8 @@ namespace EntJoy.Collections
         // 从 NativeArray 到 T[]
         public static void Copy(NativeArray<T> src, T[] dst)
         {
-            SafetyHandleManager.CheckReadAndThrow(src._safety);
+            src.CheckRead();
+            ArgumentNullException.ThrowIfNull(dst);
             if (src.Length != dst.Length)
                 throw new ArgumentException("Source and destination lengths must be equal.");
             fixed (void* dstPtr = dst)
@@ -375,7 +444,8 @@ namespace EntJoy.Collections
 
         public static void Copy(NativeArray<T> src, int srcIndex, T[] dst, int dstIndex, int length)
         {
-            SafetyHandleManager.CheckReadAndThrow(src._safety);
+            src.CheckRead();
+            ArgumentNullException.ThrowIfNull(dst);
             ValidateRange(srcIndex, length, src.Length);
             ValidateRange(dstIndex, length, dst.Length);
             fixed (void* dstPtr = dst)
@@ -389,7 +459,8 @@ namespace EntJoy.Collections
         // 从 T[] 到 NativeArray
         public static void Copy(T[] src, NativeArray<T> dst)
         {
-            SafetyHandleManager.CheckWriteAndThrow(dst._safety);
+            dst.CheckWrite();
+            ArgumentNullException.ThrowIfNull(src);
             if (src.Length != dst.Length)
                 throw new ArgumentException("Source and destination lengths must be equal.");
             fixed (void* srcPtr = src)
@@ -398,7 +469,8 @@ namespace EntJoy.Collections
 
         public static void Copy(T[] src, int srcIndex, NativeArray<T> dst, int dstIndex, int length)
         {
-            SafetyHandleManager.CheckWriteAndThrow(dst._safety);
+            dst.CheckWrite();
+            ArgumentNullException.ThrowIfNull(src);
             ValidateRange(srcIndex, length, src.Length);
             ValidateRange(dstIndex, length, dst.Length);
             fixed (void* srcPtr = src)
@@ -412,8 +484,8 @@ namespace EntJoy.Collections
         // 从 ReadOnly 到 NativeArray
         public static void Copy(ReadOnly src, NativeArray<T> dst)
         {
-            SafetyHandleManager.CheckReadAndThrow(src._safety);
-            SafetyHandleManager.CheckWriteAndThrow(dst._safety);
+            src.CheckRead();
+            dst.CheckWrite();
             if (src.Length != dst.Length)
                 throw new ArgumentException("Source and destination lengths must be equal.");
             UnsafeUtility.MemCpy(dst._buffer, src._bufferRO, src.Length * sizeof(T));
@@ -421,8 +493,8 @@ namespace EntJoy.Collections
 
         public static void Copy(ReadOnly src, int srcIndex, NativeArray<T> dst, int dstIndex, int length)
         {
-            SafetyHandleManager.CheckReadAndThrow(src._safety);
-            SafetyHandleManager.CheckWriteAndThrow(dst._safety);
+            src.CheckRead();
+            dst.CheckWrite();
             ValidateRange(srcIndex, length, src.Length);
             ValidateRange(dstIndex, length, dst.Length);
             byte* srcPtr = (byte*)src._bufferRO + srcIndex * sizeof(T);
@@ -433,7 +505,8 @@ namespace EntJoy.Collections
         // 从 ReadOnly 到 T[]
         public static void Copy(ReadOnly src, T[] dst)
         {
-            SafetyHandleManager.CheckReadAndThrow(src._safety);
+            src.CheckRead();
+            ArgumentNullException.ThrowIfNull(dst);
             if (src.Length != dst.Length)
                 throw new ArgumentException("Source and destination lengths must be equal.");
             fixed (void* dstPtr = dst)
@@ -442,7 +515,8 @@ namespace EntJoy.Collections
 
         public static void Copy(ReadOnly src, int srcIndex, T[] dst, int dstIndex, int length)
         {
-            SafetyHandleManager.CheckReadAndThrow(src._safety);
+            src.CheckRead();
+            ArgumentNullException.ThrowIfNull(dst);
             ValidateRange(srcIndex, length, src.Length);
             ValidateRange(dstIndex, length, dst.Length);
             fixed (void* dstPtr = dst)
@@ -453,30 +527,13 @@ namespace EntJoy.Collections
             }
         }
 
-        internal static NativeArray<T> CreateView(void* buffer, int length, AtomicSafetyHandle safety, Allocator allocator)
+        internal static NativeArray<T> CreateView(void* buffer, int length, AtomicSafetyHandle safety,
+            Allocator allocator, uint bufferVersion = 0, bool tracked = true)
         {
-            return new NativeArray<T>(buffer, length, allocator, safety, isOwner: false);
+            return new NativeArray<T>(buffer, length, allocator, safety,
+                tracked ? NativeArrayState.View : NativeArrayState.LegacyView, bufferVersion);
         }
     }
-
-    // IAtomicHandleProvider 接口实现
-    public unsafe partial struct NativeArray<T> : IAtomicHandleProvider
-    {
-        AtomicSafetyHandle IAtomicHandleProvider.GetSafetyHandle() => _safety;
-
-        void IAtomicHandleProvider.MakeReadOnly()
-        {
-            if (_safety.IsReadOnly) return;
-            var readOnlyHandle = SafetyHandleManager.ToReadOnly(_safety);
-            _safety = readOnlyHandle;
-        }
-
-        void IAtomicHandleProvider.CheckExists()
-        {
-            SafetyHandleManager.CheckExistsAndThrow(_safety);
-        }
-    }
-
 
     public unsafe partial struct NativeArray<T>
     {
@@ -485,20 +542,13 @@ namespace EntJoy.Collections
         [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
         public void CopyTo(NativeArray<T> destination)
         {
-            SafetyHandleManager.CheckReadAndThrow(_safety);
-            SafetyHandleManager.CheckWriteAndThrow(destination._safety);
+            CheckRead();
+            destination.CheckWrite();
             if (destination.Length < _length)
                 throw new ArgumentException("Destination array is too small.");
             UnsafeUtility.MemCpy(destination._buffer, _buffer, _length * sizeof(T));
         }
 
         public AtomicSafetyHandle GetAtomicSafetyHandle() => _safety;
-    }
-
-    internal interface IAtomicHandleProvider
-    {
-        AtomicSafetyHandle GetSafetyHandle();
-        void MakeReadOnly();
-        void CheckExists();
     }
 }

@@ -30,6 +30,22 @@ namespace EntJoy.ECS.SourceGenerator
         /// <summary>QueryBuilder.WithAll&lt;T0..Tn&gt;() 方法名。</summary>
         public const string WithAllMethod = "WithAll";
 
+        /// <summary>EntJoy 类型/特性全名。判据一律比全名，不在各处拼 Name + 命名空间。</summary>
+        public const string EntityFullName = "EntJoy.ECS.Entity";
+        public const string RelationSlotFullName = "EntJoy.ECS.RelationSlot";
+        public const string RelationshipComponentAttributeFullName = "EntJoy.ECS.RelationshipComponentAttribute";
+        public const string IComponentDataFullName = "EntJoy.ECS.IComponentData";
+        public const string MultiRelationSecondSlot = "Slot1";
+        public const string NativeTranspileAttributeFullName = "NativeTranspiler.NativeTranspileAttribute";
+        public const string ECSComponentAttributeFullName = "EntJoy.ECS.ECSComponentAttribute";
+        public const string ICopyableFullName = "EntJoy.ECS.ICopyable";
+        public const string ISystemFullName = "EntJoy.ECS.ISystem";
+        public const string DisableAutoCreationFullName = "EntJoy.ECS.DisableAutoCreationAttribute";
+        public const string ReactiveAttributeFullName = "EntJoy.ECS.ReactiveAttribute";
+        public const string IJobEntityFullName = "EntJoy.ECS.IJobEntity";
+        public const string IJobChunkFullName = "EntJoy.ECS.IJobChunk";
+        public const string ReadOnlySpanFullName = "System.ReadOnlySpan<T>";
+        public const string QuerySelectionMetadataName = "EntJoy.ECS.QuerySelection`1";
         /// <summary>World 类型全名（语义匹配目标：只处理 World 上的 Query 调用）。</summary>
         public const string WorldFullName = "EntJoy.ECS.World";
 
@@ -38,6 +54,9 @@ namespace EntJoy.ECS.SourceGenerator
 
         /// <summary>最小元组数量：2 元组库内已有，生成器只处理 N ≥ 3。</summary>
         public const int MinTupleArity = 3;
+
+        /// <summary>库内为 QueryBuilder 直接生成实例方法的最大元数；更高元数退化为 ref 扩展方法。</summary>
+        public const int MaxInlineQueryBuilderArity = 16;
 
         // ECSComponentSourceGenerator（[ECSComponent] 补接口）
 

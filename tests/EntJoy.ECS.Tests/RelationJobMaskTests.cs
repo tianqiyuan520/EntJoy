@@ -85,17 +85,14 @@ namespace EntJoy.ECS.Tests
             }
             var query = new QueryBuilder().WithAll<Position>().WithRelationship<LifecycleRelation>(a).WithEnabled<RelationReadEnabled>();
             int[] required = { ComponentTypeManager.GetComponentType(typeof(Position)).Id };
-            ChunkJobCollector.CollectAndBuildNative(em, query, required, out var chunks, out int count, out _);
-            try { Assert.Equal(1, count); AssertFilter(chunks[0].filter); }
-            finally { ChunkJobCollector.FreeChunkJobDataPayload(chunks, count); }
-            ChunkJobCollector.CollectAndBuildEntityBatch(em, query, required, out var batches, out int batchCount, out _);
-            try { Assert.Equal(1, batchCount); AssertFilter(batches[0].filter); }
-            finally
-            {
-                for (int i = 0; i < batchCount; i++) ChunkJobScheduler.FreeNativeFilter(batches[i].filter);
-                if (batchCount > 0) System.Runtime.InteropServices.Marshal.FreeHGlobal((IntPtr)batches[0].componentArrays);
-                System.Runtime.InteropServices.Marshal.FreeHGlobal((IntPtr)batches);
-            }
+            var collected = ChunkJobCollector.CollectMatchingChunks(em, query, out _).ToArray();
+            Assert.Single(collected);
+            var chunks = ChunkJobScheduler.BuildNativePayload(collected, query, required, includeComponentSizes: true);
+            try { AssertFilter(chunks[0].filter); }
+            finally { System.Runtime.InteropServices.Marshal.FreeHGlobal((IntPtr)chunks); }
+            var batches = ChunkJobScheduler.BuildEntityBatchPayload(collected, query, required);
+            try { AssertFilter(batches[0].filter); }
+            finally { System.Runtime.InteropServices.Marshal.FreeHGlobal((IntPtr)batches); }
             static void AssertFilter(EntityFilterData filter)
             {
                 Assert.Equal(5UL, filter.relationshipBits[0]);
@@ -108,10 +105,10 @@ namespace EntJoy.ECS.Tests
         public void NativeFilterPayloads_MatchTheX64HeaderLayouts()
         {
             Assert.Equal(24, System.Runtime.InteropServices.Marshal.SizeOf<EntityFilterData>());
-            Assert.Equal(120, System.Runtime.InteropServices.Marshal.SizeOf<ChunkJobData>());
+            Assert.Equal(136, System.Runtime.InteropServices.Marshal.SizeOf<ChunkJobData>());
             Assert.Equal(80, System.Runtime.InteropServices.Marshal.SizeOf<ChunkData>());
-            Assert.Equal(48, System.Runtime.InteropServices.Marshal.SizeOf<EntityBatchData>());
-            Assert.Equal(new IntPtr(96), System.Runtime.InteropServices.Marshal.OffsetOf<ChunkJobData>(nameof(ChunkJobData.filter)));
+            Assert.Equal(64, System.Runtime.InteropServices.Marshal.SizeOf<EntityBatchData>());
+            Assert.Equal(new IntPtr(112), System.Runtime.InteropServices.Marshal.OffsetOf<ChunkJobData>(nameof(ChunkJobData.filter)));
             Assert.Equal(new IntPtr(56), System.Runtime.InteropServices.Marshal.OffsetOf<ChunkData>(nameof(ChunkData.filter)));
             Assert.Equal(new IntPtr(24), System.Runtime.InteropServices.Marshal.OffsetOf<EntityBatchData>(nameof(EntityBatchData.filter)));
         }

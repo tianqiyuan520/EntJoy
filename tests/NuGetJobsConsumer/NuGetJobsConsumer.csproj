@@ -5,7 +5,7 @@
        IJobParallelForBatch），由包内分析器生成 C++、包内 tasks + build\native 编出 NativeTranspiled.dll，
        再与托管结果做 parity。
        前置：先 `dotnet pack` 出包到 artifacts\packages（tests\NuGetConsumer\run.ps1 会做）。
-       需要本机 CMake + MSVC/ClangCL；不使用 ISPC（保持对无 ISPC 机器的兼容）。 -->
+       需要本机 CMake + MSVC/ClangCL。ISPC 作业在编译器可用时编译原生内核，其他情况通过托管作业执行。 -->
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>

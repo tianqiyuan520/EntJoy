@@ -1,5 +1,7 @@
 # 结构变更性能与不变量
 
+> 本文读数绑定其自身批次。`2f492080` 上的重测见 [性能基线（2026-12-01）](Performance-Baseline-20261201.md) 的 C 节（create/add/remove/destroy 与 ECB）；跨会话不可相减相除。
+
 ## 当前位置
 
 10 万实体、四项逐实体结构变更，同一进程内两侧逐轮交替、按轮取最小。下面是同一构建两次重复：
@@ -11,7 +13,7 @@
 | 移除组件 | 63.7–64.3 ns | 75.4–75.8 ns | 0.84–0.85 |
 | 销毁实体 | 23.3 ns | 26.2–26.5 ns | 0.88–0.89 |
 
-读数：`tools/EcsComparison/results/final-20261116-b.log`（2026-11-16 13:10）。该目录在 `.gitignore` 内，是本机记录，不入库。含 Flecs、EnTT、Unity 的横向读数与场景位置见 [28 跨框架 ECS 性能对比](../gridsearch/28-跨框架ECS性能对比.md)。
+读数：`tools/EcsComparison/results/final-20261116-b.log`（2026-11-16 13:10）。该目录在 `.gitignore` 内，是本机记录，不入库。含 Flecs、EnTT、Unity 的横向读数与场景位置保留在本机记录中，当前未随仓库分发。
 
 口径：.NET 8 Release JIT；两侧都用非线程安全 World（EntJoy `new World(name, threadSafe: false)`，Arch 本来没有结构锁）；每项单次计时、按轮取最小；预建与复位都在计时之外；首轮是预热轮、不计入。绝对时间只在同一进程内可比，跨会话、跨构建、跨 World 配置都不可相减。
 

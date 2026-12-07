@@ -44,10 +44,6 @@ namespace NativeTranspiler.Analyzer
         /// 翻译 <c>UnsafeUtility.ArrayElementAsRef&lt;T&gt;(ptr, idx)</c>。
         /// asLvalue=true：求值/赋值目标 → 直接 <c>((T*)ptr)[idx]</c>；
         /// asLvalue=false：作为 <c>ref/out</c> 实参 → 取址 <c>&amp;((T*)ptr)[idx]</c>
-        /// （只有 Interlocked 那条路径需要取址，它在 TranslateInterlockedCall 里自行拼接）。
-        /// ⚠ 修正前 TranslateInvocation 走的是 asLvalue=false，导致 <c>int s = ArrayElementAsRef&lt;int&gt;(ptr, i)</c>
-        /// 生成 <c>int s = &amp;((int*)ptr)[i];</c> → ISPC 报
-        /// 「Can't convert between from pointer type "uniform int32 * varying" to non-pointer type "varying int32"」。
         /// </summary>
         private bool TranslateArrayElementAsRef(InvocationExpressionSyntax invocation,
             IMethodSymbol methodSymbol, bool asLvalue)
@@ -80,9 +76,9 @@ namespace NativeTranspiler.Analyzer
         protected override void TranslateIdentifier(IdentifierNameSyntax identifier)
         {
             string name = identifier.Identifier.Text;
-            if (_constBoolFields.TryGetValue(name, out bool constValue))
+            if (_constBoolFields.TryGetValue(name, out string constValue))
             {
-                _builder.Append(constValue ? "true" : "false");
+                _builder.Append(constValue);
                 return;
             }
             if (_nativeListNames.Contains(name))
@@ -165,14 +161,14 @@ namespace NativeTranspiler.Analyzer
                 return;
             }
 
-            if (targetIspc == "int2" && IsVectorType(sourceType) && sourceType?.Name == "float2")
+            if (targetIspc == Config.Int2 && IsVectorType(sourceType) && sourceType?.Name == Config.Float2)
             {
                 _builder.Append("int2_from_float2(");
                 TranslateExpression(cast.Expression);
                 _builder.Append(')');
                 return;
             }
-            if (targetIspc == "float2" && IsVectorType(sourceType) && sourceType?.Name == "int2")
+            if (targetIspc == Config.Float2 && IsVectorType(sourceType) && sourceType?.Name == Config.Int2)
             {
                 _builder.Append("float2_from_int2(");
                 TranslateExpression(cast.Expression);
@@ -192,33 +188,18 @@ namespace NativeTranspiler.Analyzer
 
             if (isNativeList)
             {
-                if (memberName == "Length")
+                if (memberName is "Length" or "Capacity")
                 {
                     TranslateNativeListPointerPrefix(memberAccess.Expression);
-                    _builder.Append("_length");
-                    return;
-                }
-                if (memberName == "Capacity")
-                {
-                    TranslateNativeListPointerPrefix(memberAccess.Expression);
-                    _builder.Append("_capacity");
+                    _builder.Append("Header->").Append(memberName);
                     return;
                 }
             }
 
-            if (memberName == "MaxValue" || memberName == "MinValue")
+            if (_semanticModel.GetSymbolInfo(memberAccess).Symbol is IFieldSymbol { HasConstantValue: true } constant)
             {
-                var typeName = exprType?.ToDisplayString();
-                if (typeName == "float" || typeName == "System.Single")
-                {
-                    _builder.Append(memberName == "MaxValue" ? "3.402823466e+38f" : "-3.402823466e+38f");
-                    return;
-                }
-                if (typeName == "int" || typeName == "System.Int32")
-                {
-                    _builder.Append(memberName == "MaxValue" ? "2147483647" : "-2147483647 - 1");
-                    return;
-                }
+                AppendConstant(constant.ConstantValue);
+                return;
             }
             if (memberName == "zero" && IsVectorType(exprType))
             {
@@ -257,7 +238,7 @@ namespace NativeTranspiler.Analyzer
 
                 _builder.Append("((").Append(cast);
                 TranslateNativeListPointerPrefix(elementAccess.Expression);
-                _builder.Append("_data)");
+                _builder.Append("Header->Data)");
                 _builder.Append('[');
                 var args = elementAccess.ArgumentList.Arguments;
                 if (args.Count > 0)
@@ -357,13 +338,6 @@ namespace NativeTranspiler.Analyzer
 
         protected override void TranslateExpression(ExpressionSyntax expr)
         {
-            if (expr is LiteralExpressionSyntax flatLiteral
-                && flatLiteral.Token.IsKind(SyntaxKind.NumericLiteralToken)
-                && FormatFlatLiteral(flatLiteral) is string flatReplacement)
-            {
-                _builder.Append(flatReplacement);
-                return;
-            }
 
             // `default` / `default(T)`：C++ 生成 T{} 值初始化，ISPC 无该语法（会原样输出
             // EntJoy::Mathematics::float2{} → 语法错）。向量走 make_*，标量走 0/0.0f，
@@ -465,15 +439,22 @@ namespace NativeTranspiler.Analyzer
 
         protected override void AppendConstant(object? value)
         {
-            if (value is float f)
+            if (value is float f && (float.IsNaN(f) || float.IsInfinity(f)))
             {
-                // ISPC accepts "1920f" format (no decimal point needed, unlike C++ which needs "1920.0f")
-                string floatStr = f.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                _builder.Append(floatStr);
-                _builder.Append('f');
+                int bits = BitConverter.ToInt32(BitConverter.GetBytes(f), 0);
+                _builder.Append("floatbits(0x").Append(bits.ToString("X8")).Append("u)");
                 return;
             }
-            base.AppendConstant(value);
+            if (value is double d && (double.IsNaN(d) || double.IsInfinity(d)))
+            {
+                long bits = BitConverter.DoubleToInt64Bits(d);
+                _builder.Append("doublebits(0x").Append(bits.ToString("X16")).Append("ull)");
+                return;
+            }
+            if (value is double)
+                _builder.Append(CppNumericLiteral.FormatConstant(value)).Append('d');
+            else
+                base.AppendConstant(value);
         }
 
     }

@@ -86,6 +86,25 @@ public struct BoundChunkJob : IJobChunk {
         var snapshot = Emit("value.Value += 1; var saved = values[index].Value; for (int k = 0; k < 3; k++) value.Value += saved;");
         Assert.Contains("LoopValue value = values_ptr[index];", snapshot.Cpp);
         var exit = Emit("for (int k = 0; k < 3; k++) { if (value.Limit == k) return; value.Value += k; }");
-        Assert.Matches(@"const EntityBatchData\* __batchData[^\n]*\r?\n\s*EntityMatchMask[^\n]*\r?\n\s*if \(!__queryMask.HasMatches\(\)\) continue;\r?\n\s*\[&\]\(\) \{", exit.Cpp);
+        Assert.Contains("_RangeAdapter(context, &chunk, 0, 1);", exit.Cpp);
+    }
+
+    [Fact]
+    public void ScalarExecutionBodyIsSharedAcrossNativeEntries()
+    {
+        var result = GeneratorHarness.EmitFor(@"using NativeTranspiler; using EntJoy.ECS;
+public struct Value { public int Count; }
+[NativeTranspile(AutoSIMD = AutoSIMD.Disabled)]
+public struct ScalarChunkJob : IJobChunk {
+    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask) {
+        var values = chunk.GetComponentDataSpan<Value>();
+        values[0].Count++;
+        if (chunk.Count == 1) return;
+        values[1].Count++;
+    }
+}");
+        Assert.DoesNotContain(result.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        const string snapshot = "const int __chunk_entity_count = __chunkData->entityCount;";
+        Assert.Single(result.Cpp.Split(new[] { snapshot }, System.StringSplitOptions.None)[1..]);
     }
 }

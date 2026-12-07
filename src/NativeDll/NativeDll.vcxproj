@@ -85,7 +85,7 @@
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>WIN32;_DEBUG;NOMINMAX;NATIVEDLL_EXPORTS;JOB_SYSTEM_EXPORT;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /EHs %(AdditionalOptions)</AdditionalOptions>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
@@ -103,7 +103,7 @@
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>WIN32;NDEBUG;NOMINMAX;NATIVEDLL_EXPORTS;JOB_SYSTEM_EXPORT;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /EHs %(AdditionalOptions)</AdditionalOptions>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
@@ -119,7 +119,7 @@
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>_DEBUG;NOMINMAX;NATIVEDLL_EXPORTS;JOB_SYSTEM_EXPORT;_WINDOWS;_USRDLL;ENTJOY_IMGUI_ENABLED=1;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /EHs %(AdditionalOptions)</AdditionalOptions>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <FavorSizeOrSpeed>Neither</FavorSizeOrSpeed>
       <Optimization>MaxSpeed</Optimization>
@@ -131,7 +131,7 @@
       <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
       <EnableVectorLength>VectorLength512</EnableVectorLength>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir)thirdParty\imgui;$(ProjectDir)thirdParty\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)api;$(ProjectDir)scheduler;$(ProjectDir)jobsystem;$(ProjectDir)ecs;$(ProjectDir)simd;$(ProjectDir)include;$(ProjectDir)runtime;$(ProjectDir)debug;$(ProjectDir)thirdParty\imgui;$(ProjectDir)thirdParty\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -148,7 +148,7 @@
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>NDEBUG;NOMINMAX;NATIVEDLL_EXPORTS;JOB_SYSTEM_EXPORT;_WINDOWS;_USRDLL;ENTJOY_IMGUI_ENABLED=1;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /EHs %(AdditionalOptions)</AdditionalOptions>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <LanguageStandard>stdcpp20</LanguageStandard>
@@ -157,7 +157,7 @@
       <EnableVectorLength>VectorLength512</EnableVectorLength>
       <FloatingPointModel>Fast</FloatingPointModel>
       <OpenMPSupport>true</OpenMPSupport>
-      <AdditionalIncludeDirectories>$(ProjectDir)thirdParty\imgui;$(ProjectDir)thirdParty\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)api;$(ProjectDir)scheduler;$(ProjectDir)jobsystem;$(ProjectDir)ecs;$(ProjectDir)simd;$(ProjectDir)include;$(ProjectDir)runtime;$(ProjectDir)debug;$(ProjectDir)thirdParty\imgui;$(ProjectDir)thirdParty\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -167,44 +167,87 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClInclude Include="ChunkJobData.h" />
-    <ClInclude Include="ChunkNativeArray.h" />
-    <ClInclude Include="Exports.h" />
-    <ClInclude Include="JobDebuggerGUI.h" />
-    <ClInclude Include="JobProfiler.h" />
-    <ClInclude Include="JobSystem.h" />
-    <ClInclude Include="JobSystemInternal.h" />
-    <ClInclude Include="Native.h" />
-    <ClInclude Include="NativeContainers.h" />
-    <ClInclude Include="NativeMath.h" />
-    <ClInclude Include="NativeSIMD.h" />
-        <ClInclude Include="ChaseLevScheduler.h" />
-    <ClInclude Include="SparseTileDeque.h" />
-    <ClInclude Include="EntityBatchData.h" />
-    <ClInclude Include="SimdValue.h" />
+    <ClInclude Include="ecs\ChunkJobData.h" />
+    <ClInclude Include="api\Exports.h" />
+    <ClInclude Include="debug\JobDebuggerGUI.h" />
+    <ClInclude Include="jobsystem\JobProfiler.h" />
+    <ClInclude Include="jobsystem\JobSystem.h" />
+    <ClInclude Include="jobsystem\JobSystemInternal.h" />
+    <ClInclude Include="api\Native.h" />
+    <ClInclude Include="include\NativeContainers.h" />
+    <ClInclude Include="include\NativeExecutionError.h" />
+    <ClInclude Include="simd\NativeMath.h" />
+    <ClInclude Include="simd\NativeSIMD.h" />
+        <ClInclude Include="scheduler\ChaseLevScheduler.h" />
+    <ClInclude Include="scheduler\SparseTileDeque.h" />
+    <ClInclude Include="ecs\EntityBatchData.h" />
+    <ClInclude Include="simd\SimdValue.h" />
     <ClInclude Include="thirdParty\imgui\imgui.h" />
     <ClInclude Include="thirdParty\imgui\imgui_internal.h" />
     <ClInclude Include="thirdParty\imgui\imconfig.h" />
     <ClInclude Include="thirdParty\imgui\backends\imgui_impl_win32.h" />
     <ClInclude Include="thirdParty\imgui\backends\imgui_impl_dx11.h" />
+    <ClInclude Include="ecs\ChunkNativeArray.h" />
+    <ClInclude Include="ecs\EntityFilterData.h" />
+    <ClInclude Include="ecs\NativeEntityLookup.h" />
+    <ClInclude Include="include\NativeGeneratedSupport.h" />
+    <ClInclude Include="jobsystem\JobContextPool.h" />
+    <ClInclude Include="jobsystem\JobCostCache.h" />
+    <ClInclude Include="jobsystem\WorkerSnapshot.h" />
+    <ClInclude Include="scheduler\CpuPause.h" />
+    <ClInclude Include="scheduler\MPMCInjector.h" />
+    <ClInclude Include="scheduler\RangeTaskPool.h" />
+    <ClInclude Include="scheduler\ThreadAffinity.h" />
+    <ClInclude Include="simd\NativeSIMD_ext.h" />
+    <ClInclude Include="simd\NativeSIMD_math.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="Exports.cpp" />
-    <ClCompile Include="JobDebuggerGUI.cpp" />
-    <ClCompile Include="JobProfiler.cpp" />
-    <ClCompile Include="JobSystem.cpp" />
-    <ClCompile Include="JobSystem_State.cpp" />
-    <ClCompile Include="JobSystem_Tiles.cpp" />
-    <ClCompile Include="JobSystem_Scheduler.cpp" />
-    <ClCompile Include="Native.cpp" />
-        <ClCompile Include="ChaseLevScheduler.cpp" />
-    <ClCompile Include="tasksys.cpp" />
+    <ClCompile Include="api\Exports.cpp" />
+    <ClCompile Include="debug\JobDebuggerGUI.cpp" />
+    <ClCompile Include="jobsystem\JobProfiler.cpp" />
+    <ClCompile Include="jobsystem\JobSystem.cpp" />
+    <ClCompile Include="jobsystem\JobSystem_State.cpp" />
+    <ClCompile Include="jobsystem\JobSystem_Tiles.cpp" />
+    <ClCompile Include="jobsystem\JobSystem_Scheduler.cpp" />
+    <ClCompile Include="jobsystem\JobSystem_Error.cpp" />
+    <ClCompile Include="api\Native.cpp" />
+        <ClCompile Include="scheduler\ChaseLevScheduler.cpp" />
+    <ClCompile Include="runtime\tasksys.cpp" />
     <ClCompile Include="thirdParty\imgui\imgui.cpp" />
     <ClCompile Include="thirdParty\imgui\imgui_draw.cpp" />
     <ClCompile Include="thirdParty\imgui\imgui_tables.cpp" />
     <ClCompile Include="thirdParty\imgui\imgui_widgets.cpp" />
     <ClCompile Include="thirdParty\imgui\backends\imgui_impl_win32.cpp" />
     <ClCompile Include="thirdParty\imgui\backends\imgui_impl_dx11.cpp" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_allegro5.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_android.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_dx10.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_dx12.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_dx9.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_glfw.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_glut.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_metal.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_opengl2.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_opengl3.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_opengl3_loader.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_osx.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_sdl2.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_sdl3.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_sdlrenderer2.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_sdlrenderer3.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_vulkan.h" />
+    <ClInclude Include="thirdParty\imgui\backends\imgui_impl_wgpu.h" />
+    <ClInclude Include="thirdParty\imgui\examples\example_allegro5\imconfig_allegro5.h" />
+    <ClInclude Include="thirdParty\imgui\examples\libs\emscripten\emscripten_mainloop_stub.h" />
+    <ClInclude Include="thirdParty\imgui\examples\libs\glfw\include\GLFW\glfw3.h" />
+    <ClInclude Include="thirdParty\imgui\examples\libs\glfw\include\GLFW\glfw3native.h" />
+    <ClInclude Include="thirdParty\imgui\examples\libs\usynergy\uSynergy.h" />
+    <ClInclude Include="thirdParty\imgui\imstb_rectpack.h" />
+    <ClInclude Include="thirdParty\imgui\imstb_textedit.h" />
+    <ClInclude Include="thirdParty\imgui\imstb_truetype.h" />
+    <ClInclude Include="thirdParty\imgui\misc\cpp\imgui_stdlib.h" />
+    <ClInclude Include="thirdParty\imgui\misc\freetype\imgui_freetype.h" />
+    <ClInclude Include="thirdParty\imgui\misc\single_file\imgui_single_file.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

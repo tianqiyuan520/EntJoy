@@ -46,42 +46,37 @@ namespace EntJoy.ECS.SourceGenerator
             });
         }
 
-        /// <summary>语法预筛：struct 声明的基接口列表含 IDisposable 或 ICopyable。</summary>
+        /// <summary>语法预筛：任何带基接口列表的 struct；Transform 再按语义确认生命周期接口。</summary>
         private static bool IsCandidate(SyntaxNode node)
         {
-            return node is StructDeclarationSyntax s &&
-                   s.BaseList != null &&
-                   s.BaseList.Types.Any(t =>
-                   {
-                       string n = t.Type.ToString();
-                       return n.Contains(Config.IDisposable) || n.Contains(Config.ICopyable);
-                   });
+            return node is TypeDeclarationSyntax s &&
+                   (s is StructDeclarationSyntax || s is RecordDeclarationSyntax) &&
+                   s.BaseList != null;
         }
 
         private static RegistrationInfo? Transform(GeneratorSyntaxContext context, CancellationToken ct)
         {
-            if (context.Node is not StructDeclarationSyntax candidate)
+            if (context.Node is not TypeDeclarationSyntax candidate)
                 return null;
 
             var model = context.SemanticModel;
             if (model.GetDeclaredSymbol(candidate, ct) is not INamedTypeSymbol typeSymbol)
                 return null;
+            if (typeSymbol.TypeKind != TypeKind.Struct) return null;
 
             bool isDisposable = typeSymbol.AllInterfaces.Any(i =>
                 i.Name == Config.IDisposable && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceSystem);
-            bool isCopyable = typeSymbol.AllInterfaces.Any(i =>
-                i.Name == Config.ICopyable && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+            bool isCopyable = typeSymbol.AllInterfaces.Any(i => i.ToDisplayString() == Config.ICopyableFullName);
 
             if (!isDisposable && !isCopyable)
                 return null;
 
             bool isEcsComponent =
-                typeSymbol.AllInterfaces.Any(i =>
-                    i.Name == Config.IComponentData && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS) ||
-                typeSymbol.GetAttributes().Any(a =>
-                    a.AttributeClass?.Name == Config.ECSComponentAttribute &&
-                    a.AttributeClass.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+                typeSymbol.AllInterfaces.Any(i => i.ToDisplayString() == Config.IComponentDataFullName) ||
+                typeSymbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == Config.ECSComponentAttributeFullName);
             if (!isEcsComponent)
+                return null;
+            if (!GeneratorTypeFacts.IsAccessibleAndNonGeneric(typeSymbol))
                 return null;
 
             return new RegistrationInfo

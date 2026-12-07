@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace EntJoy.ECS
 {
@@ -35,6 +36,7 @@ namespace EntJoy.ECS
         public void SetRelationshipTarget<TRel>(Entity source, Entity target) where TRel : struct, IRelationComponent
             => RecordRelationship(OP_SET_RELATIONSHIP_TARGET, SingleRelationTypeId<TRel>(), source, target);
 
+        /// <summary>移除关系：单目标类型移除该列，多目标类型清空全部边（按关系种类改义，调用方需明确意图）。</summary>
         public void RemoveRelationship<TRel>(Entity source) where TRel : struct, IRelationComponent
         {
             var type = ComponentTypeManager.GetComponentType(typeof(TRel));
@@ -48,6 +50,7 @@ namespace EntJoy.ECS
             return type.Id;
         }
 
+        /// <summary>建立关系：单目标类型为覆盖目标（等价 SetRelationshipTarget），多目标类型为追加一条边。</summary>
         public void AddRelationship<TRel>(Entity source, Entity target) where TRel : struct, IRelationComponent
         {
             var type = ComponentTypeManager.GetComponentType(typeof(TRel));
@@ -80,21 +83,21 @@ namespace EntJoy.ECS
 
         internal static void WriteRelationship(byte* command, int opcode, int sortKey, int typeId, Entity source, Entity target)
         {
-            *(int*)command = opcode;
-            *(int*)(command + sizeof(int)) = sortKey;
-            *(int*)(command + sizeof(int) * 2) = typeId;
-            *(Entity*)(command + FieldSource) = source;
-            *(Entity*)(command + FieldTarget) = target;
+            Unsafe.WriteUnaligned(command, opcode);
+            Unsafe.WriteUnaligned(command + sizeof(int), sortKey);
+            Unsafe.WriteUnaligned(command + sizeof(int) * 2, typeId);
+            Unsafe.WriteUnaligned(command + FieldSource, source);
+            Unsafe.WriteUnaligned(command + FieldTarget, target);
         }
 
         private static void ReplayRelationship(EntityManager manager, byte* command)
         {
-            var source = *(Entity*)(command + FieldSource);
+            var source = Unsafe.ReadUnaligned<Entity>(command + FieldSource);
             if (!manager.IsRelationshipTargetAlive(RelationSlot.From(source))) return;
-            int typeId = *(int*)(command + sizeof(int) * 2);
+            int typeId = Unsafe.ReadUnaligned<int>(command + sizeof(int) * 2);
             var type = ComponentTypeManager.GetComponentType(typeId);
-            var target = *(Entity*)(command + FieldTarget);
-            switch (*(int*)command)
+            var target = Unsafe.ReadUnaligned<Entity>(command + FieldTarget);
+            switch (Unsafe.ReadUnaligned<int>(command))
             {
                 case OP_SET_RELATIONSHIP_TARGET: manager.SetRelationshipTargetRaw(source, target, type); break;
                 case OP_REMOVE_RELATIONSHIP: manager.RemoveRelationshipRaw(source, type); break;

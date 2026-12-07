@@ -17,6 +17,8 @@ jobs:
     uses: ./.github/workflows/jobsystem-ci.yml
     with:
       extended: true
+      # 关系分配基线只覆盖标准规模：百万边档属于 stress 覆盖，需先在本地 -Rebaseline 才可启用。
+      relationship-extended: false
 
   publish:
     needs: release-checks
@@ -42,7 +44,7 @@ jobs:
 
       - name: Stage native artifacts, pack, and run consumer smoke tests
         shell: pwsh
-        run: ./tests/NuGetConsumer/run.ps1
+        run: ./tests/NuGetConsumer/run.ps1 -PackArm64
 
       # GitHub Packages 是镜像源：CI 之外的本地推可能已存在该版本，跳过即可，不阻断主发布。
       - name: Push to GitHub Packages

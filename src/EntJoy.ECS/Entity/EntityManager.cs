@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
@@ -44,22 +44,11 @@ namespace EntJoy.ECS
         private int _recycleCount;
         private int _recycleCapacity;
 
-        private unsafe bool TryPopRecycled(out Entity entity)
-        {
-            if (_recycleCount > 0)
-            {
-                entity = _recycleStack[--_recycleCount];
-                return true;
-            }
-            entity = default;
-            return false;
-        }
-
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private unsafe void PushRecycled(Entity entity)
         {
             // 满容才走扩容：把分配/搬运隔离到不进内联的慢路径，热路径只剩比较加一次写。
-            if (_recycleCount == _recycleCapacity) GrowRecycleStack(_recycleCount + 1);
+            if (_recycleCount == _recycleCapacity) GrowRecycleStack(checked(_recycleCount + 1));
             _recycleStack[_recycleCount++] = entity;
         }
 
@@ -70,41 +59,29 @@ namespace EntJoy.ECS
         {
             // 容量够就直接返回：预留路径（关系删除前一次性预留）不改动已分配块。
             if (needed <= _recycleCapacity) return;
-            int newCapacity = _recycleCapacity > 0 ? _recycleCapacity : 1024;
-            while (newCapacity < needed) newCapacity *= 2;
-            var next = (Entity*)System.Runtime.InteropServices.Marshal.AllocHGlobal(newCapacity * sizeof(Entity));
+            long maxCapacity = Math.Min(int.MaxValue, nint.MaxValue / sizeof(Entity));
+            if (needed > maxCapacity) throw new OverflowException("Entity recycle stack exceeds addressable capacity.");
+            int newCapacity = (int)Math.Min(maxCapacity, Math.Max(needed, (long)_recycleCapacity * 2));
+            long byteCapacity = (long)newCapacity * sizeof(Entity);
+            var next = (Entity*)Marshal.AllocHGlobal((nint)byteCapacity);
             if (_recycleStack != null)
             {
-                Buffer.MemoryCopy(_recycleStack, next, (long)newCapacity * sizeof(Entity), (long)_recycleCount * sizeof(Entity));
-                System.Runtime.InteropServices.Marshal.FreeHGlobal((IntPtr)_recycleStack);
+                Buffer.MemoryCopy(_recycleStack, next, byteCapacity, (long)_recycleCount * sizeof(Entity));
+                Marshal.FreeHGlobal((nint)_recycleStack);
             }
             _recycleStack = next;
             _recycleCapacity = newCapacity;
         }
 
-        /// <summary>实体索引数组（直接索引访问）</summary>
-        private EntityIndexInWorld[] entities;  // 实体索引数组
-
-        /// <summary>
-        /// blittable 实体定位表（索引 = 实体 Id），与 <see cref="entities"/> 在同一点更新：
-        /// 每项记录 chunk 基址 + 该原型的非托管列偏移表 + slot + version，供并行 job 与原生内核跨块随机访问。
-        /// 容量随 <see cref="entities"/> 扩容（见 <see cref="EnsureLocateCapacity"/>）。
-        /// </summary>
-        private unsafe EntityLocateB* _locateB;
-
-        /// <summary><see cref="_locateB"/> 的容量（= entities.Length；0 表示尚未分配）。</summary>
-        private int _locateBCapacity;
+        private EntityLocationTable _entityLocations = new();
 
         /// <summary>下一个 Archetype 编号（<see cref="Archetype.ArchetypeId"/> 的分配源）。</summary>
         private int _nextArchetypeId;
 
-        /// <summary>当前已创建的实体总数</summary>
-        private int entityCount;  // 实体计数器
         /// <summary>
-        /// 语义是已发放的 id 计数（单调递增，`newEntity.Id = entityCount++`），不是存活实体数：
-        /// Destroy 不会让它下降。存活数请看 <see cref="LiveEntityCount"/>。
+        /// 已发放实体 Id 的上界（不含上界本身）。存活数请看 <see cref="LiveEntityCount"/>。
         /// </summary>
-        public int EntityCount => entityCount;
+        public int EntityCount => _idCursor.Limit;
 
         /// <summary>当前存活实体数：按各 Archetype 的实际计数求和（Destroy 后会下降）。</summary>
         internal int LiveEntityCount
@@ -122,6 +99,7 @@ namespace EntJoy.ECS
         }
         private int structuralVersion;
         public int StructuralVersion => structuralVersion;
+        internal ChunkJobScheduler.WorldScheduleCaches? ScheduleCaches;
         private readonly QueryBorrowVersion _structuralQueryVersion = new();
         private readonly QueryBorrowVersion _relationshipQueryVersion = new();
 
@@ -149,13 +127,25 @@ namespace EntJoy.ECS
 
         private bool _disposed;
         private readonly object _activeJobLock = new();
-        private readonly List<JobHandle> _activeJobs = new();
-        private readonly List<JobHandle> _completedJobs = new();
+        private sealed class TrackedJob
+        {
+            internal readonly JobHandle Source;
+            internal readonly JobHandle Handle;
+
+            internal TrackedJob(JobHandle source, JobHandle handle)
+            {
+                Source = source;
+                Handle = handle;
+            }
+        }
+
+        private readonly List<TrackedJob> _activeJobs = new();
         // archetype 归属未知的 Job（无法证明它不触碰目标 archetype）， 结构性变更必须保守等待。
         // 现实来源：native entity-batch（IJobEntity/IJobChunk 的 raw 路径）注册时不带 archetypes。
-        private readonly List<JobHandle> _unscopedJobs = new();
-        private readonly Dictionary<int, List<JobHandle>> _archetypeJobs = new(); // Per-Archetype Job Tracking
-        private readonly Dictionary<JobHandle, ComponentType[]> _jobWrittenComponents = new(); // Job → written components
+        private readonly List<TrackedJob> _unscopedJobs = new();
+        private readonly Dictionary<int, List<TrackedJob>> _archetypeJobs = new(); // Per-Archetype Job Tracking
+        private readonly Dictionary<TrackedJob, ComponentType[]> _jobWrittenComponents = new(); // Job → written components
+        private readonly Dictionary<JobHandle, TrackedJob> _trackedJobsBySource = new();
         private readonly object _structuralLock = new();  // 结构变更互斥（Monitor 可重入，回调内嵌套也安全）
         private readonly object _structuralOperationLock = new();
         // 单线程 World 跳过结构锁：调用方声明不跨线程使用，Observer 重入由调用栈保证。
@@ -166,24 +156,50 @@ namespace EntJoy.ECS
         private QueryIterationSlot[] _queryIterationSlots = Array.Empty<QueryIterationSlot>();
 
         // 显式延迟作用域：非 null 时结构变更写入该队列，由作用域结束统一回放。
-        private DeferredCommandBuffer _deferring;
+        private volatile DeferredCommandBuffer _deferring;
+        private volatile int _deferringOwnerThreadId;
         private int _deferDepth;
-
-        internal DeferredCommandBuffer Deferring => _deferring;
 
         internal void EnterDeferred(DeferredCommandBuffer buffer)
         {
-            _deferring = buffer;
-            _deferDepth++;
+            lock (_structuralOperationLock)
+            {
+                int owner = Environment.CurrentManagedThreadId;
+                if (_deferDepth > 0)
+                {
+                    if (_deferringOwnerThreadId != owner)
+                        throw new InvalidOperationException("Deferred scopes must be entered and exited on the same thread.");
+                    if (!ReferenceEquals(_deferring, buffer))
+                        throw new InvalidOperationException("A deferred scope is already active with a different command buffer.");
+                }
+                else
+                {
+                    _deferringOwnerThreadId = owner;
+                    _deferring = buffer;
+                }
+                _deferDepth++;
+            }
         }
 
         internal bool ExitDeferred()
         {
-            if (_deferDepth == 0) return false;
-            if (--_deferDepth != 0) return false;
-            _deferring = null;
-            return true;
+            lock (_structuralOperationLock)
+            {
+                if (_deferDepth == 0) return false;
+                if (_deferringOwnerThreadId != Environment.CurrentManagedThreadId)
+                    throw new InvalidOperationException("Deferred scopes must be entered and exited on the same thread.");
+                if (--_deferDepth != 0) return false;
+                _deferring = null;
+                _deferringOwnerThreadId = 0;
+                return true;
+            }
         }
+
+        private DeferredCommandBuffer? CurrentDeferredBuffer()
+            => !NativeJobScheduler.IsExecutingJob
+                && _deferringOwnerThreadId == Environment.CurrentManagedThreadId
+                ? _deferring
+                : null;
 
         [EditorBrowsable(EditorBrowsableState.Never)]
         public QueryIterationLease EnterQueryIteration()
@@ -211,8 +227,19 @@ namespace EntJoy.ECS
             }
         }
 
-        internal StructuralMutationScope BeginStructuralMutation()
+        internal StructuralMutationScope BeginStructuralMutation() => BeginStructuralMutation(allowDeferred: false);
+
+        private StructuralMutationScope BeginStructuralMutation(bool allowDeferred)
         {
+            // 作业执行体内不得做结构变更。这一步必须先于结构锁：主线程可能正持锁等待该作业，
+            // 作业再去抢同一把锁就会互等；在锁外判定才能把死锁变成可诊断的异常。
+            EnsureNoJobExecuting();
+            // 延迟作用域只排队有对应命令的操作；其余操作必须显式拒绝，
+            // 否则"部分排队、部分立即执行"会让回放顺序与书写顺序相反。
+            if (!allowDeferred && CurrentDeferredBuffer() != null)
+                throw new InvalidOperationException(
+                    "This structural change has no deferred command. Inside BeginDeferred only entity destroy and " +
+                    "component add/remove are recorded; run this call outside the scope.");
             if (_threadSafe) System.Threading.Monitor.Enter(_structuralOperationLock);
             try
             {
@@ -368,20 +395,11 @@ namespace EntJoy.ECS
             if (_threadSafe) System.Threading.Monitor.Exit(_structuralLock);
         }
 
-        // Native SendEvent 异步 drain 待处理列表（contextPtr, jobType, world）——记录 world 归属，
-        // 避免多 World 下依赖全局 DefaultWorld 导致事件写错 EventStream 或丢失。
-        internal readonly List<(IntPtr contextPtr, Type jobType, World world)> _pendingNativeEvents = new();
-        // 1 = 队列可能非空：drain 先读它决定要不要取锁；0 = 确定为空。
-        internal int _pendingNativeEventsPresent;
-        internal readonly object _pendingNativeEventsLock = new();
-
         // 系统间依赖跟踪：组件类型 Id → 最后写入它的 Job（帧内跨系统传播，DOTS EntityDependencyManager 语义）。
         // 由 SystemRunner 在每个系统结束后按 [Write] 声明维护；CompleteActiveJobs（全量）后清空。
-        private readonly Dictionary<int, JobHandle> _lastWritePerComponent = new();
-        // 读依赖表（组件 → 最后读 Job，多读系统时组合）。写系统入站时合并它，
-        //   使 [Read(X)] 的 Job 仍在飞时后续 [Write(X)] 必须等 —— 否则两者并发访问 X（撕裂/陈旧读）。
-        //   读系统不合并本表 ， 读读仍然并行。ENTJOY_SYSTEM_READ_WRITE_ORDER=0 时整表不使用。
-        private readonly Dictionary<int, JobHandle> _lastReadPerComponent = new();
+        private readonly Dictionary<int, TrackedJob> _lastWritePerComponent = new();
+        // 每种组件的读作业在写系统入站时统一合并。读系统可以并行。
+        private readonly Dictionary<int, List<TrackedJob>> _lastReadPerComponent = new();
 
         // 关系反向索引（target.Id → sources），Add/Remove/级联删除同步维护
         private RelationIndex _relationIndex = new();
@@ -394,17 +412,11 @@ namespace EntJoy.ECS
             _threadSafe = threadSafe;
             _queryIterationSlots = new QueryIterationSlot[8];
             for (int i = 0; i < _queryIterationSlots.Length; i++) _queryIterationSlots[i] = new QueryIterationSlot();
-            entities = new EntityIndexInWorld[32];  // 初始实体数组
             archetypeMap = new Dictionary<int, Archetype>(); // 初始化原型映射（哈希 -> 原型）
             allArchetypes = new Archetype[8];  // 初始原型数组
             _recycleStack = (Entity*)Marshal.AllocHGlobal(1024 * sizeof(Entity));
             _recycleCapacity = 1024;
-            try
-            {
-                _locateB = NativeLocateStorage.AllocateLocate(entities.Length);
-                _locateBCapacity = entities.Length;
-            }
-            catch { Marshal.FreeHGlobal((nint)_recycleStack); _recycleStack = null; throw; }
+
         }
 
         /// <summary>
@@ -441,6 +453,9 @@ namespace EntJoy.ECS
                 : new ComponentType[types.Length];
             types.CopyTo(canonical);
             Utils.SortByInsert(canonical);
+            for (int i = 1; i < canonical.Length; i++)
+                if (canonical[i].Id == canonical[i - 1].Id)
+                    throw new ArgumentException($"Duplicate component type Id {canonical[i].Id} in archetype key.", nameof(types));
             var archetype = new Archetype(canonical.ToArray()) { Owner = this };
             archetype.ArchetypeId = _nextArchetypeId++;
             if (!archetypeMap.ContainsKey(hash)) archetypeMap[hash] = archetype;
@@ -449,7 +464,7 @@ namespace EntJoy.ECS
             {
                 Array.Resize(ref allArchetypes, allArchetypes.Length * 2);
             }
-            // Todo: 如果有移除archetype的操作,空白的数组需要被填充
+            // 不变量：只在下标 archetypeCount 追加，数组只在整体销毁时清空 ⇒ 不会出现空洞。
             allArchetypes[archetypeCount] = archetype;
             archetypeCount++;
             archetypeSetVersion++;   // 集合身份变化（见 ArchetypeSetVersion）
@@ -467,7 +482,9 @@ namespace EntJoy.ECS
 
         public void Dispose()
         {
-            using var mutation = BeginStructuralMutation();
+            if (_disposed) return;
+            using var mutation = BeginStructuralMutation(allowDeferred: true);
+            var jobFailure = DrainActiveJobs();
             if (_threadSafe) System.Threading.Monitor.Enter(_structuralLock);
             try
             {
@@ -475,18 +492,25 @@ namespace EntJoy.ECS
                     throw new InvalidOperationException("EntityManager cannot be disposed while a query is being enumerated.");
                 DisposeCore();
             }
+            catch (Exception error) when (jobFailure != null && _disposed)
+            {
+                throw new AggregateException(jobFailure.SourceException, error);
+            }
             finally
             {
                 if (_threadSafe) System.Threading.Monitor.Exit(_structuralLock);
             }
+            jobFailure?.Throw();
         }
 
         private void DisposeCore()
         {
             if (_disposed) return;
 
-            CompleteActiveJobs();
             _disposed = true;
+            _deferring = null;
+            _deferringOwnerThreadId = 0;
+            _deferDepth = 0;
             lock (QueryCacheLock) QueryCache.Clear();
             _structuralQueryVersion.Dispose();
             _relationshipQueryVersion.Dispose();
@@ -496,19 +520,22 @@ namespace EntJoy.ECS
             ClearRecycled();
             FreeRecycleStack();
             _lastChunkPerSharedValue.Clear();
+            Array.Clear(_managedSharedValues, 0, _managedSharedValueCount);
+            _managedSharedValueCount = 1;
+            _managedLookup.Clear();
+            _relationListStore.Clear();
+            _relationIndex.Clear();
             ChunkJobScheduler.ClearRawChunkScheduleCaches(this);
             _observers?.Clear();
             _observerCount = 0;
-            // 上面已 CompleteActiveJobs()，无在飞 Job，记账表可整体清空，避免残留条目跨 World 存活。
             ClearJobTrackingNoLock();
-            entities = Array.Empty<EntityIndexInWorld>();
-            NativeLocateStorage.Free(_locateB);
-            _locateB = null;
-            _locateBCapacity = 0;
+            _entityLocations.Dispose();
             allArchetypes = Array.Empty<Archetype>();
             archetypeCount = 0;
             archetypeSetVersion++;
-            entityCount = 0;
+            _idCursor = default;
+            _snapshotIdGaps = Array.Empty<EntityIdGap>();
+            _priorEntityVersions = null;
             if (disposeErrors != null) throw new AggregateException("EntityManager disposal failed.", disposeErrors);
         }
 
@@ -541,6 +568,8 @@ namespace EntJoy.ECS
                 ThrowDisposed();
         }
 
+        internal bool IsDisposed => _disposed;
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowDisposed() => throw new ObjectDisposedException(nameof(EntityManager));
 
@@ -569,7 +598,15 @@ namespace EntJoy.ECS
                 for (int i = 0; i < archetypeCount; i++)
                     allArchetypes[i]?.ClearAllChangedBitMasks();
             }
+            // 位清零后进入新世代：之后的写入世代一定大于任何清位前的快照值。
+            unchecked { _changeVersion++; }
         }
+
+        /// <summary>当前变更世代；由 <see cref="ClearAllChangedBitMasks"/> 推进。</summary>
+        public ulong ChangeVersion => _changeVersion;
+
+        // 0 表示"从未变更"哨兵；从 1 起算，ClearAllChangedBitMasks 推进。
+        private ulong _changeVersion = 1;
 
     }
 }

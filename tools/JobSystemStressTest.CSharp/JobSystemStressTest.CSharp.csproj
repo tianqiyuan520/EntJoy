@@ -10,11 +10,22 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\EntJoy.Jobs\EntJoy.Jobs.csproj" />
   </ItemGroup>
+  <!--
+    NativeDll.dll 取自 CMake 产物目录，路径统一由 EntJoyNativeDllDir 决定：
+    相对路径按仓库根解析，缺省值是文档里写明的构建目录；缺失时直接失败，避免静默不拷贝。
+  -->
+  <PropertyGroup>
+    <_EntJoyRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..'))</_EntJoyRepoRoot>
+    <_EntJoyNativeDllBase Condition="'$(EntJoyNativeDllDir)' != ''">$(EntJoyNativeDllDir)</_EntJoyNativeDllBase>
+    <_EntJoyNativeDllBase Condition="'$(_EntJoyNativeDllBase)' == ''">artifacts/native/cmake-build/Release</_EntJoyNativeDllBase>
+    <_EntJoyNativeDllFinal Condition="!$([System.IO.Path]::IsPathRooted('$(_EntJoyNativeDllBase)'))">$([System.IO.Path]::GetFullPath('$(_EntJoyRepoRoot)/$(_EntJoyNativeDllBase)'))</_EntJoyNativeDllFinal>
+    <_EntJoyNativeDllFinal Condition="'$(_EntJoyNativeDllFinal)' == ''">$(_EntJoyNativeDllBase)</_EntJoyNativeDllFinal>
+  </PropertyGroup>
   <ItemGroup>
-    <!-- 保底：确保 NativeDll.dll 在输出目录 -->
-    <None Include="..\..\src\NativeDll\x64\Release\NativeDll.dll"
-          Link="NativeDll.dll"
-          CopyToOutputDirectory="PreserveNewest"
-          Condition="Exists('..\..\src\NativeDll\x64\Release\NativeDll.dll')" />
+    <None Include="$(_EntJoyNativeDllFinal)\NativeDll.dll" Link="NativeDll.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Target Name="EnsureNativeDllForStressTest" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(_EntJoyNativeDllFinal)\NativeDll.dll')"
+           Text="NativeDll.dll 不存在：$(_EntJoyNativeDllFinal)\NativeDll.dll。先执行 cmake -S tools/NativeDllCore -B artifacts/native/cmake-build -A x64 然后 cmake --build artifacts/native/cmake-build --config Release，或用 -p:EntJoyNativeDllDir=&lt;目录&gt; 指定（相对路径按仓库根解析）。" />
+  </Target>
 </Project>

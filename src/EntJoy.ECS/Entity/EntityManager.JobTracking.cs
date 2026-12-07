@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -18,36 +18,36 @@ namespace EntJoy.ECS
         /// <summary>记账是否已确定全空。</summary>
         internal bool JobTrackingIsIdle => Volatile.Read(ref _jobTrackingDirty) == 0;
 
-        internal void CompleteActiveJobs()
+        internal void CompleteActiveJobs() => DrainActiveJobs()?.Throw();
+
+        internal ExceptionDispatchInfo? DrainActiveJobs()
         {
             EnsureStructuralChangeAllowed();
-            // 无在册 job、无原生事件时，下面的锁与三趟清理都是空操作；与 CompleteEntityJobs 走同一条短路。
-            if (JobBookkeepingIdle()) return;
             EnsureNoJobExecuting();
-
-            JobHandle[] jobs;
-            lock (_activeJobLock)
+            if (JobTrackingIsIdle) return null;
+            List<ExceptionDispatchInfo>? failures = null;
+            lock (_completionGate)
             {
-                if (_activeJobs.Count == 0)
+                // A tracked job can register another job before retiring.
+                while (!JobTrackingIsIdle)
                 {
-                    ClearJobTrackingNoLock();
-                    ReleaseLastWritersAndClear();
-                    DrainPendingNativeEvents();
-                    return;
+                    TrackedJob[] jobs;
+                    lock (_activeJobLock)
+                    {
+                        if (_activeJobs.Count == 0)
+                        {
+                            RefreshJobTrackingDirty();
+                            break;
+                        }
+                        jobs = _activeJobs.ToArray();
+                    }
+                    DrainTrackedJobs(jobs, ref failures);
                 }
-                jobs = _activeJobs.ToArray();
-                _activeJobs.Clear();
-                // 下面会 Complete 全部 Job，记账表随之整体失效。
-                ClearJobTrackingNoLock();
             }
-
-            CompleteAll(jobs);
-
-            // Complete 消费过的依赖句柄已 detach，Release 是空操作；未完成的留给句柄自身回收。
-            ReleaseLastWritersAndClear();
-            // 顺序要求：Job 全部完成后才能 drain 事件 buffer，否则 worker 仍在写时主线程已释放。
-            DrainPendingNativeEvents();
+            return CaptureJobFailures(failures);
         }
+
+        private readonly object _completionGate = new();
 
         // 结构变更禁止发生在组件拷贝钩子、组件析构、观察者回调内部：前两者会破坏正在复制的数据，
         // 后者持有指向块内组件列的指针。需要时改用 DeferredCommandBuffer。
@@ -69,114 +69,135 @@ namespace EntJoy.ECS
                     "Structural changes are not allowed while a scheduled job is executing. Complete the job before modifying entities or components.");
         }
 
-        // 一个 Job 抛异常也必须完成其余 Job：它们已从记账表移除，仍在后台写内存。
-        private static void CompleteAll(JobHandle[] jobs)
+        // 作业完成前保持登记，使同时等待同一原型的结构变更也能看到它们。
+        private void DrainTrackedJobs(TrackedJob[] jobs, ref List<ExceptionDispatchInfo>? failures)
         {
-            ExceptionDispatchInfo? pending = null;
             for (int i = 0; i < jobs.Length; i++)
             {
+                var tracked = jobs[i];
                 try
                 {
-                    jobs[i].Complete();
+                    var handle = tracked.Handle;
+                    handle.Complete();
                 }
                 catch (Exception ex)
                 {
-                    pending ??= ExceptionDispatchInfo.Capture(ex);
+                    (failures ??= new List<ExceptionDispatchInfo>()).Add(ExceptionDispatchInfo.Capture(ex));
                 }
             }
-            pending?.Throw();
+            lock (_activeJobLock)
+            {
+                PruneConsumedJobsNoLock();
+                RefreshJobTrackingDirty();
+            }
         }
 
-        /// <summary>drain 本 World 待处理的 Native SendEvent buffers（Job 完成后事件才可读）。</summary>
-        private void DrainPendingNativeEvents()
+        private static ExceptionDispatchInfo? CaptureJobFailures(List<ExceptionDispatchInfo>? failures)
         {
-            // 标志只在持锁入队后置 1、持锁清空时置 0，所以为空时可以不取锁。
-            if (Volatile.Read(ref _pendingNativeEventsPresent) == 0) return;
-
-            List<(IntPtr contextPtr, Type jobType, World world)> pending;
-            lock (_pendingNativeEventsLock)
-            {
-                pending = new List<(IntPtr contextPtr, Type jobType, World world)>(_pendingNativeEvents);
-                _pendingNativeEvents.Clear();
-                Volatile.Write(ref _pendingNativeEventsPresent, 0);
-            }
-
-            Exception first = null;
-            foreach (var (contextPtr, jobType, world) in pending)
-            {
-                try { ChunkJobScheduler.DrainAndFreeEventBuffers(contextPtr, world, jobType); }
-                catch (Exception ex) { first ??= ex; }
-            }
-            if (first != null) throw first;
+            if (failures == null || failures.Count == 0) return null;
+            if (failures.Count == 1) return failures[0];
+            return ExceptionDispatchInfo.Capture(new AggregateException(
+                "One or more tracked jobs failed.",
+                failures.ConvertAll(static failure => failure.SourceException)));
         }
 
-        // 系统间依赖：组件类型 → 最后写/读它的 Job。写表覆盖，读表合并（多个读系统可同时在飞）。
-
-        /// <summary>记录组件类型的最后写入 Job；空句柄表示清除。</summary>
         internal void SetLastWriter(ComponentType componentType, JobHandle handle)
         {
-            if (handle.IsNull)
+            lock (_activeJobLock)
             {
-                _lastWritePerComponent.Remove(componentType.Id);
-                return;
+                PruneConsumedJobsNoLock();
+                if (!TryGetOrAddTrackedJobNoLock(handle, out var tracked))
+                {
+                    _lastWritePerComponent.Remove(componentType.Id);
+                    return;
+                }
+
+                EnsureUnscopedNoLock(tracked);
+                Volatile.Write(ref _jobTrackingDirty, 1);
+                _lastWritePerComponent[componentType.Id] = tracked;
             }
-            if (_lastWritePerComponent.TryGetValue(componentType.Id, out var old) &&
-                old._nativeHandle.Handle != handle._nativeHandle.Handle)
-            {
-                ReleaseCompletedHandle(old);
-            }
-            Volatile.Write(ref _jobTrackingDirty, 1);
-            _lastWritePerComponent[componentType.Id] = handle;
         }
 
-        /// <summary>记录组件类型的读取依赖；空句柄表示本次没有新增读依赖，不影响已有记录。</summary>
         internal void SetLastReader(ComponentType componentType, JobHandle handle)
         {
-            if (handle.IsNull) return;
-            Volatile.Write(ref _jobTrackingDirty, 1);
-
-            if (!_lastReadPerComponent.TryGetValue(componentType.Id, out var old))
+            lock (_activeJobLock)
             {
-                _lastReadPerComponent[componentType.Id] = handle;
-                return;
+                PruneConsumedJobsNoLock();
+                if (!TryGetOrAddTrackedJobNoLock(handle, out var tracked)) return;
+                EnsureUnscopedNoLock(tracked);
+                if (!_lastReadPerComponent.TryGetValue(componentType.Id, out var readers))
+                    _lastReadPerComponent[componentType.Id] = readers = new List<TrackedJob>(1);
+
+                Volatile.Write(ref _jobTrackingDirty, 1);
+                if (!readers.Contains(tracked)) readers.Add(tracked);
             }
-            if (old._nativeHandle.Handle == handle._nativeHandle.Handle) return;
-            // 旧读已完成或句柄已 detach ， 不必再等它。
-            bool oldDone = !old._nativeHandle.IsValid || old._nativeHandle.IsCompletedFast;
-            _lastReadPerComponent[componentType.Id] = oldDone ? handle : JobHandle.CombineDependencies(old, handle);
         }
 
-        internal JobHandle GetLastReader(ComponentType componentType)
-            => _lastReadPerComponent.TryGetValue(componentType.Id, out var handle) ? handle : default;
+        internal void CollectLastReaders(ComponentType componentType, HashSet<JobHandle> dependencies)
+        {
+            lock (_activeJobLock)
+            {
+                if (!_lastReadPerComponent.TryGetValue(componentType.Id, out var readers)) return;
+                foreach (var tracked in readers)
+                    if (!IsReclaimable(tracked)) dependencies.Add(tracked.Handle);
+            }
+        }
 
         internal JobHandle GetLastWriter(ComponentType componentType)
-            => _lastWritePerComponent.TryGetValue(componentType.Id, out var handle) ? handle : default;
+        {
+            lock (_activeJobLock)
+                return _lastWritePerComponent.TryGetValue(componentType.Id, out var tracked) && !IsReclaimable(tracked)
+                    ? tracked.Handle
+                    : default;
+        }
 
-        /// <summary>清除组件类型的读依赖：这次写已经等过所有读。</summary>
         internal void ClearLastReader(ComponentType componentType)
-            => _lastReadPerComponent.Remove(componentType.Id);
-
-        /// <summary>释放依赖表中已完成条目的原生句柄并清表（全量等待后、结构变更前调用）。</summary>
-        private void ReleaseLastWritersAndClear()
         {
-            ReleaseCompletedHandles(_lastWritePerComponent);
-            ReleaseCompletedHandles(_lastReadPerComponent);
+            lock (_activeJobLock)
+                _lastReadPerComponent.Remove(componentType.Id);
         }
 
-        private static void ReleaseCompletedHandles(Dictionary<int, JobHandle> table)
+        // 组合句柄只表示依赖，本身不访问实体。系统自行提交的作业若无原型记录，则参与保守等待。
+        internal void TrackSystemDependency(JobHandle handle, bool isCombination)
         {
-            if (table.Count == 0) return;
-            foreach (var entry in table)
-                ReleaseCompletedHandle(entry.Value);
-            table.Clear();
+            lock (_activeJobLock)
+            {
+                PruneConsumedJobsNoLock();
+                if (!TryGetOrAddTrackedJobNoLock(handle, out var tracked)) return;
+                if (!isCombination)
+                    EnsureUnscopedNoLock(tracked);
+            }
         }
 
-        // 只有已完成的句柄可以当场释放原生引用；待抛 Job 异常时不动，否则异常会随句柄一起丢。
-        private static void ReleaseCompletedHandle(JobHandle handle)
+        private void EnsureUnscopedNoLock(TrackedJob tracked)
         {
-            if (NativeJobCore.HasPendingJobExceptions) return;
-            if (!handle._nativeHandle.IsCompletedFast) return;
-            NativeJobScheduler.Release(handle._nativeHandle);
+            if (!_unscopedJobs.Contains(tracked)) _unscopedJobs.Add(tracked);
+        }
+
+        private void AddActiveJobNoLock(TrackedJob tracked)
+        {
+            Volatile.Write(ref _jobTrackingDirty, 1);
+            _activeJobs.Add(tracked);
+        }
+
+        private bool TryGetOrAddTrackedJobNoLock(JobHandle source, out TrackedJob tracked)
+        {
+            if (_trackedJobsBySource.TryGetValue(source, out tracked))
+                return !IsConsumed(tracked.Handle);
+
+            if (IsConsumed(source)) return false;
+
+            var retained = source.RetainForTracking();
+            if (retained.IsNull)
+            {
+                tracked = null;
+                return false;
+            }
+
+            tracked = new TrackedJob(source, retained);
+            _trackedJobsBySource[source] = tracked;
+            AddActiveJobNoLock(tracked);
+            return true;
         }
 
         /// <summary>
@@ -186,10 +207,10 @@ namespace EntJoy.ECS
         private void CompleteEntityJobs(Entity entity, Archetype? extra = null)
         {
             EnsureStructuralChangeAllowed();
-            // 没有在册 job、没有原生事件时完成作业是空操作：不取锁，避免每次单实体写入都进一次临界区。
+            // 无在册作业时直接返回，避免每次单实体写入都获取锁。
             if (JobBookkeepingIdle()) return;
 
-            if ((uint)entity.Id >= (uint)entities.Length)
+            if (!_entityLocations.Contains(entity.Id))
             {
                 CompleteActiveJobs();
                 return;
@@ -225,8 +246,10 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void MoveSlotWithinChunk(int entityId, int slotInChunk)
         {
-            entities[entityId].SlotInChunk = slotInChunk;
-            if ((uint)entityId < (uint)_locateBCapacity) _locateB[entityId].SlotInChunk = slotInChunk;
+            GetEntityInfoRef(entityId).SlotInChunk = slotInChunk;
+            var location = _entityLocations.GetLocation(entityId);
+            location.SlotInChunk = slotInChunk;
+            _entityLocations.SetLocation(entityId, location);
         }
 
         /// <summary>重算记账是否全空。调用者必须已保证没有在飞 Job。</summary>
@@ -246,45 +269,63 @@ namespace EntJoy.ECS
             _unscopedJobs.Clear();
             _archetypeJobs.Clear();
             _jobWrittenComponents.Clear();
+            _lastWritePerComponent.Clear();
+            _lastReadPerComponent.Clear();
+            _trackedJobsBySource.Clear();
+            _activeJobs.Clear();
             RefreshJobTrackingDirty();
         }
 
-        /// <summary>把已完成句柄从各记账结构剪掉，并决定性释放其原生引用。</summary>
-        private void PruneCompletedJobsNoLock()
+        /// <summary>在句柄被消费后移除记账，保留尚未观察的作业结果。</summary>
+        private void PruneConsumedJobsNoLock()
         {
-            var completed = _completedJobs;
-            completed.Clear();
-
+            int before = _activeJobs.Count;
             for (int i = _activeJobs.Count - 1; i >= 0; i--)
             {
-                if (!_activeJobs[i].IsCompleted) continue;
-                completed.Add(_activeJobs[i]);
+                var tracked = _activeJobs[i];
+                if (!IsReclaimable(tracked)) continue;
+                if (tracked.Source._nativeHandle.IsValid)
+                    NativeHandleStorage.TryReleaseCompleted(tracked.Source._nativeHandle);
+                _jobWrittenComponents.Remove(tracked);
+                _trackedJobsBySource.Remove(tracked.Source);
                 _activeJobs.RemoveAt(i);
             }
-            foreach (var entry in _archetypeJobs)
-                RemoveCompleted(entry.Value);
-            RemoveCompleted(_unscopedJobs);
-
-            if (completed.Count != 0)
-            {
-                for (int i = 0; i < completed.Count; i++)
-                    _jobWrittenComponents.Remove(completed[i]);
-                if (!NativeJobCore.HasPendingJobExceptions)
-                {
-                    for (int i = 0; i < completed.Count; i++)
-                        NativeJobScheduler.Release(completed[i]._nativeHandle);
-                }
-                completed.Clear();
-            }
-
-            RefreshJobTrackingDirty();
+            if (_activeJobs.Count == before) return;
+            foreach (var list in _archetypeJobs.Values)
+                RemoveConsumed(list);
+            RemoveConsumed(_unscopedJobs);
+            RemoveConsumedReadersAndWriters();
         }
 
-        private static void RemoveCompleted(List<JobHandle> list)
+        private static bool IsConsumed(JobHandle handle)
+            => handle._managedHandle.IsExpired && !handle._nativeHandle.IsValid;
+
+        private static bool IsReclaimable(TrackedJob tracked)
+        {
+            if (IsConsumed(tracked.Handle)) return true;
+            return tracked.Handle._nativeHandle.IsValid &&
+                NativeHandleStorage.TryReleaseCompleted(tracked.Handle._nativeHandle);
+        }
+
+        private static void RemoveConsumed(List<TrackedJob> list)
         {
             for (int i = list.Count - 1; i >= 0; i--)
             {
-                if (list[i].IsCompleted) list.RemoveAt(i);
+                if (IsConsumed(list[i].Handle)) list.RemoveAt(i);
+            }
+        }
+
+        private void RemoveConsumedReadersAndWriters()
+        {
+            foreach (var component in _lastWritePerComponent.Keys.ToArray())
+                if (IsConsumed(_lastWritePerComponent[component].Handle))
+                    _lastWritePerComponent.Remove(component);
+
+            foreach (var component in _lastReadPerComponent.Keys.ToArray())
+            {
+                var readers = _lastReadPerComponent[component];
+                RemoveConsumed(readers);
+                if (readers.Count == 0) _lastReadPerComponent.Remove(component);
             }
         }
 
@@ -293,14 +334,14 @@ namespace EntJoy.ECS
         {
             if (!handle._nativeHandle.IsValid && handle._managedHandle.Completion == null) return;
 
+            // 追踪账本拥有独立的 native 槽位。用户释放自己的句柄不能提前移除 World 屏障。
             lock (_activeJobLock)
             {
-                PruneCompletedJobsNoLock();
-                Volatile.Write(ref _jobTrackingDirty, 1);
-                _activeJobs.Add(handle);
+                PruneConsumedJobsNoLock();
+                if (!TryGetOrAddTrackedJobNoLock(handle, out var tracked)) return;
 
                 if (writtenComponents != null && writtenComponents.Length > 0)
-                    _jobWrittenComponents[handle] = writtenComponents;
+                    _jobWrittenComponents[tracked] = writtenComponents;
 
                 if (matchingArchetypes != null && matchingArchetypes.Length > 0)
                 {
@@ -309,16 +350,16 @@ namespace EntJoy.ECS
                         int id = matchingArchetypes[i].GetHashCode();
                         if (!_archetypeJobs.TryGetValue(id, out var list))
                         {
-                            list = new List<JobHandle>();
+                            list = new List<TrackedJob>();
                             _archetypeJobs[id] = list;
                         }
-                        list.Add(handle);
+                        if (!list.Contains(tracked)) list.Add(tracked);
                     }
                 }
                 else
                 {
                     // 归属未知 ， 选择性等待看不见它，只能由保守等待兜底。
-                    _unscopedJobs.Add(handle);
+                    if (!_unscopedJobs.Contains(tracked)) _unscopedJobs.Add(tracked);
                 }
             }
         }
@@ -331,21 +372,21 @@ namespace EntJoy.ECS
         {
             EnsureNoJobExecuting();
 
-            JobHandle[]? jobs;
+            TrackedJob[] jobs;
             lock (_activeJobLock)
             {
                 if (_activeJobs.Count == 0) return;
 
-                var affected = new HashSet<JobHandle>();
+                var affected = new HashSet<TrackedJob>();
                 for (int i = 0; i < affectedArchetypes.Length; i++)
                 {
                     if (!_archetypeJobs.TryGetValue(affectedArchetypes[i].GetHashCode(), out var list)) continue;
                     for (int j = 0; j < list.Count; j++)
                     {
-                        var handle = list[j];
+                        var tracked = list[j];
                         if (affectedComponentTypes != null && affectedComponentTypes.Length > 0 &&
-                            !WritesAny(handle, affectedComponentTypes)) continue;
-                        affected.Add(handle);
+                            !WritesAny(tracked, affectedComponentTypes)) continue;
+                        affected.Add(tracked);
                     }
                 }
 
@@ -356,18 +397,15 @@ namespace EntJoy.ECS
                 jobs = affected.ToArray();
             }
 
-            CompleteAll(jobs);
-
-            lock (_activeJobLock)
-            {
-                PruneCompletedJobsNoLock();
-            }
+            List<ExceptionDispatchInfo>? failures = null;
+            DrainTrackedJobs(jobs, ref failures);
+            CaptureJobFailures(failures)?.Throw();
         }
 
         // 没有写入组件信息的 Job 视为写入一切。
-        private bool WritesAny(JobHandle handle, ComponentType[] componentTypes)
+        private bool WritesAny(TrackedJob tracked, ComponentType[] componentTypes)
         {
-            if (!_jobWrittenComponents.TryGetValue(handle, out var written)) return true;
+            if (!_jobWrittenComponents.TryGetValue(tracked, out var written)) return true;
             for (int w = 0; w < written.Length; w++)
             {
                 for (int a = 0; a < componentTypes.Length; a++)

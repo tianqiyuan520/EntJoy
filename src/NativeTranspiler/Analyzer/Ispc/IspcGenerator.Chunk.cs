@@ -4,11 +4,13 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
 using NativeTranspiler.Analyzer.Common;
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
 
 namespace NativeTranspiler.Analyzer.Common
 {
@@ -23,9 +25,7 @@ namespace NativeTranspiler.Analyzer.Common
             var ispcImplBase = ispcBase;
             var ispcImplName = ispcImplBase + "_impl";
             var adapterFuncName = CppJobGenerator.GetEntityBatchAdapterFunctionName(jobStruct);
-            var adapterGetterName = CppJobGenerator.GetEntityBatchAdapterPtrGetterName(jobStruct);
-            var fields = jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic).ToList();
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
 
             sb.AppendLine("#include \"NativeMath.h\"");
             sb.AppendLine("#include \"NativeContainers.h\"");
@@ -33,15 +33,10 @@ namespace NativeTranspiler.Analyzer.Common
             sb.AppendLine($"#include \"{ispcHeaderBase}_ispc.h\"");
             sb.AppendLine("#include \"NativeGeneratedSupport.h\"");
             sb.AppendLine();
-            GenerateResizeCallbacks(sb, fields.Select(f => (f.Type, f.Name)));
             sb.AppendLine();
             sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {adapterFuncName}(void* context, const EntityBatchData* __batches, int __batch_start, int __batch_count)");
             sb.AppendLine("{");
-            sb.AppendLine("    auto* __header = (__EntJoyChunkContextHeader*)context;");
-            sb.AppendLine("    int __headerSize = (int)sizeof(__EntJoyChunkContextHeader);");
-            sb.AppendLine("    int __typesDataSize = __header->allEnabledCount * (int)sizeof(int);");
-            sb.AppendLine("    int __requiredTypesDataSize = __header->requiredComponentTypeIdCount * (int)sizeof(int);");
-            sb.AppendLine("    char* __jobContext = (char*)context + __headerSize + __typesDataSize + __requiredTypesDataSize;");
+            CppJobGenerator.AppendChunkContextPrologue(sb);
             sb.AppendLine();
 
             var fieldArgs = new List<string>();
@@ -52,9 +47,9 @@ namespace NativeTranspiler.Analyzer.Common
                 string address = CppIntegerSemantics.CastOperand(
                     CppIntegerSemantics.JobAddress("__jobContext", slot.Offset));
                 if (IsVectorType(cppType) || cppType.Contains("::") || IsUserStructType(slot.Field.Type))
-                    sb.AppendLine($"    auto* {slot.Field.Name}_ptr = reinterpret_cast<ispc::{ispcType}*>(({cppType}*){address});");
+                    AppendAt(sb, 1, $"auto* {slot.Field.Name}_ptr = reinterpret_cast<ispc::{ispcType}*>(({cppType}*){address});");
                 else
-                    sb.AppendLine($"    auto* {slot.Field.Name}_ptr = ({cppType}*){address};");
+                    AppendAt(sb, 1, $"auto* {slot.Field.Name}_ptr = ({cppType}*){address};");
                 fieldArgs.Add($"{slot.Field.Name}_ptr");
             }
 
@@ -62,10 +57,10 @@ namespace NativeTranspiler.Analyzer.Common
             // Both MT and non-MT use this path. ISPC MT is scheduled with
             // so the parallelization is entirely in the tile scheduler.
             {
-                sb.AppendLine("    const int __batch_end = __batch_start + __batch_count;");
-                sb.AppendLine("    for (int __batch_index = __batch_start; __batch_index < __batch_end; ++__batch_index)");
-                sb.AppendLine("    {");
-                sb.AppendLine("        const EntityBatchData* __batchData = &__batches[__batch_index];");
+                AppendAt(sb, 1, "const int __batch_end = __batch_start + __batch_count;");
+                AppendAt(sb, 1, "for (int __batch_index = __batch_start; __batch_index < __batch_end; ++__batch_index)");
+                AppendAt(sb, 1, "{");
+                AppendAt(sb, 2, "const EntityBatchData* __batchData = &__batches[__batch_index];");
 
                 var callArgs = new List<string>();
                 for (int i = 0; i < executeMethod.Parameters.Length; i++)
@@ -73,21 +68,16 @@ namespace NativeTranspiler.Analyzer.Common
                     var parameter = executeMethod.Parameters[i];
                     var cppType = NativeTranspiler.MapCSharpTypeToCpp(parameter.Type);
                     var ispcType = IspcTypeMapper.FromCpp(cppType);
-                    sb.AppendLine($"        auto* {parameter.Name}_ptr = reinterpret_cast<ispc::{ispcType}*>(__batchData->componentArrays[{i}]);");
-                    sb.AppendLine($"        (void)((intptr_t){parameter.Name}_ptr % 64 == 0);");
+                    AppendAt(sb, 2, $"auto* {parameter.Name}_ptr = reinterpret_cast<ispc::{ispcType}*>(__batchData->componentArrays[{i}]);");
                     callArgs.Add($"{parameter.Name}_ptr");
                 }
                 callArgs.Add("__batchData->entityCount");
                 callArgs.AddRange(fieldArgs);
-                sb.AppendLine($"        ispc::{ispcImplName}({string.Join(", ", callArgs)});");
-                sb.AppendLine("    }");
+                AppendAt(sb, 2, $"ispc::{ispcImplName}({string.Join(", ", callArgs)});");
+                AppendAt(sb, 1, "}");
             }
             sb.AppendLine("}");
             sb.AppendLine();
-            sb.AppendLine($"GENERATED_API void* CALLINGCONVENTION {adapterGetterName}()");
-            sb.AppendLine("{");
-            sb.AppendLine($"    return (void*){adapterFuncName};");
-            sb.AppendLine("}");
             return sb.ToString();
         }
 
@@ -98,9 +88,7 @@ namespace NativeTranspiler.Analyzer.Common
             string ispcImplName = ispcBase + "_impl";
             string ispcHeaderBase = ispcBase;
             var adapterFuncName = CppJobGenerator.GetAdapterFunctionName(jobStruct);
-            var adapterGetterName = CppJobGenerator.GetAdapterPtrGetterName(jobStruct);
             var rangeAdapterFuncName = CppJobGenerator.GetRangeAdapterFunctionName(jobStruct);
-            var rangeAdapterGetterName = CppJobGenerator.GetRangeAdapterPtrGetterName(jobStruct);
             // IJobEntity + ISPC: 用 Execute 参数的组件类型构建 component array 列表
             // IJobChunk: 用 ChunkNativeArray locals
             List<(INamedTypeSymbol type, string name)> chunkArrays;
@@ -108,7 +96,7 @@ namespace NativeTranspiler.Analyzer.Common
             if (CppJobGenerator.IsEntityJob(jobStruct))
             {
                 chunkArrays = new List<(INamedTypeSymbol type, string name)>();
-                var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().FirstOrDefault(m => m.Name == Config.Execute);
+                var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
                 if (executeMethod != null)
                 {
                     foreach (var param in executeMethod.Parameters)
@@ -127,7 +115,9 @@ namespace NativeTranspiler.Analyzer.Common
             {
                 chunkArrays = CollectChunkNativeArrayLocals(jobStruct, compilation);
             }
-            var fields = jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic).ToList();
+            var writableColumns = new HashSet<int>();
+            var requiredTypes = CppJobGenerator.CollectChunkNativeArrayTypes(jobStruct, compilation, writableColumns);
+            var fields = JobFacts.InstanceFields(jobStruct).ToList();
 
             sb.AppendLine("#include \"NativeMath.h\"");
             sb.AppendLine("#include \"NativeContainers.h\"");
@@ -136,31 +126,19 @@ namespace NativeTranspiler.Analyzer.Common
             sb.AppendLine($"#include \"{ispcHeaderBase}_ispc.h\"");
             sb.AppendLine("#include \"NativeGeneratedSupport.h\"");
             sb.AppendLine();
-            GenerateResizeCallbacks(sb, fields.Select(f => (f.Type, f.Name)));
             sb.AppendLine();
             sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {adapterFuncName}(void* context, const ChunkJobData* __chunkData)");
             sb.AppendLine("{");
-            sb.AppendLine("    EntityMatchMask __queryMask(__chunkData->filter, __chunkData->entityCount);");
-            sb.AppendLine("    if (!__queryMask.HasMatches()) return;");
-            sb.AppendLine("    auto* __header = (__EntJoyChunkContextHeader*)context;");
-            sb.AppendLine("    int __headerSize = (int)sizeof(__EntJoyChunkContextHeader);");
-            sb.AppendLine("    int __typesDataSize = __header->allEnabledCount * (int)sizeof(int);");
-            sb.AppendLine("    int __requiredTypesDataSize = __header->requiredComponentTypeIdCount * (int)sizeof(int);");
-            sb.AppendLine("    char* __jobContext = (char*)context + __headerSize + __typesDataSize + __requiredTypesDataSize;");
-            sb.AppendLine("    const int* __requiredComponentTypeIds = (const int*)__header->requiredComponentTypeIds;");
-            // IJobEntity：轻量 ChunkData 路径（转换 ChunkJobData → ChunkData）
+            AppendAt(sb, 1, "EntityMatchMask __queryMask(__chunkData->filter, __chunkData->entityCount);");
+            AppendAt(sb, 1, "if (!__queryMask.HasMatches()) return;");
+            CppJobGenerator.AppendChunkContextPrologue(sb);
+            AppendAt(sb, 1, "const int* __requiredComponentTypeIds = (const int*)__header->requiredComponentTypeIds;");
+            // IJobEntity：轻量 ChunkData 视图（窄化规则与 Cpp 后端共用 __EntJoyMakeChunkLite）
             if (CppJobGenerator.IsEntityJob(jobStruct))
             {
-                sb.AppendLine("    ChunkData __chunkDataLite{};");
-                sb.AppendLine("    __chunkDataLite.filter = __chunkData->filter;");
-                sb.AppendLine("    __chunkDataLite.componentArrays = __chunkData->requiredComponentArrays;");
-                sb.AppendLine("    __chunkDataLite.entityCount = __chunkData->entityCount;");
-                sb.AppendLine("    __chunkDataLite.requiredComponentCount = __chunkData->requiredComponentCount;");
-                sb.AppendLine("    __chunkDataLite.enableBitMaps = __chunkData->requiredEnableBitMaps != nullptr ? __chunkData->requiredEnableBitMaps : __chunkData->enableBitMaps;   // 逐组件 enable 位图");
-                sb.AppendLine("    __chunkDataLite.enableBitmapCount = __chunkData->requiredEnableBitMaps != nullptr ? __chunkData->requiredComponentCount : __chunkData->componentCount;");
-                if (entityParamNames.Count > 0)
-                    sb.AppendLine("    __chunkDataLite.entityArray = __chunkData->entityArray;");
+                AppendAt(sb, 1, "ChunkData __chunkDataLite = __EntJoyMakeChunkLite(*__chunkData);");
             }
+            CppJobGenerator.AppendColumnChangeMarks(sb, writableColumns, 1);
             sb.AppendLine();
 
             var callArgs = new List<string>();
@@ -168,10 +146,12 @@ namespace NativeTranspiler.Analyzer.Common
             {
                 var (type, name) = chunkArrays[i];
                 var ispcType = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(type));
+                int columnIndex = CppJobGenerator.FindChunkRequiredTypeIndex(requiredTypes, type);
+                if (columnIndex < 0)
+                    throw new InvalidOperationException($"ISPC chunk component type {type.ToDisplayString()} was not collected.");
                 sb.AppendLine(CppJobGenerator.IsEntityJob(jobStruct)
-                    ? $"    auto* {name}_ptr = reinterpret_cast<ispc::{ispcType}*>(__chunkDataLite.componentArrays[{i}]);"
-                    : $"    auto* {name}_ptr = reinterpret_cast<ispc::{ispcType}*>(__chunkData->requiredComponentArrays[{i}]);");
-                sb.AppendLine($"    (void)((intptr_t){name}_ptr % 64 == 0);");
+                    ? $"    auto* {name}_ptr = reinterpret_cast<ispc::{ispcType}*>(__chunkDataLite.componentArrays[{columnIndex}]);"
+                    : $"    auto* {name}_ptr = reinterpret_cast<ispc::{ispcType}*>(__chunkData->requiredComponentArrays[{columnIndex}]);");
                 callArgs.Add($"{name}_ptr");
             }
 
@@ -180,34 +160,30 @@ namespace NativeTranspiler.Analyzer.Common
                 sb.AppendLine();
             }
 
-            int currentOffset = 0;
+            // 与 C++ 入口共用同一份镜像结构体：偏移由编译器排布，读取只做成员访问。
+            string ctxType = "__Ctx_" + SymbolHelper.Sanitize(jobStruct.Name);
+            CppJobGenerator.AppendContextStruct(ctxType, CppJobGenerator.BuildFieldLayout(jobStruct), sb);
+            AppendAt(sb, 1, $"auto* __ctx = reinterpret_cast<{ctxType}*>(__jobContext);");
+
             foreach (var field in fields)
             {
-                int offset = CppJobGenerator.CalculateFieldOffset(field, ref currentOffset);
                 if (NativeTranspiler.IsEntJoyNativeContainerType(field.Type))
                 {
                     if (NativeTranspiler.IsEntJoyContainerNamed(field.Type, Config.NativeList))
                     {
-                        var elemType = NativeTranspiler.GetContainerElementType(field.Type);
-                        var cppElem = NativeTranspiler.MapCSharpTypeToCpp(elemType);
-                        var ispcElem = IspcTypeMapper.FromCpp(cppElem);
-                        sb.AppendLine($"    auto* {field.Name}_listData = *(EntJoy::Collections::UnsafeList<{cppElem}>**)(__jobContext + {offset});");
-                        sb.AppendLine($"    ispc::UnsafeList_Context_{ispcElem} {field.Name}_ctx;");
-                        sb.AppendLine($"    {field.Name}_ctx._data = {field.Name}_listData->Ptr;");
-                        sb.AppendLine($"    {field.Name}_ctx._length = {field.Name}_listData->Length;");
-                        sb.AppendLine($"    {field.Name}_ctx._capacity = {field.Name}_listData->Capacity;");
-                        sb.AppendLine($"    {field.Name}_ctx._allocator = static_cast<int>({field.Name}_listData->Allocator);");
-                        sb.AppendLine($"    {field.Name}_ctx.ResizeFunc = UnsafeList_Resize_{ispcElem}_callback;");
+                        AppendCppListView(sb, field.Name, $"__ctx->{field.Name}");
                         callArgs.Add($"&{field.Name}_ctx");
                     }
                     else
                     {
                         var elemType = NativeTranspiler.GetContainerElementType(field.Type);
                         var cppElem = NativeTranspiler.MapCSharpTypeToCpp(elemType);
-                        var ispcElem = IspcTypeMapper.FromCpp(cppElem);
                         string qualifier = NativeTranspiler.IsReadOnlyNativeArray(field.Type) ? "const " : "";
-                        sb.AppendLine($"    auto* {field.Name}_ptr = reinterpret_cast<{qualifier}ispc::{ispcElem}*>(*({qualifier}{cppElem}**)(__jobContext + {offset}));");
-                        sb.AppendLine($"    int {field.Name}_length = *(int*)(__jobContext + {offset + 8});");
+                        string pointerType = IsVectorType(cppElem) || IsUserStructType(elemType)
+                            ? $"ispc::{IspcTypeMapper.FromCpp(cppElem)}*"
+                            : $"{cppElem}*";
+                        AppendAt(sb, 1, $"auto* {field.Name}_ptr = reinterpret_cast<{qualifier}{pointerType}>(__ctx->{field.Name});");
+                        AppendAt(sb, 1, $"int {field.Name}_length = __ctx->{field.Name}_length;");
                         callArgs.Add($"{field.Name}_ptr");
                         callArgs.Add($"{field.Name}_length");
                     }
@@ -216,7 +192,10 @@ namespace NativeTranspiler.Analyzer.Common
                 {
                     var cppType = NativeTranspiler.MapCSharpTypeToCpp(ptrType.PointedAtType);
                     var ispcType = IspcTypeMapper.FromCpp(cppType);
-                    sb.AppendLine($"    auto* {field.Name}_ptr = reinterpret_cast<ispc::{ispcType}*>(*({cppType}**)(__jobContext + {offset}));");
+                    if (IsVectorType(cppType) || IsUserStructType(ptrType.PointedAtType))
+                        AppendAt(sb, 1, $"auto* {field.Name}_ptr = reinterpret_cast<ispc::{ispcType}*>(__ctx->{field.Name});");
+                    else
+                        AppendAt(sb, 1, $"auto* {field.Name}_ptr = __ctx->{field.Name};");
                     callArgs.Add($"{field.Name}_ptr");
                 }
                 else
@@ -225,11 +204,11 @@ namespace NativeTranspiler.Analyzer.Common
                     var ispcType = IspcTypeMapper.FromCpp(cppType);
                     if (IsVectorType(cppType) || cppType.Contains("::") || IsUserStructType(field.Type))
                     {
-                        sb.AppendLine($"    auto* {field.Name}_ptr = reinterpret_cast<ispc::{ispcType}*>(({cppType}*)(__jobContext + {offset}));");
+                        AppendAt(sb, 1, $"auto* {field.Name}_ptr = reinterpret_cast<ispc::{ispcType}*>(&__ctx->{field.Name});");
                     }
                     else
                     {
-                        sb.AppendLine($"    auto* {field.Name}_ptr = ({cppType}*)(__jobContext + {offset});");
+                        AppendAt(sb, 1, $"auto* {field.Name}_ptr = &__ctx->{field.Name};");
                     }
                     callArgs.Add($"{field.Name}_ptr");
                 }
@@ -252,120 +231,23 @@ namespace NativeTranspiler.Analyzer.Common
                 callArgs.Add("(void*)__header->eventBufferHeaders");
                 callArgs.Add("__header->eventBufferCount");
             }
-            sb.AppendLine($"    ispc::{ispcImplName}({string.Join(", ", callArgs)});");
+            AppendAt(sb, 1, $"ispc::{ispcImplName}({string.Join(", ", callArgs)});");
 
-            foreach (var field in fields)
-            {
-                if (!NativeTranspiler.IsEntJoyNativeContainerType(field.Type) || field.Type.Name != Config.NativeList)
-                {
-                    continue;
-                }
-
-                var elemType = NativeTranspiler.GetContainerElementType(field.Type);
-                var cppElem = NativeTranspiler.MapCSharpTypeToCpp(elemType);
-                sb.AppendLine($"    {field.Name}_listData->Length = {field.Name}_ctx._length;");
-                sb.AppendLine($"    {field.Name}_listData->Capacity = {field.Name}_ctx._capacity;");
-                sb.AppendLine($"    {field.Name}_listData->Ptr = static_cast<{cppElem}*>({field.Name}_ctx._data);");
-                sb.AppendLine($"    {field.Name}_listData->Allocator = static_cast<EntJoy::Collections::Allocator>({field.Name}_ctx._allocator);");
-            }
-
-            sb.AppendLine("}");
-            sb.AppendLine();
-            sb.AppendLine($"GENERATED_API void* CALLINGCONVENTION {adapterGetterName}()");
-            sb.AppendLine("{");
-            sb.AppendLine($"    return (void*){adapterFuncName};");
             sb.AppendLine("}");
             sb.AppendLine();
             sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {rangeAdapterFuncName}(void* context, const ChunkJobData* __chunks, int __startIndex, int __count)");
             sb.AppendLine("{");
-            sb.AppendLine("    const int __endIndex = __startIndex + __count;");
-            sb.AppendLine("    for (int __chunkIndex = __startIndex; __chunkIndex < __endIndex; ++__chunkIndex)");
-            sb.AppendLine("    {");
-            sb.AppendLine($"        {adapterFuncName}(context, &__chunks[__chunkIndex]);");
-            sb.AppendLine("    }");
+            AppendAt(sb, 1, "const int __endIndex = __startIndex + __count;");
+            AppendAt(sb, 1, "for (int __chunkIndex = __startIndex; __chunkIndex < __endIndex; ++__chunkIndex)");
+            AppendAt(sb, 1, "{");
+            AppendAt(sb, 2, $"{adapterFuncName}(context, &__chunks[__chunkIndex]);");
+            AppendAt(sb, 1, "}");
             sb.AppendLine("}");
             sb.AppendLine();
-            sb.AppendLine($"GENERATED_API void* CALLINGCONVENTION {rangeAdapterGetterName}()");
-            sb.AppendLine("{");
-            sb.AppendLine($"    return (void*){rangeAdapterFuncName};");
-            sb.AppendLine("}");
             return sb.ToString();
+
         }
 
-        /// <summary>发射「每个 lane 一个标量槽」的循环，带查询过滤时换算回实体下标查掩码。</summary>
-        private static void EmitFlatLoop(StringBuilder sb, string flatBody, int slots)
-        {
-            var lines = flatBody.Split(new[] { "\r\n", "\n" }, System.StringSplitOptions.RemoveEmptyEntries);
-            sb.AppendLine($"{Indent}const uniform int __slots = {slots};");
-            sb.AppendLine($"{Indent}if (__query_length == 0) {{");
-            sb.AppendLine($"{Indent}{Indent}foreach_tiled (__flat = 0 ... __entity_count * __slots)");
-            sb.AppendLine($"{Indent}{Indent}{{");
-            foreach (var line in lines) sb.Append($"{Indent}{Indent}{Indent}").Append(line).AppendLine();
-            sb.AppendLine($"{Indent}{Indent}}}");
-            sb.AppendLine($"{Indent}}} else {{");
-            sb.AppendLine($"{Indent}{Indent}foreach_tiled (__flat = 0 ... __entity_count * __slots)");
-            sb.AppendLine($"{Indent}{Indent}{{");
-            sb.AppendLine($"{Indent}{Indent}{Indent}int __ei = __flat / __slots;");
-            sb.AppendLine($"{Indent}{Indent}{Indent}if ((__query_bits[__ei >> 6] & ((uint64)1 << (__ei & 63))) == 0) continue;");
-            foreach (var line in lines) sb.Append($"{Indent}{Indent}{Indent}").Append(line).AppendLine();
-            sb.AppendLine($"{Indent}{Indent}}}");
-            sb.AppendLine($"{Indent}}}");
-        }
-
-        /// <summary>
-        /// 摊平实体内核：判据在 <see cref="FlatShape"/> 里按语法树给出，这里只负责发射。
-        /// 访问重写只针对生成器自己发射的 `参数_ptr[__entity_index].字段`，判据已证明没有别的访问。
-        /// </summary>
-        private static bool TryEmitFlattenedEntityLoop(StringBuilder sb, IspcStatementTranslator translator,
-            string bodyCode, BlockSyntax body, IMethodSymbol executeMethod, SemanticModel semanticModel, out int slots)
-        {
-            slots = 0;
-            var shape = FlatShape.TryAnalyze(body, executeMethod, semanticModel);
-            if (shape == null) return false;
-
-            string flatBody;
-            if (shape.ScalarFields)
-            {
-                var canonical = shape.Statements[0];
-                var ordinals = new Dictionary<LiteralExpressionSyntax, int>();
-                foreach (var literal in canonical.DescendantNodes().OfType<LiteralExpressionSyntax>())
-                    if (literal.Token.IsKind(SyntaxKind.NumericLiteralToken))
-                        ordinals[literal] = ordinals.Count;
-                translator.SetFlatLiteralFormatter(literal =>
-                    ordinals.TryGetValue(literal, out int index) ? EmitSlotConstants(translator, shape, index) : null);
-                flatBody = translator.CaptureStatement(canonical);
-                translator.SetFlatLiteralFormatter(null);
-            }
-            else
-            {
-                flatBody = bodyCode;
-            }
-
-            flatBody = System.Text.RegularExpressions.Regex.Replace(flatBody,
-                @"([A-Za-z_]\w*)_ptr\[__entity_index\]\.[A-Za-z_]\w*",
-                m => $"(({shape.ScalarType}*){m.Groups[1].Value}_ptr)[__flat]");
-            if (flatBody.Contains("__entity_index")) return false;
-
-            EmitFlatLoop(sb, flatBody, shape.Slots);
-            slots = shape.Slots;
-            return true;
-        }
-
-        /// <summary>按槽取常量：各槽一致就放原字面量，否则发 `__flat % __slots` 的 select 链。</summary>
-        private static string EmitSlotConstants(IspcStatementTranslator translator, FlatShape shape, int ordinal)
-        {
-            var perSlot = new List<string>();
-            foreach (var literals in shape.LiteralsPerSlot)
-            {
-                if (literals == null || ordinal >= literals.Count) return null;
-                perSlot.Add(translator.CaptureExpression(literals[ordinal]));
-            }
-            if (perSlot.Distinct().Count() == 1) return perSlot[0];
-            string expression = perSlot[perSlot.Count - 1];
-            for (int slot = perSlot.Count - 2; slot >= 0; slot--)
-                expression = $"(  __flat % __slots == {slot} ? {perSlot[slot]} : {expression} )";
-            return expression;
-        }
         /// <summary>
         /// 翻译 chunk Execute 体。出现串行循环时整个函数按 uniform 语义重译一遍：
         /// 循环外的中转/累加局部（`T head = values[0];`、`int sum = 0;`）必须是 uniform，
@@ -405,7 +287,7 @@ namespace NativeTranspiler.Analyzer.Common
             // DOTS 式 Entity 参数：追加 uniform __EntJoyEntity {name}_ptr[]（数组指针，与 entityArray 对应）。
             // 用局部结构体 __EntJoyEntity 而非全局 Entity，避免与生成的 EntJoy_ECS_Entity.ispc（用户结构字段）redefinition。
             var entityParams = CppJobGenerator.IsEntityJob(jobStruct)
-                ? jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute)
+                ? SymbolHelper.FindExecuteMethod(jobStruct)
                     .Parameters.Where(p => NativeTranspiler.IsEntityType(p.Type)).ToList()
                 : new List<IParameterSymbol>();
             if (entityParams.Count > 0)
@@ -426,7 +308,7 @@ namespace NativeTranspiler.Analyzer.Common
             if (CppJobGenerator.IsEntityJob(jobStruct))
             {
                 // IJobEntity: use IspcStatementTranslator + AddEntityRefParam + foreach_tiled
-                var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
+                var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
                 bool scalar = HasMutableValueFields(jobStruct, semanticModel, methodSyntax);
                 if (scalar) sb.AppendLine($"{Indent}if (programIndex != 0) return;");
                 var entityTranslator = new IspcStatementTranslator(semanticModel, jobStruct, null, false, useUniformVars: scalar);
@@ -440,26 +322,10 @@ namespace NativeTranspiler.Analyzer.Common
                 if (usesSendEvent)
                     entityTranslator.SetEventBufferParamName("__eventBufferHeaders");
                 var bodyCode = entityTranslator.Translate(methodSyntax.Body);
-
-                // 分量摊平：组件是「单字段包装的 float2/3/4」且循环体对所有分量做同一套运算时，
-                // 把每个 lane 从"一个结构体"改成"一个标量分量"，访存变连续。
-                // 实测轻量实体内核：逐字段 0.3861 ms → 摊平 0.0311 ms（标量 C++ 0.0330 ms）。
-                if (!scalar && entityParams.Count == 0
-                    && TryEmitFlattenedEntityLoop(sb, entityTranslator, bodyCode, methodSyntax.Body,
-                        executeMethod, semanticModel, out _))
+                void EmitEntityBody(string extraIndent, bool masked)
                 {
-                    sb.AppendLine("}");
-                    return;
-                }
-
-
-                // 实体循环：先按"是否带查询过滤"分成两版，而不是每 lane 查一次掩码。
-                // 掩码检查在无过滤（__query_length == 0，最常见）时纯属开销；实测轻量体 1.2×。
-                void EmitEntityLoop(bool masked, string extraIndent)
-                {
-                    sb.AppendLine($"{extraIndent}    foreach_tiled (__entity_index = 0 ... __entity_count) {{");
                     if (masked)
-                        sb.AppendLine($"{extraIndent}        if ((__query_bits[__entity_index >> 6] & ((uint64)1 << (__entity_index & 63))) == 0) continue;");
+                        sb.AppendLine($"{extraIndent}    if ((__query_bits[__entity_index >> 6] & ((uint64)1 << (__entity_index & 63))) == 0) continue;");
                     // Entity 参数解引用为局部结构体（body 内通过 entity.Id / entity.Version 访问）
                     foreach (var ep in entityParams)
                         sb.AppendLine($"{extraIndent}{Indent}{Indent}__EntJoyEntity {ep.Name} = {ep.Name}_ptr[__entity_index];");
@@ -471,13 +337,32 @@ namespace NativeTranspiler.Analyzer.Common
                         if (line.Length == 0) continue;
                         sb.Append(extraIndent).Append(Indent).Append(line).AppendLine();
                     }
-                    sb.AppendLine($"{extraIndent}    }}");
+                }
+
+                void EmitMaskedWords()
+                {
+                    AppendAt(sb, 1, "uniform int __mask_word_count = (__entity_count + 63) >> 6;");
+                    AppendAt(sb, 1, "for (uniform int __mask_word = 0; __mask_word < __mask_word_count; ++__mask_word) {");
+                    AppendAt(sb, 2, "uniform uint64 __word_bits = __query_bits[__mask_word];");
+                    AppendAt(sb, 2, "if (__word_bits == 0) continue;");
+                    AppendAt(sb, 2, "uniform int __word_end = __mask_word * 64 + 64;");
+                    AppendAt(sb, 2, "if (__word_end > __entity_count) __word_end = __entity_count;");
+                    AppendAt(sb, 2, "if (__word_bits == 0xFFFFFFFFFFFFFFFFull) {");
+                    AppendAt(sb, 3, "foreach_tiled (__entity_index = __mask_word * 64 ... __word_end) {");
+                    EmitEntityBody(Indent + "    ", masked: false);
+                    AppendAt(sb, 3, "}");
+                    AppendAt(sb, 2, "} else {");
+                    AppendAt(sb, 3, "foreach_tiled (__entity_index = __mask_word * 64 ... __word_end) {");
+                    EmitEntityBody(Indent + "    ", masked: true);
+                    AppendAt(sb, 3, "}");
+                    AppendAt(sb, 2, "}");
+                    AppendAt(sb, 1, "}");
                 }
 
                 if (scalar)
                 {
-                    sb.AppendLine("    for (uniform int __entity_index = 0; __entity_index < __entity_count; ++__entity_index) {");
-                    sb.AppendLine("        if (__query_length != 0 && (__query_bits[__entity_index >> 6] & ((uint64)1 << (__entity_index & 63))) == 0) continue;");
+                    AppendAt(sb, 1, "for (uniform int __entity_index = 0; __entity_index < __entity_count; ++__entity_index) {");
+                    AppendAt(sb, 2, "if (__query_length != 0 && (__query_bits[__entity_index >> 6] & ((uint64)1 << (__entity_index & 63))) == 0) continue;");
                     foreach (var ep in entityParams)
                         sb.AppendLine($"{Indent}{Indent}uniform __EntJoyEntity {ep.Name} = {ep.Name}_ptr[__entity_index];");
                     foreach (var parameter in executeMethod.Parameters)
@@ -488,15 +373,17 @@ namespace NativeTranspiler.Analyzer.Common
                         if (line.Length == 0) continue;
                         sb.Append(Indent).Append(line).AppendLine();
                     }
-                    sb.AppendLine("    }");
+                    AppendAt(sb, 1, "}");
                 }
                 else
                 {
-                    sb.AppendLine("    if (__query_length == 0) {");
-                    EmitEntityLoop(masked: false, extraIndent: Indent);
-                    sb.AppendLine("    } else {");
-                    EmitEntityLoop(masked: true, extraIndent: Indent);
-                    sb.AppendLine("    }");
+                    AppendAt(sb, 1, "if (__query_length == 0) {");
+                    AppendAt(sb, 2, "foreach_tiled (__entity_index = 0 ... __entity_count) {");
+                    EmitEntityBody(Indent, masked: false);
+                    AppendAt(sb, 2, "}");
+                    AppendAt(sb, 1, "} else {");
+                    EmitMaskedWords();
+                    AppendAt(sb, 1, "}");
                 }
             }
             else
@@ -531,36 +418,7 @@ namespace NativeTranspiler.Analyzer.Common
                 pars.Append($"uniform {readOnly}{ispcType} {name}_ptr[]");
             }
 
-            foreach (var (type, name) in fields)
-            {
-                if (pars.Length > 0) pars.Append(", ");
-                if (NativeTranspiler.IsEntJoyNativeContainerType(type))
-                {
-                    if (NativeTranspiler.IsEntJoyContainerNamed(type, Config.NativeList))
-                    {
-                        var elemType = NativeTranspiler.GetContainerElementType(type);
-                        var ispcElem = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(elemType));
-                        pars.Append($"uniform UnsafeList_Context_{ispcElem}* uniform {name}");
-                    }
-                    else
-                    {
-                        var elemType = NativeTranspiler.GetContainerElementType(type);
-                        var ispcElem = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(elemType));
-                        string qualifier = NativeTranspiler.IsReadOnlyNativeArray(type) ? "const " : "";
-                        pars.Append($"uniform {qualifier}{ispcElem} {name}_ptr[], uniform int {name}_length");
-                    }
-                }
-                else if (type is IPointerTypeSymbol ptrType)
-                {
-                    var baseCpp = NativeTranspiler.MapCSharpTypeToCpp(ptrType.PointedAtType);
-                    pars.Append($"uniform {IspcTypeMapper.FromCpp(baseCpp)} * uniform {name}_ptr");
-                }
-                else
-                {
-                    var cppType = NativeTranspiler.MapCSharpTypeToCpp(type);
-                    pars.Append($"uniform {IspcTypeMapper.FromCpp(cppType)} * uniform {name}_ptr");
-                }
-            }
+            AppendIspcFieldParameters(pars, fields, ", ");
 
             if (pars.Length > 0)
                 pars.Append(", ");
@@ -572,7 +430,7 @@ namespace NativeTranspiler.Analyzer.Common
         private static List<(INamedTypeSymbol type, string name)> CollectChunkNativeArrayLocals(INamedTypeSymbol jobStruct, Compilation compilation)
         {
             var result = new List<(INamedTypeSymbol type, string name)>();
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().FirstOrDefault(m => m.Name == Config.Execute);
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             var methodSyntax = executeMethod == null ? null : SymbolHelper.GetMethodSyntax(executeMethod);
             if (methodSyntax?.Body == null) return result;
 
@@ -607,7 +465,7 @@ namespace NativeTranspiler.Analyzer.Common
             INamedTypeSymbol jobStruct)
         {
             var result = new List<(INamedTypeSymbol type, string name)>();
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().FirstOrDefault(m => m.Name == Config.Execute);
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             if (executeMethod == null) return result;
             foreach (var param in executeMethod.Parameters)
             {
@@ -621,4 +479,3 @@ namespace NativeTranspiler.Analyzer.Common
 
     }
 }
-

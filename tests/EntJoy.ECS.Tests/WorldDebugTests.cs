@@ -93,8 +93,60 @@ namespace EntJoy.ECS.Tests
             world.EntityManager.NewEntity(typeof(Position));
             using var document = JsonDocument.Parse(await client.GetByteArrayAsync("world"));
             Assert.Equal(1, document.RootElement.GetProperty("entityCount").GetInt32());
+            using var crossOrigin = new HttpRequestMessage(HttpMethod.Get, "world");
+            crossOrigin.Headers.Add("Origin", "http://localhost:1");
+            using var rejected = await client.SendAsync(crossOrigin);
+            Assert.Equal(HttpStatusCode.Forbidden, rejected.StatusCode);
             Assert.Equal(HttpStatusCode.MethodNotAllowed, (await client.PostAsync("world", null)).StatusCode);
             Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("unknown")).StatusCode);
+        }
+
+        [Fact]
+        public void Server_DisposeIsIdempotent()
+        {
+            var socket = new TcpListener(IPAddress.Loopback, 0);
+            socket.Start();
+            int port = ((IPEndPoint)socket.LocalEndpoint).Port;
+            socket.Stop();
+            var server = new WorldDebugServer(port);
+            server.Dispose();
+            server.Dispose();
+        }
+
+        [Fact]
+        public void Server_PublishAfterDispose_ThrowsObjectDisposed()
+        {
+            using var world = new World("debug-disposed");
+            var socket = new TcpListener(IPAddress.Loopback, 0);
+            socket.Start();
+            int port = ((IPEndPoint)socket.LocalEndpoint).Port;
+            socket.Stop();
+            var server = new WorldDebugServer(port);
+            server.Dispose();
+
+            Assert.Throws<ObjectDisposedException>(() => server.Publish(world));
+        }
+
+        [Fact]
+        public void Server_StartFailure_PropagatesAndReleasesListener()
+        {
+            var socket = new TcpListener(IPAddress.Loopback, 0);
+            socket.Start();
+            int port = ((IPEndPoint)socket.LocalEndpoint).Port;
+            socket.Stop();
+            var blocker = new HttpListener();
+            blocker.Prefixes.Add($"http://localhost:{port}/");
+            blocker.Start();
+            try
+            {
+                Assert.Throws<HttpListenerException>(() => new WorldDebugServer(port));
+            }
+            finally
+            {
+                blocker.Close();
+            }
+            var server = new WorldDebugServer(port);
+            server.Dispose();
         }
     }
 }

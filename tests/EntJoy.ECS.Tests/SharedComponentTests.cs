@@ -34,6 +34,49 @@ namespace EntJoy.ECS.Tests
             => em.NewEntity(MeshPos, (typeof(MeshAsset), (object)new MeshAsset(mesh)));
 
         [Fact]
+        public void ArchetypeAddEntity_OnSharedArchetype_RequiresExplicitChunk()
+        {
+            var types = new[]
+            {
+                ComponentTypeManager.GetComponentType(typeof(MeshAsset)),
+                ComponentTypeManager.GetComponentType(typeof(Position)),
+            };
+            using var archetype = new Archetype(types);
+            int chunk = archetype.CreateChunk();
+
+            Assert.Throws<InvalidOperationException>(() =>
+                archetype.AddEntity(new Entity { Id = 1, Version = 0 }, out _, out _));
+
+            archetype.AddEntityToChunk(new Entity { Id = 1, Version = 0 }, chunk);
+            Assert.Equal(1, archetype.GetChunks()[chunk].EntityCount);
+            Assert.Equal(0, archetype.GetChunks()[chunk].GetSharedValueIndex(0));
+        }
+
+        [Fact]
+        public unsafe void SharedComponent_RejectsPerEntityColumnAccessOnBothChunkAPIs()
+        {
+            using var world = new World("SharedPerEntityReject");
+            var em = world.EntityManager;
+            var entity = NewBlittable(em, 7);
+            var info = em.GetEntityInfoRef(entity.Id);
+            var raw = info.Archetype.ChunkList[info.ChunkIndex];
+            var chunk = new ArchetypeChunk(raw);
+            int column = raw.Archetype.GetComponentTypeIndex<Material>();
+
+            Assert.Throws<NotSupportedException>(() => raw.GetComponent<Material>(info.SlotInChunk, column));
+            Assert.Throws<NotSupportedException>(() => raw.GetComponentReadOnly<Material>(info.SlotInChunk, column));
+            Assert.Throws<NotSupportedException>(() => chunk.GetComponentDataSpan<Material>());
+            Assert.Throws<NotSupportedException>(() => chunk.GetComponentReadOnlyDataSpan<Material>());
+            Assert.Throws<NotSupportedException>(() => chunk.GetComponentDataNativeArray<Material>());
+            Assert.Throws<NotSupportedException>(() => chunk.GetComponentReadOnlyDataNativeArray<Material>());
+            Assert.Throws<NotSupportedException>(() => chunk.GetComponentDataPtr<Material>());
+            Assert.Throws<NotSupportedException>(() =>
+                info.Archetype.SetRaw(info.ChunkIndex, info.SlotInChunk, typeof(Material), new Material(9)));
+            Assert.Equal(7, chunk.GetSharedComponent<Material>().Id);
+            Assert.Equal(7, em.GetSharedComponent<Material>(entity).Id);
+        }
+
+        [Fact]
         public void SameValue_SameChunk()
         {
             using var world = new World("Test");

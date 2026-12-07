@@ -1,0 +1,12 @@
+{
+    "note":  "Recorded on TQY-R7000P at 2026-12-09 22:57, CPU load 28%, 3 reps best-of-each. DOTNET_TieredCompilation=0, 2 job workers. chunk_job_csharp_100k_us added 2026-12-10 on the same machine with the same 3-reps-best-of-each rule. Supersedes previous recording.",
+    "ijob_ns_per_job":  270.3,
+    "batch_single_ns_per_job":  113,
+    "chunk_job_cpp_1024_us":  0.535,
+    "query_foreach_100k_us":  49.28,
+    "chunk_job_cpp_100k_us":  8.99,
+    "chunk_job_csharp_100k_us":  28.16,
+    "entity_job_cpp_100k_us":  10.4,
+    "entity_job_empty_cpp_100k_us":  1.0,
+    "entity_job_managed_100k_us":  56.3
+}

@@ -72,6 +72,7 @@ imgui.ini
 # 例外：CI 依赖的工具必须入库（本地专属的不要加进来）。
 /tools/*
 !/tools/EcsComparison/
+!/tools/AutoSIMDShapeProbe/
 !/tools/JobSystemBugTests/
 /tools/JobSystemBugTests/*
 !/tools/JobSystemBugTests/Stage11_AbiFixture/
@@ -79,11 +80,12 @@ imgui.ini
 !/tools/JobSystemStressTest.CSharp/
 !/tools/ISPCWidthBoundaryTest/
 !/tools/MathUlpCheck/
-!/tools/AutoSIMDPerf/
 /tools/MathUlpCheck/build/
 !/tools/NativeTranspilerFixture/
 !/tools/RelationshipValidation/
 !/tools/SafetyInterceptProbe/
+!/tools/JobSubmitBench/
+!/tools/perf-guard/
 
 # Local offline NuGet package-source config (machine-specific)
 NuGet.Offline.config
@@ -99,3 +101,6 @@ NuGet.Offline.config
 # CMake 构建产物与基准运行产物
 /tests/NativeDll.Tests/AllocatorFixture/build/
 BenchmarkDotNet.Artifacts/
+
+# perf-guard 运行产物
+_metrics.tsv

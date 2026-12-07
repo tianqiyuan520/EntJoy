@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using System.IO;
 using System.Runtime.InteropServices;
 
 namespace EntJoy.ECS
@@ -34,6 +35,10 @@ namespace EntJoy.ECS
         public static readonly ConcurrentDictionary<int, Type> idToTpyeMap = new();
         private static ComponentTypeInfo[] _componentTypeInfos = new ComponentTypeInfo[100];
         private static ComponentType[] _componentTypesById = new ComponentType[100];
+        internal delegate void SnapshotWriteFn(void* value, BinaryWriter writer);
+        internal delegate void SnapshotReadFn(BinaryReader reader, void* value);
+        private static SnapshotWriteFn[] _snapshotWrite = new SnapshotWriteFn[100];
+        private static SnapshotReadFn[] _snapshotRead = new SnapshotReadFn[100];
 
         // 用于保护所有静态状态的锁。Component 注册是稀有操作，锁开销可忽略。
         private static readonly object _typeLock = new();
@@ -126,6 +131,15 @@ namespace EntJoy.ECS
             }
         }
 
+        /// <summary>泛型入口：快照钩子（AOT 安全：泛型实例化，无反射）。</summary>
+        private static class SnapshotHooks<T> where T : unmanaged, IComponentSnapshot<T>
+        {
+            public static readonly SnapshotWriteFn Write = WriteHook;
+            public static readonly SnapshotReadFn Read = ReadHook;
+            private static void WriteHook(void* value, BinaryWriter writer) => Unsafe.AsRef<T>(value).WriteSnapshot(writer);
+            private static void ReadHook(BinaryReader reader, void* value) => Unsafe.AsRef<T>(value).ReadSnapshot(reader);
+        }
+
         /// <summary>泛型入口：按 T 静态缓存组件类型，每次调用不再查字典。</summary>
         public static ComponentType GetComponentType<T>() where T : struct => ComponentTypeByType<T>.Value;
 
@@ -161,6 +175,10 @@ namespace EntJoy.ECS
                 Array.Resize(ref _componentTypeInfos, Math.Max(required, _componentTypeInfos.Length * 2));
             if (required > _componentTypesById.Length)
                 Array.Resize(ref _componentTypesById, Math.Max(required, _componentTypesById.Length * 2));
+            if (required > _snapshotWrite.Length)
+                Array.Resize(ref _snapshotWrite, Math.Max(required, _snapshotWrite.Length * 2));
+            if (required > _snapshotRead.Length)
+                Array.Resize(ref _snapshotRead, Math.Max(required, _snapshotRead.Length * 2));
 
             _componentTypeInfos[id] = info.Info;
             _componentTypesById[id] = componentType;
@@ -268,6 +286,18 @@ namespace EntJoy.ECS
             int expected = slots == 0 ? sizeof(RelationSlot) : checked(slots * sizeof(RelationSlot));
             if (ManagedValueLayout.SizeOf(type) != expected)
                 throw new InvalidOperationException($"Relation '{type.FullName}' requires exactly {expected} bytes for its slots.");
+            // 槽位按数组访问（`((RelationSlot*)value)[i]`）：Target 必须是第一个字段。
+            // 注入的 SlotN 在独立 partial 里，字段顺序由编译器决定（CS0282），
+            // 若用户把 Target 写在槽位之后，这里明确报出"Target 不在 0 偏移"，而不是含糊的槽位错位。
+            if (slots > 0)
+            {
+                var targetField = type.GetField("Target", System.Reflection.BindingFlags.Instance
+                    | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                if (targetField?.FieldType != typeof(RelationSlot)
+                    || Marshal.OffsetOf(type, "Target").ToInt64() != 0)
+                    throw new InvalidOperationException(
+                        $"Relation '{type.FullName}' requires its 'Target' RelationSlot field to be the first field (offset 0).");
+            }
             for (int i = 1; i < slots; i++)
             {
                 string name = $"Slot{i}";
@@ -346,6 +376,32 @@ namespace EntJoy.ECS
         {
             int id = GetComponentType(typeof(T)).Id;
             _componentTypeInfos[id].CopyFn = CopyableHooks<T>.Copy;
+        }
+
+        /// <summary>注册快照钩子：拥有原生资源的组件用逻辑状态参与快照，宿主指针不落盘。</summary>
+        public static void RegisterSnapshot<T>() where T : unmanaged, IComponentSnapshot<T>
+        {
+            int id = GetComponentType(typeof(T)).Id;
+            _snapshotWrite[id] = SnapshotHooks<T>.Write;
+            _snapshotRead[id] = SnapshotHooks<T>.Read;
+        }
+
+        internal static bool HasSnapshotHook(int id)
+            => (uint)id < (uint)_snapshotWrite.Length && _snapshotWrite[id] != null && _snapshotRead[id] != null;
+
+        internal static void WriteComponentSnapshot(ComponentType type, void* value, BinaryWriter writer)
+        {
+            SnapshotWriteFn write = _snapshotWrite[type.Id];
+            if (write == null) throw new InvalidOperationException($"Component '{type.Type}' has no snapshot hook.");
+            write(value, writer);
+        }
+
+        internal static void ReadComponentSnapshot(ComponentType type, BinaryReader reader, void* value)
+        {
+            SnapshotReadFn read = _snapshotRead[type.Id];
+            if (read == null) throw new InvalidOperationException($"Component '{type.Type}' has no snapshot hook.");
+            Unsafe.InitBlock(value, 0, (uint)type.Size);
+            read(reader, value);
         }
 
         /// <summary>

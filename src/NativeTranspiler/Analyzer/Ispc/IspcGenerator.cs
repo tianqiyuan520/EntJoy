@@ -19,13 +19,25 @@ namespace NativeTranspiler.Analyzer.Common
     {
         private const string Indent = "    ";
 
-        // 共享内部类
-
-        private class TypeSymbolComparer : IEqualityComparer<ITypeSymbol>
+        private static bool AppendIspcDataParallelLoop(StringBuilder sb, DataParallelLoop loop, string start, string bound, string body)
         {
-            public bool Equals(ITypeSymbol x, ITypeSymbol y) => SymbolEqualityComparer.Default.Equals(x, y);
-            public int GetHashCode(ITypeSymbol obj) => SymbolEqualityComparer.Default.GetHashCode(obj);
+            string disjoint = loop.DisjointRanges("uniform uint64");
+            bool needsGuard = disjoint.Length != 0;
+            int depth = needsGuard ? 2 : 1;
+            if (needsGuard)
+                CodeWriter.AppendAt(sb, 1, $"if ({disjoint}) {{");
+            CodeWriter.AppendAt(sb, depth, $"foreach ({loop.Counter} = {start} ... {bound}) {{");
+            AppendIspcBody(sb, body, depth + 1);
+            CodeWriter.AppendAt(sb, depth, "}");
+            if (needsGuard)
+            {
+                CodeWriter.AppendAt(sb, 2, "return;");
+                CodeWriter.AppendAt(sb, 1, "}");
+            }
+            return !needsGuard;
         }
+
+        // 共享内部类
 
         private static bool IsVectorType(string cppType) => SimdVectorTypes.IsPair(cppType);
 
@@ -37,33 +49,12 @@ namespace NativeTranspiler.Analyzer.Common
 
         // 共享 ISPC 结构体生成
 
-        /// <summary>
-        /// 生成 UnsafeList_Context 结构体定义 + include 头文件。
-        /// </summary>
-        private static void WriteIspcPreamble(StringBuilder sb,
-            IEnumerable<(ITypeSymbol type, string name)> fields,
-            List<string> extraIncludes)
+        private static void WriteIspcPreamble(StringBuilder sb, IEnumerable<string> extraIncludes)
         {
             sb.AppendLine("#include \"EntJoyCommon.ispc\"");
             foreach (var include in extraIncludes)
                 sb.AppendLine($"#include \"{include}.ispc\"");
             sb.AppendLine();
-
-            foreach (var (type, _) in fields)
-            {
-                if (!NativeTranspiler.IsEntJoyNativeContainerType(type) || type.Name != Config.NativeList)
-                    continue;
-                var elemType = NativeTranspiler.GetContainerElementType(type);
-                var ispcElem = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(elemType));
-                sb.AppendLine($"struct UnsafeList_Context_{ispcElem} {{");
-                sb.AppendLine($"{Indent}void* uniform _data;");
-                sb.AppendLine($"{Indent}uniform int _length;");
-                sb.AppendLine($"{Indent}uniform int _capacity;");
-                sb.AppendLine($"{Indent}uniform int _allocator;");
-                sb.AppendLine($"{Indent}void (* uniform ResizeFunc)(void* uniform * uniform _data, uniform int * uniform _length, uniform int * uniform _capacity, uniform int * uniform _allocator, uniform int newSize, uniform bool clear);");
-                sb.AppendLine("};");
-                sb.AppendLine();
-            }
         }
 
         // 字段提取 & include 收集（共享）
@@ -72,8 +63,7 @@ namespace NativeTranspiler.Analyzer.Common
             => method.Parameters.Select(p => (p.Type, p.Name)).ToList();
 
         private static List<(ITypeSymbol type, string name)> GetFieldsFromJob(INamedTypeSymbol jobStruct)
-            => jobStruct.GetMembers().OfType<IFieldSymbol>()
-                .Where(f => !f.IsStatic)
+            => JobFacts.InstanceFields(jobStruct)
                 .Select(f => (f.Type, f.Name))
                 .ToList();
 
@@ -93,20 +83,15 @@ namespace NativeTranspiler.Analyzer.Common
                 CollectTypeInclude(pointer.PointedAtType, includes);
                 return;
             }
-            if (type is IPointerTypeSymbol ptr)
-            {
-                CollectTypeInclude(ptr.PointedAtType, includes);
-                return;
-            }
             // NativeArray<T>/NativeList<T> 自身是 EntJoy 预定义类型（无头文件），
             // 但元素类型 T 是用户结构体，必须递归收集，否则 ISPC 侧 T 未声明。
             if (type is INamedTypeSymbol view && view.ContainingNamespace.ToDisplayString() == Config.NamespaceSystem
-                && (view.Name == Config.Span || view.Name == "ReadOnlySpan"))
+                && (view.Name == Config.Span || view.Name == Config.ReadOnlySpan))
             {
                 foreach (var argument in view.TypeArguments) CollectTypeInclude(argument, includes);
                 return;
             }
-            if (type.Name == "ReadOnly" && type.ContainingType is INamedTypeSymbol container
+            if (type.Name == Config.ReadOnly && type.ContainingType is INamedTypeSymbol container
                 && NativeTranspiler.IsEntJoyContainerNamed(container, Config.NativeArray))
             {
                 foreach (var argument in container.TypeArguments) CollectTypeInclude(argument, includes);
@@ -120,7 +105,7 @@ namespace NativeTranspiler.Analyzer.Common
             }
             if (NativeTranspiler.IsEntJoyPredefinedType(type)) return;
             if (type.IsValueType && !NativeTranspiler.IsBuiltinUnmanaged(type))
-                includes.Add(NativeTranspiler.GetStructHeaderFileName((INamedTypeSymbol)type));
+                includes.Add(NativeTranspiler.GeneratedComponentsBaseName);
         }
 
         private static void AppendIspcBody(StringBuilder output, string code, int depth = 1)

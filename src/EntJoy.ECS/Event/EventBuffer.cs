@@ -5,8 +5,7 @@ namespace EntJoy.ECS
 {
     /// <summary>
     /// C++ 侧 EventBuffer 的 POD 描述（与 __EntJoyEventBuffer 一一对应）。
-    /// 实际非托管内存由 <see cref="ChunkJobScheduler.AllocateEventBuffers"/> 分配，
-    /// drain 时经 <see cref="EventStream{T}.DrainFromBuffer"/> 拷贝进双缓冲事件流。
+    /// 由调度上下文持有，作业完成时将数据提交给所属 World 的事件流。
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct EventBufferHeader

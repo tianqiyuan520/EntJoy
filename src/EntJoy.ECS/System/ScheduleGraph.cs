@@ -24,6 +24,9 @@ namespace EntJoy.ECS
         public void RegisterSystem<T>() where T : struct
         {
             var systemType = typeof(T);
+            foreach (var registered in _systems)
+                if (registered.SystemType == systemType)
+                    throw new InvalidOperationException($"System {systemType.FullName} is already registered.");
             var slot = new SystemSlot
             {
                 SystemType = systemType,

@@ -40,9 +40,6 @@ namespace NativeTranspiler.Analyzer
             return SimdElemClass.Other;
         }
 
-        public static bool IsLane32(string cppType) => ClassifyElem(cppType) == SimdElemClass.Lane32;
-        public static bool IsNarrowInt(string cppType) => ClassifyElem(cppType) == SimdElemClass.NarrowInt;
-
         /// <summary>窄整数元素的扩宽 load 函数名；非窄整数返回 null。</summary>
         public static string NarrowLoadFn(string cppType) => StripConst(cppType) switch
         {

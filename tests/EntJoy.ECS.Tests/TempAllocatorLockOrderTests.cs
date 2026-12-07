@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 using EntJoy.Collections;
 using EntJoy.JobSystem;
 using Xunit;
@@ -23,6 +24,23 @@ namespace EntJoy.ECS.Tests
         private static int s_entered;
         private static int s_go;
         private static int s_freed;
+
+        [Fact]
+        public void CrossThreadFreeFindsTheCurrentOwnerOfAReusedBlock()
+        {
+            const int size = 512 * 1024;
+            var original = TempAllocator.Alloc(size, -1);
+            TempAllocator.Free(original);
+            try
+            {
+                var reused = Task.Factory.StartNew(() => TempAllocator.Alloc(size, -1),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).GetAwaiter().GetResult();
+                Assert.Equal(original, reused);
+                TempAllocator.Free(reused);
+                Assert.Equal(reused, TempAllocator.Alloc(size, -1));
+            }
+            finally { TempAllocator.Reset(); }
+        }
 
         private unsafe struct CrossThreadFreeJob : IJob
         {

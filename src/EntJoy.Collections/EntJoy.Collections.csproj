@@ -17,10 +17,10 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
-  <!-- 安全检查宏分层（S22）：
-       Debug   → ENTJOY_SAFETY          完整检查（句柄 + 边界）
-       Release → ENTJOY_SAFETY_BOUNDS   仅边界检查（裁剪句柄原子读 ~1-2ns/次）
-       全关    → -p:DefineConstants=（覆盖清空）；完整 → -p:DefineConstants=ENTJOY_SAFETY -->
+  <!-- 安全检查宏分层：
+       Debug   → ENTJOY_SAFETY          完整检查（句柄 + 边界 + 并行读写冲突）
+       Release → ENTJOY_SAFETY_BOUNDS   与 SAFETY 走同一组 #if 条件，不裁剪任何检查
+       全关    → -p:DefineConstants=（覆盖清空）时索引器无边界与句柄检查，仅用于基准测试 -->
   <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
     <DefineConstants>$(DefineConstants);ENTJOY_SAFETY</DefineConstants>
   </PropertyGroup>

@@ -109,6 +109,8 @@ Use `BackendTarget.Ispc` for ISPC. See the [NativeTranspiler samples](samples/En
 
 ## Samples
 
+Build from the repository root, then run `dotnet bin/EntJoySample.dll runtime` to check job dependencies, queries, snapshots, entity lookup, collections, and math. See [EntJoySample](samples/EntJoySample/README.en.md#build-and-run) for managed and native build commands.
+
 | Sample | Contents |
 | --- | --- |
 | [JobSystem](samples/EntJoySample/01_JobSystem) | Scheduling, dependencies, access checks, and Profiler |
@@ -117,7 +119,7 @@ Use `BackendTarget.Ispc` for ISPC. See the [NativeTranspiler samples](samples/En
 | [Collections](samples/EntJoySample/04_NativeCollections) | Native containers and atomics |
 | [ECS](samples/EntJoySample/09_ECS) | Queries, Systems, events, relations, and snapshots |
 | [Native Execution](samples/EntJoySample/16_NativeExecution/README.en.md) | Native execution, dependencies, and column views |
-| [All samples](samples/EntJoySample/README.en.md) | Algorithms, SIMD, hot reload, and entry-point selection |
+| [All samples](samples/EntJoySample/README.en.md) | Runnable scenarios, reference source and build commands |
 
 ## Tests and tools
 

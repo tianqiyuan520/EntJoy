@@ -80,6 +80,16 @@ namespace EntJoy.ECS.Tests
             }
         }
 
+        private struct ListWriteJob : IJobParallelFor
+        {
+            public NativeList<long> List;
+            public void Execute(int index)
+            {
+                List.Add(index);
+                HoldAfterFirstAccess();
+            }
+        }
+
         // job 忙等读：首次访问即登记读者，之后驻留
         private struct ReadJob : IJobParallelFor
         {
@@ -94,14 +104,26 @@ namespace EntJoy.ECS.Tests
         private const int N = 2048;
         private const int InnerBatch = 128;
 
-        // Span 路径：AsSpan() 只在取 Span 时做一次检查并登记读者（循环内零检查）
+        // Span 路径：AsReadOnlySpan() 只在取 Span 时做一次检查并登记读者（循环内零检查）
         private struct SpanReadJob : IJobParallelFor
         {
             public NativeArray<long> Data;
             public void Execute(int index)
             {
-                var span = Data.AsSpan();
+                var span = Data.AsReadOnlySpan();
                 _ = span[index];
+                HoldAfterFirstAccess();
+            }
+        }
+
+        // 可写 Span 路径：AsSpan() 登记写声明，主线程任何访问都必须被拦
+        private struct SpanWriteJob : IJobParallelFor
+        {
+            public NativeArray<long> Data;
+            public void Execute(int index)
+            {
+                var span = Data.AsSpan();
+                span[index] = index;
                 HoldAfterFirstAccess();
             }
         }
@@ -135,6 +157,39 @@ namespace EntJoy.ECS.Tests
                 AssertMainThreadAccessThrows(data, h, "being written by an active job");
             }
             finally { ReleaseHeldJob(); }
+        }
+
+        [Fact]
+        public void NativeListAsArray_WhileJobWrites_Throws()
+        {
+            var list = new NativeList<long>(2, Allocator.Persistent);
+            System.Threading.Volatile.Write(ref s_claimReady, 0);
+            System.Threading.Volatile.Write(ref s_holdJob, 1);
+            JobHandle handle = default;
+            try
+            {
+                handle = new ListWriteJob { List = list }.Schedule(1, 1);
+                bool ready = WaitForClaimReady();
+                Exception? ex = null;
+                try
+                {
+                    ex = Record.Exception(() => list.AsArray());
+                }
+                finally
+                {
+                    ReleaseHeldJob();
+                    handle.Complete();
+                }
+                Assert.True(ready, "job did not register its write declaration in time");
+                Assert.NotNull(ex);
+                Assert.True(ContainsMessage(ex, "being written by an active job"), ex!.Message);
+            }
+            finally
+            {
+                ReleaseHeldJob();
+                if (!handle.Equals(default(JobHandle))) handle.Complete();
+                list.Dispose();
+            }
         }
 
         /// <summary>job 读容器期间，主线程写 → 拦（主线程写 vs 读者）。</summary>
@@ -207,7 +262,7 @@ namespace EntJoy.ECS.Tests
 
         /// <summary>
         /// 读者计数不应泄漏的回归护栏：同一容器反复被「并行读 job」使用（多 tile 并发登记/释放读）。
-        /// 若 RegisterRead 与 ReleaseReadsForContext 并发时 +1 落进已移除的 ctx 集合，
+        /// 若读者计数增加时上下文声明已归还，
         /// _readerCount 会永久泄漏 → job 完整 Complete 后主线程读仍被拦。
         /// 泄漏是持续态（一旦发生恒失败），故一旦触发本测试必然失败。
         /// </summary>
@@ -229,6 +284,87 @@ namespace EntJoy.ECS.Tests
             finally { data.Dispose(); }
         }
 
+        [Fact]
+        public void ReadTracking_DistinguishesContextsWithTheSameLowBits()
+        {
+            if (IntPtr.Size < 8) return;
+
+            using var data = new NativeArray<long>(1, Allocator.Persistent);
+            nint first = 0x1230;
+            nint second = unchecked((nint)0x1_0000_1230L);
+            nint previous = JobIdentity.CurrentContext;
+            try
+            {
+                JobIdentity.SetCurrentContext(first);
+                _ = data[0];
+                JobIdentity.SetCurrentContext(second);
+                _ = data[0];
+                SafetyHandleManager.ReleaseJobDeclarations(first);
+
+                JobIdentity.SetCurrentContext(0);
+                Assert.Throws<InvalidOperationException>(() => _ = data[0]);
+            }
+            finally
+            {
+                JobIdentity.SetCurrentContext(previous);
+                SafetyHandleManager.ReleaseJobDeclarations(first);
+                SafetyHandleManager.ReleaseJobDeclarations(second);
+            }
+            _ = data[0];
+        }
+
+        [Fact]
+        public void JobDeclarationsGrowAcrossContextsAndContainers()
+        {
+            var arrays = new NativeArray<int>[73];
+            const int contextCount = 300;
+            nint previous = JobIdentity.CurrentContext;
+            try
+            {
+                for (int i = 0; i < arrays.Length; i++) arrays[i] = new NativeArray<int>(1, Allocator.Persistent);
+                JobIdentity.SetCurrentContext(-1);
+                for (int i = 0; i < arrays.Length; i++) arrays[i][0] = 7;
+                SafetyHandleManager.ReleaseJobDeclarations(-1);
+                for (int i = 2; i <= contextCount + 1; i++)
+                {
+                    JobIdentity.SetCurrentContext(-i);
+                    foreach (var array in arrays) Assert.Equal(7, array[0]);
+                }
+                JobIdentity.SetCurrentContext(0);
+                Assert.Throws<InvalidOperationException>(() => _ = arrays[^1][0]);
+            }
+            finally
+            {
+                JobIdentity.SetCurrentContext(previous);
+                for (int i = 1; i <= contextCount + 1; i++) SafetyHandleManager.ReleaseJobDeclarations(-i);
+                foreach (var array in arrays) array.Dispose();
+            }
+        }
+
+        [Fact]
+        public void ReadTracking_RegistersAReusedContextAgain()
+        {
+            using var data = new NativeArray<long>(1, Allocator.Persistent);
+            nint context = 0x1230;
+            nint previous = JobIdentity.CurrentContext;
+            try
+            {
+                JobIdentity.SetCurrentContext(context);
+                _ = data[0];
+                SafetyHandleManager.ReleaseJobDeclarations(context);
+                _ = data[0];
+
+                JobIdentity.SetCurrentContext(0);
+                Assert.Throws<InvalidOperationException>(() => _ = data[0]);
+            }
+            finally
+            {
+                JobIdentity.SetCurrentContext(previous);
+                SafetyHandleManager.ReleaseJobDeclarations(context);
+            }
+            _ = data[0];
+        }
+
         /// <summary>
         /// Span 路径不得绕过并行读登记：job 通过 AsSpan() 访问容器时，
         /// 主线程在 job 活跃期间读仍须被拦（否则 use-after-free 检测被静默削弱）。
@@ -243,6 +379,28 @@ namespace EntJoy.ECS.Tests
             {
                 var h = new SpanReadJob { Data = data }.Schedule(N, InnerBatch);   // 不 Complete，保持活跃
                 AssertMainThreadAccessThrows(data, h, "being read by an active job");
+            }
+            finally
+            {
+                ReleaseHeldJob();
+                data.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 可写 Span 与索引器写入同等对待：job 通过 AsSpan() 写容器时，主线程访问被拦为"写入中"，
+        /// 且并行写冲突检测对同容器的另一个写 job 同样生效。
+        /// </summary>
+        [Fact]
+        public void MainThreadAccess_WhileSpanJobWrites_Throws()
+        {
+            var data = new NativeArray<long>(N, Allocator.Persistent);
+            System.Threading.Volatile.Write(ref s_claimReady, 0);
+            System.Threading.Volatile.Write(ref s_holdJob, 1);
+            try
+            {
+                var h = new SpanWriteJob { Data = data }.Schedule(N, InnerBatch);
+                AssertMainThreadAccessThrows(data, h, "being written by an active job");
             }
             finally
             {

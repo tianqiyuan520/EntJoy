@@ -18,6 +18,10 @@ namespace EntJoy
 
         public BitMask(ulong* bits, int length, int start)
         {
+            // 位图区间必须落在 int 可表示的范围里：_start 溢出会让下标算到相邻块。
+            if (length < 0) throw new ArgumentOutOfRangeException(nameof(length));
+            if (start < 0) throw new ArgumentOutOfRangeException(nameof(start));
+            if ((long)start + length > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(length));
             _bits = bits;
             _length = length;
             _start = start;
@@ -32,9 +36,9 @@ namespace EntJoy
             {
                 if (_bits == null) throw new InvalidOperationException("BitMask is not initialized.");
                 if ((uint)index >= (uint)_length) throw new IndexOutOfRangeException();
-                int absoluteIndex = _start + index;
-                int ulongIndex = absoluteIndex >> 6;
-                int bitOffset = absoluteIndex & 63;
+                long absoluteIndex = (long)_start + index;
+                int ulongIndex = (int)(absoluteIndex >> 6);
+                int bitOffset = (int)(absoluteIndex & 63);
                 return (_bits[ulongIndex] & (1UL << bitOffset)) != 0;
             }
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -42,9 +46,9 @@ namespace EntJoy
             {
                 if (_bits == null) throw new InvalidOperationException("BitMask is not initialized.");
                 if ((uint)index >= (uint)_length) throw new IndexOutOfRangeException();
-                int absoluteIndex = _start + index;
-                int ulongIndex = absoluteIndex >> 6;
-                int bitOffset = absoluteIndex & 63;
+                long absoluteIndex = (long)_start + index;
+                int ulongIndex = (int)(absoluteIndex >> 6);
+                int bitOffset = (int)(absoluteIndex & 63);
                 if (value)
                     _bits[ulongIndex] |= 1UL << bitOffset;
                 else

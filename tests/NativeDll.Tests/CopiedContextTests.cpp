@@ -32,12 +32,13 @@ namespace
         std::atomic<int>* calls;
         std::atomic<int>* bad;
         int offset;
-        bool explicitBatch;
+        int expectedBatchSize;
     };
     void ExecuteRange(void* raw, int first, int count)
     {
         auto& context = *static_cast<RangeContext*>(raw);
-        if (context.explicitBatch && (first % 64 != 0 || count != std::min(64, 1031 - first)))
+        int size = context.expectedBatchSize;
+        if (size > 0 && (first % size != 0 || count != std::min(size, 1031 - first)))
             context.bad->fetch_add(1);
         context.calls->fetch_add(1);
         for (int i = first; i < first + count; ++i)
@@ -47,7 +48,7 @@ namespace
         }
     }
 
-    void TestCopiedRanges()
+    void TestCopiedRanges(int batchSize, int expectedBatchSize)
     {
         for (int indexed : { 0, 1 })
         {
@@ -56,17 +57,17 @@ namespace
             std::atomic<int> calls{ 0 }, bad{ 0 };
             Gate gate;
             void* dependency = JobSystem_Schedule(&WaitForGate, &gate, nullptr, nullptr);
-            RangeContext source{ visits.data(), values.data(), &calls, &bad, 7, indexed == 0 };
+            RangeContext source{ visits.data(), values.data(), &calls, &bad, 7, indexed ? 0 : expectedBatchSize };
             void* handle = nullptr;
             Require(JobSystem_ScheduleParallelForCopiedContext(&ExecuteRange, &source, sizeof(source),
-                1031, 64, 0, indexed, dependency, &handle) == 0, "copied range submission");
+                1031, batchSize, 0, indexed, dependency, &handle) == 0, "copied range submission");
             std::memset(&source, 0, sizeof(source));
             gate.open.store(true, std::memory_order_release);
             JobSystem_Complete(handle);
             for (int i = 0; i < 1031; ++i)
                 Require(visits[i].load() == 1 && values[i] == i * 2 + 7, "copy survives source mutation and visits once");
             Require(bad.load() == 0, "explicit batch boundaries");
-            if (!indexed) Require(calls.load() == 17, "explicit batch callback count");
+            if (!indexed) Require(calls.load() == JobSystem::CeilDiv(1031, expectedBatchSize), "batch callback count");
             JobSystem_ReleaseHandle(handle);
             JobSystem_ReleaseHandle(dependency);
             JobSystem_DrainAll();
@@ -162,7 +163,14 @@ int main()
         }
     });
     Require(JobSystem_Initialize(2) == 0, "initialize");
-    TestCopiedRanges(); TestEmptyAndLarge(); TestFailureOwnership(); TestShutdownDrainsCopies();
+    TestCopiedRanges(64, 64);
+    JobSystem_ConfigureGuided(1, 4, 16);
+    TestCopiedRanges(64, 64);
+    TestCopiedRanges(-64, 64);
+    JobSystem_ConfigureGuided(1, 4, 1031);
+    TestCopiedRanges(0, 1031);
+    JobSystem_ConfigureGuided(0, 4, 16);
+    TestEmptyAndLarge(); TestFailureOwnership(); TestShutdownDrainsCopies();
     JobSystem_Shutdown(); done.store(true);
     std::puts("CopiedContextTests: ALL PASS");
 }

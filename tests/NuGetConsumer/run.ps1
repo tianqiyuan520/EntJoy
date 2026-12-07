@@ -1,109 +1,82 @@
-# NuGet consumer smoke test runner.
-#
-# What it does:
-#   1. stage the prebuilt native artifacts (tools/NativeDllCore -> artifacts/native/win-x64)
-#   2. pack the four EntJoy packages into artifacts/packages (the local feed)
-#   3. evict entjoy.* from the NuGet global cache so the local feed is really used
-#   4. restore + build + run tests/NuGetConsumer (PackageReference only, no repo path references)
-#
-# Usage:  powershell -NoProfile -ExecutionPolicy Bypass -File tests\NuGetConsumer\run.ps1
-# Exit:   0 = smoke test passed; non-zero = failed (build or assertion).
-#
-# Requires: .NET 8 SDK, CMake + MSVC (path 3 compiles NativeTranspiled.dll locally).
+param(
+    [switch] $PackArm64,
+    [switch] $UseExistingPackages,
+    [string] $PackageDir = (Join-Path $PSScriptRoot '..\..\artifacts\packages'),
+    [ValidateSet('X64', 'Arm64')]
+    [string] $Architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+)
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-Set-Location $repoRoot
-
-function Step($text) { Write-Host "`n=== $text ===" }
-
-$stageDir = Join-Path $repoRoot 'artifacts\native\win-x64'
-$packDir = Join-Path $repoRoot 'artifacts\packages'
-$cmakeBuild = Join-Path $repoRoot 'artifacts\native\cmake-build'
+$packageDir = [IO.Path]::GetFullPath($PackageDir)
 $packageVersion = ([xml](Get-Content (Join-Path $repoRoot 'src\Directory.Build.props') -Raw)).Project.PropertyGroup.EntJoyVersion
+if ($Architecture -ne [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture) {
+    throw "Run with a $Architecture PowerShell process to validate the $Architecture consumer."
+}
+$rid = "win-$($Architecture.ToLowerInvariant())"
+$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+$temp = Join-Path $tempRoot ('EntJoyConsumer_' + [Guid]::NewGuid().ToString('N'))
+$previousCache = $env:NUGET_PACKAGES
 
-# ---- 1) incrementally build and stage native artifacts from this revision ----
-Step 'staging prebuilt NativeDll (tools/NativeDllCore)'
-cmake -S tools/NativeDllCore -B $cmakeBuild -A x64 | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Host 'FAIL: cmake configure failed'; exit 1 }
-cmake --build $cmakeBuild --config Release | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Host 'FAIL: cmake build failed'; exit 1 }
-New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-Copy-Item (Join-Path $cmakeBuild 'Release\NativeDll.dll') $stageDir -Force
-Copy-Item (Join-Path $cmakeBuild 'Release\NativeDll.lib') $stageDir -Force
-
-# ---- 2) pack the four packages ----
-Step 'packing EntJoy packages'
-Remove-Item -Recurse -Force $packDir -ErrorAction SilentlyContinue
-foreach ($proj in @(
-        'src\EntJoy.Mathematics\EntJoy.Mathematics.csproj',
-        'src\EntJoy.Collections\EntJoy.Collections.csproj',
-        'src\EntJoy.Jobs\EntJoy.Jobs.csproj',
-        'src\EntJoy.ECS\EntJoy.ECS.csproj')) {
-    dotnet pack $proj -c Release --nologo 2>&1 | Select-String -Pattern '已成功创建包|Successfully created package|error' | ForEach-Object { Write-Host "  $_" }
-    if ($LASTEXITCODE -ne 0) { Write-Host "FAIL: pack failed for $proj"; exit 1 }
+function Invoke-Checked([string] $Command, [string[]] $Arguments) {
+    & $Command @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Command exited with code $LASTEXITCODE" }
 }
 
-# ---- 3) evict cached EntJoy packages ----
-Step 'evicting entjoy.* from the NuGet global cache'
-$cache = Join-Path $env:USERPROFILE '.nuget\packages'
-Get-ChildItem $cache -Directory -Filter 'entjoy.*' -ErrorAction SilentlyContinue | ForEach-Object {
-    Remove-Item -Recurse -Force $_.FullName
-    Write-Host "  removed $($_.Name)"
+function Build-NativeCore([string] $Platform, [string] $Directory) {
+    Invoke-Checked cmake @('-S', (Join-Path $repoRoot 'tools/NativeDllCore'), '-B', $Directory, '-A', $Platform)
+    Invoke-Checked cmake @('--build', $Directory, '--config', 'Release')
 }
 
-# ---- 4) restore + build + run the consumers ----
-#   tests\NuGetConsumer      : ECS consumer  (managed ECS + native JobSystem + transpiled chunk/entity/array jobs)
-#   tests\NuGetJobsConsumer  : Jobs-only consumer (PackageReference EntJoy.Jobs only, no EntJoy.ECS)
-Step 'running NuGet consumer smoke tests'
-$consumers = @('tests\NuGetConsumer', 'tests\NuGetJobsConsumer')
-$failed = @()
-
-foreach ($rel in $consumers) {
-    $consumerDir = Join-Path $repoRoot $rel
-    Write-Host "`n--- $rel"
-    Remove-Item -Recurse -Force (Join-Path $consumerDir 'bin'), (Join-Path $consumerDir 'obj') -ErrorAction SilentlyContinue
-    Push-Location $consumerDir
-    try {
-        dotnet build -c Release --nologo "-p:EntJoyPackageVersion=$packageVersion" | Select-String -Pattern '个错误|error' | ForEach-Object { Write-Host "  $_" }
-        if ($LASTEXITCODE -ne 0) { Write-Host "FAIL: build failed for $rel"; $failed += $rel; continue }
-
-        $exe = Join-Path $consumerDir ("bin\Release\net8.0\" + (Split-Path $rel -Leaf) + '.exe')
-        & $exe
-        if ($LASTEXITCODE -ne 0) { $failed += $rel }
-
-        # Publish outside the repository: native resolution must use the shipped files.
-        $publishDir = Join-Path ([IO.Path]::GetTempPath()) ('EntJoyConsumer_' + [Guid]::NewGuid().ToString('N'))
-        try {
-            dotnet publish -c Release --no-restore --nologo "-p:EntJoyPackageVersion=$packageVersion" -o $publishDir
-            if ($LASTEXITCODE -ne 0) { $failed += $rel; continue }
-            foreach ($library in 'NativeDll.dll', 'NativeTranspiled.dll') {
-                if (-not (Test-Path -LiteralPath (Join-Path $publishDir $library))) {
-                    throw "Published consumer is missing $library"
-                }
-            }
-            Push-Location $publishDir
-            try {
-                & (Join-Path $publishDir ((Split-Path $rel -Leaf) + '.exe'))
-                if ($LASTEXITCODE -ne 0) { $failed += $rel }
-            } finally { Pop-Location }
-        } finally {
-            $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-            $resolvedPublish = [IO.Path]::GetFullPath($publishDir)
-            if (-not $resolvedPublish.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
-                throw 'Publish cleanup escaped the temporary directory.'
-            }
-            if (Test-Path -LiteralPath $resolvedPublish) { Remove-Item -LiteralPath $resolvedPublish -Recurse -Force }
+try {
+    if (-not $UseExistingPackages) {
+        $x64 = Join-Path $temp 'x64'
+        $arm64 = Join-Path $temp 'arm64'
+        Build-NativeCore x64 $x64
+        if ($PackArm64) { Build-NativeCore ARM64 $arm64 }
+        foreach ($name in 'EntJoy.Mathematics', 'EntJoy.Collections', 'EntJoy.Jobs', 'EntJoy.ECS') {
+            Invoke-Checked dotnet @('pack', (Join-Path $repoRoot "src/$name/$name.csproj"), '-c', 'Release', '-o', $packageDir,
+                "-p:EntJoyNativeStageDir=$x64/Release/", "-p:EntJoyArm64NativeStageDir=$arm64/Release/", "-p:EntJoyPackArm64=$PackArm64")
         }
-    } finally {
-        Pop-Location
+    }
+
+    $env:NUGET_PACKAGES = Join-Path $temp 'packages'
+    New-Item -ItemType Directory -Path $temp -Force | Out-Null
+    $configPath = Join-Path $temp 'NuGet.Config'
+    $config = [xml](Get-Content (Join-Path $PSScriptRoot 'NuGet.Config') -Raw)
+    ($config.configuration.packageSources.add | Where-Object key -eq 'local-entjoy').value = $packageDir
+    $config.Save($configPath)
+    foreach ($name in 'NuGetConsumer', 'NuGetJobsConsumer') {
+        $source = Join-Path $repoRoot "tests/$name"
+        $consumer = Join-Path $temp $name
+        New-Item -ItemType Directory -Path $consumer | Out-Null
+        Copy-Item (Join-Path $source "$name.csproj"), (Join-Path $source '*.cs') $consumer
+        $project = Join-Path $consumer "$name.csproj"
+        $versionOption = "-p:EntJoyPackageVersion=$packageVersion"
+        Invoke-Checked dotnet @('restore', $project, '-r', $rid, '--configfile', $configPath,
+            '-p:SelfContained=false', $versionOption)
+
+        $build = Join-Path $consumer 'build-output'
+        Invoke-Checked dotnet @('build', $project, '-c', 'Release', '-r', $rid, '--self-contained', 'false', '--no-restore', '-o', $build, $versionOption)
+        Invoke-Checked (Join-Path $build "$name.exe") @($Architecture)
+
+        foreach ($library in 'NativeDll.dll', 'NativeTranspiled.dll') {
+            Move-Item -LiteralPath (Join-Path $build $library) -Destination (Join-Path $build "$library.hidden")
+        }
+        Invoke-Checked (Join-Path $build "$name.exe") @($Architecture, '--fallback')
+
+        $publish = Join-Path $temp "$name-publish"
+        Invoke-Checked dotnet @('publish', $project, '-c', 'Release', '-r', $rid, '--self-contained', 'false', '--no-restore', '-o', $publish, $versionOption)
+        Invoke-Checked (Join-Path $publish "$name.exe") @($Architecture)
     }
 }
-
-Write-Host ''
-if ($failed.Count -eq 0) {
-    Write-Host 'PASS: NuGet consumer smoke tests (ECS + Jobs-only).'
-    exit 0
+finally {
+    $env:NUGET_PACKAGES = $previousCache
+    if (Test-Path -LiteralPath $temp) {
+        $resolvedTemp = (Resolve-Path -LiteralPath $temp).Path
+        if (-not $resolvedTemp.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Consumer cleanup escaped the temporary directory.'
+        }
+        Remove-Item -LiteralPath $resolvedTemp -Recurse -Force
+    }
 }
-Write-Host ("FAIL: " + ($failed -join ', '))
-exit 1

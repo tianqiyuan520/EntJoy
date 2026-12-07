@@ -80,8 +80,49 @@ namespace EntJoy.ECS.Tests
         }
     }
 
+    [Write(typeof(Position))]
+    [Order(0)]
+    public struct ImplicitStateProducerSystem : ISystem, ISystemWithState
+    {
+        public void OnUpdate(ref SystemState state) =>
+            new SlowProducerJob().Schedule(new QueryBuilder().WithAll<Position>());
+    }
+
+    [Write(typeof(Position))]
+    [Order(0)]
+    public struct MixedStateProducerSystem : ISystem, ISystemWithState
+    {
+        private struct IndependentJob : IJob { public void Execute() { } }
+
+        public void OnUpdate(ref SystemState state)
+        {
+            new SlowProducerJob().Schedule(new QueryBuilder().WithAll<Position>());
+            var independent = new IndependentJob();
+            state.Dependency = JobScheduler.Schedule(ref independent);
+        }
+    }
+
     public class SystemDependencyTests
     {
+        [DisableAutoCreation]
+        private struct CompleteImplicitDependencySystem : ISystem, ISystemWithState
+        {
+            public static string? ObservedFailure;
+
+            public void OnUpdate(ref SystemState state)
+            {
+                new FailedChunkJob().Schedule(new QueryBuilder().WithAll<Position>());
+                try { state.CompleteDependency(); }
+                catch (InvalidOperationException e) { ObservedFailure = e.Message; }
+            }
+        }
+
+        private struct FailedChunkJob : IJobChunk
+        {
+            public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask enabledMask)
+                => throw new InvalidOperationException("implicit-schedule-failure");
+        }
+
         static SystemDependencyTests()
         {
             TestBackend.EnsureInitialized(4);
@@ -132,6 +173,57 @@ namespace EntJoy.ECS.Tests
             Assert.Equal(0, CheckConsumerJob.Violations);
 
             world.Dispose();
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void StatefulSystem_PublishesImplicitlyScheduledJob(bool alsoSchedulesExplicitJob)
+        {
+            using var world = new World("ImplicitState");
+            world.EntityManager.NewEntity(typeof(Position));
+            var runner = new SystemRunner(world);
+            if (alsoSchedulesExplicitJob) runner.RegisterSystem<MixedStateProducerSystem>();
+            else runner.RegisterSystem<ImplicitStateProducerSystem>();
+            runner.RegisterSystem<CheckConsumerSystem>();
+            SlowProducerJob.Started = 0;
+            SlowProducerJob.Finished = 0;
+            CheckConsumerJob.Violations = 0;
+
+            runner.Update();
+
+            Assert.Equal(0, CheckConsumerJob.Violations);
+        }
+
+        private struct NoopChunkJob : IJobChunk
+        {
+            public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask enabledMask) { }
+        }
+
+        [Fact]
+        public void EmptyChunkSchedule_ForwardsTheInputDependency()
+        {
+            using var world = new World("EmptyChunkDependency");
+            world.EntityManager.NewEntity(typeof(Position));
+            var input = new NoopChunkJob().Schedule(new QueryBuilder().WithAll<Position>(), world);
+            var output = new NoopChunkJob().Schedule(new QueryBuilder().WithAll<Velocity>(), world, input);
+
+            Assert.Equal(input, output);
+            output.Complete();
+        }
+
+        [Fact]
+        public void CompleteDependency_ObservesImplicitJobInsideOnUpdate()
+        {
+            using var world = new World("CompleteImplicitDependency");
+            world.EntityManager.NewEntity(typeof(Position));
+            var runner = new SystemRunner(world);
+            runner.RegisterSystem<CompleteImplicitDependencySystem>();
+            CompleteImplicitDependencySystem.ObservedFailure = null;
+
+            runner.Update();
+
+            Assert.Equal("implicit-schedule-failure", CompleteImplicitDependencySystem.ObservedFailure);
         }
     }
 }

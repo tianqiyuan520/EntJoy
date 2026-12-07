@@ -26,6 +26,8 @@ namespace EntJoy.JobSystem
         LayoutMismatch,
         /// <summary>无法排空在飞 job（当前 NativeDll 没有排空导出），且未显式放行。</summary>
         DrainNotAvailable,
+        RegistrationFailed,
+        Busy,
     }
 
     /// <summary>热重载的结果：句柄换没换 + 为什么被拒。</summary>

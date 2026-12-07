@@ -48,7 +48,7 @@ namespace EntJoy.ECS
                 Debug.Assert(_stride == arch.Types[_componentIndex].Size, "ComponentLookup<T> stride mismatch");
             }
 
-            var chunk = arch.ChunkList[chunkIndex];
+            var chunk = arch.ChunkListInternal[chunkIndex];
             if (chunk.MemoryBlock != _chunk.MemoryBlock)
             {
                 _chunk = chunk;

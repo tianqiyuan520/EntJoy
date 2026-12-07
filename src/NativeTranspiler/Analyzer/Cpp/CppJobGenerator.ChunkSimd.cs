@@ -8,6 +8,8 @@ using System.Text.RegularExpressions;
 using NativeTranspiler.Analyzer.Common;
 using System;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer
 {
     public static partial class CppJobGenerator
@@ -145,7 +147,7 @@ namespace NativeTranspiler.Analyzer
                     || SymbolEqualityComparer.Default.Equals(field.ContainingType, jobType)) continue;
                 string type = NativeTranspiler.MapCSharpTypeToCpp(field.Type);
                 // 标量与 2 分量向量（float2/int2/uint2）可向量化；uint2 与 int2 共用寄存器类型。
-                if (type != "int" && type != "unsigned int" && type != "float"
+                if (type is not ("int" or "unsigned int" or "float" or "double")
                     && !SimdVectorTypes.IsPair(type)) return false;
             }
             foreach (var inner in nodes.OfType<ForStatementSyntax>())
@@ -258,7 +260,8 @@ namespace NativeTranspiler.Analyzer
                         var access = SyntaxFactory.MemberAccessExpression(SyntaxKind.SimpleMemberAccessExpression, read, SyntaxFactory.IdentifierName(slot.Symbol.Name));
                         output.Add(SyntaxFactory.LocalDeclarationStatement(SyntaxFactory.VariableDeclaration(
                             SourceSyntax.WithOrigin(SyntaxFactory.ParseTypeName(slot.Symbol.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)), slot.Source))
-                            .AddVariables(SyntaxFactory.VariableDeclarator(slot.Name).WithInitializer(SyntaxFactory.EqualsValueClause(access)))));
+                            .AddVariables(SyntaxFactory.VariableDeclarator(slot.Name)
+                                .WithInitializer(SyntaxFactory.EqualsValueClause(SourceSyntax.WithOrigin(access, slot.Source))))));
                     }
                 }
                 else output.Add((StatementSyntax)rewrite.Visit(statement)!);
@@ -408,17 +411,10 @@ namespace NativeTranspiler.Analyzer
             INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb,
             bool useFastMath, NativeTranspiler.SimdMathPrecision simdMathPrecision)
         {
-            // Output function signature (same as GenerateChunkFunctionStandard)
             bool usesSendEvent = JobUsesSendEvent(jobStruct, compilation);
-            var chunkParams = BuildChunkJobParameters(jobStruct, includeHeader: usesSendEvent);
-            var singleFuncName = GetCppJobFunctionName(jobStruct);
-            sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {singleFuncName}({chunkParams})");
-            sb.AppendLine("{");
-            AppendLocalVariableDeclarations(jobStruct, sb, compilation: compilation);
-            sb.AppendLine("    EntityMatchMask __queryMask(__chunkData->filter, __chunkData->entityCount);");
-            sb.AppendLine("    if (!__queryMask.HasMatches()) return;");
+            AppendChunkEntryPrologue(jobStruct, compilation, sb, usesSendEvent);
 
-                var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
+                var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
                 var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
                 if (methodSyntax?.Body == null) throw new InvalidOperationException("Chunk SIMD Execute requires a block body.");
                 var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
@@ -429,13 +425,11 @@ namespace NativeTranspiler.Analyzer
 
                 if (string.IsNullOrEmpty(entityLoopIv) || chunkArrays.Count == 0 || usesSendEvent)
                 {
-                    sb.AppendLine("    // Scalar chunk body: preserve source control flow and semantic binding.");
+                    AppendAt(sb, 1, "// Scalar chunk body: preserve source control flow and semantic binding.");
                     // Fallback: use scalar translator
                     // （usesSendEvent：SendEvent 无法在 SimdControlFlowGenerator 中翻译，
                     //   必须用 CppChunkStatementTranslator 标量路径，它完整支持 SendEvent 拦截）
-                    var requiredTypes = CollectChunkNativeArrayTypes(jobStruct, compilation);
-                    var sharedTypes = CollectSharedComponentTypes(jobStruct, compilation);
-                    var translator = new CppChunkStatementTranslator(semanticModel, jobStruct, requiredTypes, sharedTypes, useFastMath);
+                    var translator = CreateChunkTranslator(semanticModel, jobStruct, compilation, useFastMath);
                     sb.Append(translator.Translate(methodSyntax.Body));
                     // 闭合函数体（fallback 提前 return，需手动补结尾括号）
                     sb.AppendLine("}");
@@ -445,10 +439,10 @@ namespace NativeTranspiler.Analyzer
                                 // 2. Generate C++ prelude
                 foreach (var (name, elemType, compIdx) in chunkArrays)
                 {
-                    sb.AppendLine($"    auto* {name}_ptr = reinterpret_cast<{elemType}*>(__chunkData->requiredComponentArrays[{compIdx}]);");
-                    sb.AppendLine($"    int {name}_length = __chunkData->entityCount;");
+                    AppendAt(sb, 1, $"auto* {name}_ptr = reinterpret_cast<{elemType}*>(__chunkData->requiredComponentArrays[{compIdx}]);");
+                    AppendAt(sb, 1, $"int {name}_length = __chunkData->entityCount;");
                 }
-                sb.AppendLine("    int __entity_count = __chunkData->entityCount;");
+                AppendAt(sb, 1, "int __entity_count = __chunkData->entityCount;");
 
                 // 连续列 + 单向量字段的实体体：按标量槽摊平，整宽连续读写。
                 // 结构体步长下的逐字段取数只能编成 gather，而这里每个实体恰好占 slots 个连续标量。
@@ -471,13 +465,13 @@ namespace NativeTranspiler.Analyzer
                 var nativeArrayParams = BuildChunkArrayNativeArrayParams(chunkArrays);
 
                                 // 5. Generate SIMD batch loop
-                sb.AppendLine("    int __simd_end = (__entity_count / NSIMD_WIDTH) * NSIMD_WIDTH;");
-                sb.AppendLine("    if (__simd_end > 0)");
-                sb.AppendLine("    {");
-                sb.AppendLine("        simd_value<int> v_base = simd_value<int>::sequence(0);");
-                sb.AppendLine("        for (int si = 0; si < __simd_end; si += NSIMD_WIDTH)");
-                sb.AppendLine("        {");
-                sb.AppendLine("            simd_value<int> v_i = v_base + si;");
+                AppendAt(sb, 1, "int __simd_end = (__entity_count / NSIMD_WIDTH) * NSIMD_WIDTH;");
+                AppendAt(sb, 1, "if (__simd_end > 0)");
+                AppendAt(sb, 1, "{");
+                AppendAt(sb, 2, "simd_value<int> v_base = simd_value<int>::sequence(0);");
+                AppendAt(sb, 2, "for (int si = 0; si < __simd_end; si += NSIMD_WIDTH)");
+                AppendAt(sb, 2, "{");
+                AppendAt(sb, 3, "simd_value<int> v_i = v_base + si;");
 
             // 6. SimdControlFlowGenerator on modified body
             var simdGen = new SimdControlFlowGenerator(
@@ -493,11 +487,11 @@ namespace NativeTranspiler.Analyzer
             string simdBody = simdGen.Generate(modifiedBody);
             foreach (var line in simdBody.Split('\n'))
                 if (!string.IsNullOrWhiteSpace(line))
-                    sb.AppendLine($"            {line.TrimEnd()}");
+                    AppendAt(sb, 3, $"{line.TrimEnd()}");
 
-            sb.AppendLine("        __simd_exit: ;");
-            sb.AppendLine("        }");
-            sb.AppendLine("    }");
+            AppendAt(sb, 2, "__simd_exit: ;");
+            AppendAt(sb, 2, "}");
+            AppendAt(sb, 1, "}");
 
             // 7. Scalar remainder loop
             GenerateChunkFunctionRemainder(jobStruct, compilation, sb, useFastMath, chunkArrays, entityLoopIv);
@@ -518,11 +512,11 @@ namespace NativeTranspiler.Analyzer
             if (!TryBuildFlattenedSlotBody(methodSyntax, entityLoopIv, chunkArrays, useFastMath, jobStruct, compilation,
                     semanticModel, out var statements, out var assertions, out int slots)) return false;
             foreach (var assertion in assertions) sb.AppendLine("    " + assertion);
-            sb.AppendLine($"    int __flat_end = __entity_count * {slots};");
-            sb.AppendLine("    for (int __flat = 0; __flat < __flat_end; ++__flat)");
-            sb.AppendLine("    {");
+            AppendAt(sb, 1, $"int __flat_end = __entity_count * {slots};");
+            AppendAt(sb, 1, "for (int __flat = 0; __flat < __flat_end; ++__flat)");
+            AppendAt(sb, 1, "{");
             foreach (var statement in statements) sb.AppendLine("        " + statement);
-            sb.AppendLine("    }");
+            AppendAt(sb, 1, "}");
             return true;
         }
 
@@ -713,51 +707,8 @@ namespace NativeTranspiler.Analyzer
                 emitted.Add(line.Trim());
             }
             if (scalarLayout)
-            {
-                // 各槽语句必须同构：字段名与列名归一后文本一致，才能用一条语句跑遍所有槽。
-                // 只差数值常量时，常量按 `__flat % slots` 取对应槽的值。
-                string canonical = null;
-                bool identical = true;
-                var literalsPerSlot = new List<List<string>>();
-                foreach (var line in emitted)
-                {
-                    var literals = new List<string>();
-                    string skeleton = System.Text.RegularExpressions.Regex.Replace(line, NumberLiteralPattern,
-                        match => { literals.Add(match.Value); return "@"; });
-                    if (canonical == null) canonical = skeleton;
-                    else if (canonical != skeleton) return false;
-                    if (line != emitted[0]) identical = false;
-                    literalsPerSlot.Add(literals);
-                }
-                if (!identical)
-                {
-                    if (emitted.Count != slots) return false;
-                    int literalCount = literalsPerSlot[0].Count;
-                    if (literalsPerSlot.Any(literals => literals.Count != literalCount)) return false;
-                    var builder = new System.Text.StringBuilder();
-                    int cursor = 0;
-                    for (int index = 0; index < canonical.Length; index++)
-                    {
-                        if (canonical[index] != '@') { builder.Append(canonical[index]); continue; }
-                        // 逐槽取值：`(__flat % slots == 1 ? a1 : a0)`，槽 0 作为兜底。
-                        builder.Append("(__flat % ").Append(slots).Append(" == 0 ? ")
-                            .Append(literalsPerSlot[0][cursor]);
-                        for (int slot = 1; slot < slots; slot++)
-                        {
-                            builder.Append(" : (__flat % ").Append(slots).Append(" == ").Append(slot)
-                                .Append(" ? ").Append(literalsPerSlot[slot][cursor]).Append(')');
-                        }
-                        builder.Append(')');
-                        cursor++;
-                    }
-                    emitted.Clear();
-                    emitted.Add(builder.ToString());
-                }
-                else if (emitted.Count > 1)
-                {
-                    emitted.RemoveRange(1, emitted.Count - 1);
-                }
-            }
+            if (scalarLayout && !TryCanonicalizeSlotStatements(emitted, slots))
+                return false;
             if (emitted.Count == 0)
                 emitted.Add($"{flatTarget} = (({scalarType}*){sourceColumn}_ptr)[__flat];");
 
@@ -861,7 +812,7 @@ namespace NativeTranspiler.Analyzer
             List<(string name, string elemType, int compIndex)> chunkArrays,
             string entityLoopIv)
         {
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
             if (methodSyntax?.Body == null) return;
             var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
@@ -928,6 +879,55 @@ namespace NativeTranspiler.Analyzer
 
             sb.Append(CodeIndent.Shift(scalarBody, 1));
         }
+        /// <summary>
+        /// 把各槽语句归一成一条：文本完全一致时留一条；只差数值常量时按 `__flat % slots` 取对应槽的值。
+        /// </summary>
+        private static bool TryCanonicalizeSlotStatements(List<string> emitted, int slots)
+        {
+            // 各槽语句必须同构：字段名与列名归一后文本一致，才能用一条语句跑遍所有槽。
+            // 只差数值常量时，常量按 `__flat % slots` 取对应槽的值。
+            string canonical = null;
+            bool identical = true;
+            var literalsPerSlot = new List<List<string>>();
+            foreach (var line in emitted)
+            {
+                var literals = new List<string>();
+                string skeleton = System.Text.RegularExpressions.Regex.Replace(line, NumberLiteralPattern,
+                    match => { literals.Add(match.Value); return "@"; });
+                if (canonical == null) canonical = skeleton;
+                else if (canonical != skeleton) return false;
+                if (line != emitted[0]) identical = false;
+                literalsPerSlot.Add(literals);
+            }
+            if (!identical)
+            {
+                if (emitted.Count != slots) return false;
+                int literalCount = literalsPerSlot[0].Count;
+                if (literalsPerSlot.Any(literals => literals.Count != literalCount)) return false;
+                var builder = new System.Text.StringBuilder();
+                int cursor = 0;
+                for (int index = 0; index < canonical.Length; index++)
+                {
+                    if (canonical[index] != '@') { builder.Append(canonical[index]); continue; }
+                    // 逐槽取值：`(__flat % slots == 1 ? a1 : a0)`，槽 0 作为兜底。
+                    builder.Append("(__flat % ").Append(slots).Append(" == 0 ? ")
+                        .Append(literalsPerSlot[0][cursor]);
+                    for (int slot = 1; slot < slots; slot++)
+                    {
+                        builder.Append(" : (__flat % ").Append(slots).Append(" == ").Append(slot)
+                            .Append(" ? ").Append(literalsPerSlot[slot][cursor]).Append(')');
+                    }
+                    builder.Append(')');
+                    cursor++;
+                }
+                emitted.Clear();
+                emitted.Add(builder.ToString());
+            }
+            else if (emitted.Count > 1)
+            {
+                emitted.RemoveRange(1, emitted.Count - 1);
+            }
+            return true;
+        }
     }
 }
-

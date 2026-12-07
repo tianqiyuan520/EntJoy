@@ -14,6 +14,19 @@ namespace NativeTranspiler.Analyzer.Common
     public static class AttributeHelper
     {
         private const string AttributeName = Config.NativeTranspileAttribute;
+
+        internal static bool UsesIspc(ISymbol symbol, INamedTypeSymbol? attribute, Compilation compilation)
+            => IsIspcBackend(symbol, attribute) && !SystemMathCall.RequiresScalar(symbol, compilation);
+
+        internal static bool UsesIspcTasks(ISymbol symbol, INamedTypeSymbol? attribute, Compilation compilation)
+            => HasUseISPC_MT(symbol, attribute) && UsesIspc(symbol, attribute, compilation);
+
+        internal static NativeTranspiler.AutoSIMD GetEffectiveAutoSimd(ISymbol symbol, INamedTypeSymbol? attribute, Compilation compilation)
+        {
+            var requested = GetAutoSIMD(symbol, attribute);
+            return requested == NativeTranspiler.AutoSIMD.Enabled && SystemMathCall.RequiresScalar(symbol, compilation)
+                ? NativeTranspiler.AutoSIMD.Disabled : requested;
+        }
         private const string AttributeNamespace = "NativeTranspiler";
 
         /// <summary>
@@ -68,10 +81,10 @@ namespace NativeTranspiler.Analyzer.Common
         /// </summary>
         public static NativeTranspiler.IspcMathLib GetMathLib(ISymbol symbol, INamedTypeSymbol? attrSymbol)
         {
-            if (attrSymbol == null) return NativeTranspiler.IspcMathLib.fast;
+            if (attrSymbol == null) return NativeTranspiler.IspcMathLib.system;
             var attrData = symbol.GetAttributes().FirstOrDefault(ad =>
                 SymbolEqualityComparer.Default.Equals(ad.AttributeClass, attrSymbol));
-            if (attrData == null) return NativeTranspiler.IspcMathLib.fast;
+            if (attrData == null) return NativeTranspiler.IspcMathLib.system;
 
             foreach (var namedArg in attrData.NamedArguments)
                 if (namedArg.Key == "MathLib")
@@ -80,7 +93,7 @@ namespace NativeTranspiler.Analyzer.Common
                     if (val.HasValue) return (NativeTranspiler.IspcMathLib)val.Value;
                 }
 
-            return NativeTranspiler.IspcMathLib.fast;
+            return NativeTranspiler.IspcMathLib.system;
         }
 
         public static NativeTranspiler.CppMathLib GetCppMathLib(ISymbol symbol, INamedTypeSymbol? attrSymbol)
@@ -128,12 +141,16 @@ namespace NativeTranspiler.Analyzer.Common
         /// <summary>
         /// 读取 MathPrecision 参数：SIMD 数学函数精度等级
         /// </summary>
-        public static NativeTranspiler.SimdMathPrecision GetMathPrecision(ISymbol symbol, INamedTypeSymbol? attrSymbol)
+        public static NativeTranspiler.SimdMathPrecision GetMathPrecision(ISymbol symbol, INamedTypeSymbol? attrSymbol,
+            NativeTranspiler.SimdMathPrecision defaultPrecision = NativeTranspiler.SimdMathPrecision.IEEE)
+            => GetExplicitMathPrecision(symbol, attrSymbol) ?? defaultPrecision;
+
+        internal static NativeTranspiler.SimdMathPrecision? GetExplicitMathPrecision(ISymbol symbol, INamedTypeSymbol? attrSymbol)
         {
-            if (attrSymbol == null) return NativeTranspiler.SimdMathPrecision.Fastest;
+            if (attrSymbol == null) return null;
             var attrData = symbol.GetAttributes().FirstOrDefault(ad =>
                 SymbolEqualityComparer.Default.Equals(ad.AttributeClass, attrSymbol));
-            if (attrData == null) return NativeTranspiler.SimdMathPrecision.Fastest;
+            if (attrData == null) return null;
 
             foreach (var namedArg in attrData.NamedArguments)
                 if (namedArg.Key == "MathPrecision")
@@ -142,7 +159,7 @@ namespace NativeTranspiler.Analyzer.Common
                     if (val.HasValue) return (NativeTranspiler.SimdMathPrecision)val.Value;
                 }
 
-            return NativeTranspiler.SimdMathPrecision.Fastest;
+            return null;
         }
 
         // 辅助方法
@@ -177,5 +194,8 @@ namespace NativeTranspiler.Analyzer.Common
 
             return defaultValue;
         }
-    }
+
+        /// <summary>这个符号是否走 ISPC 后端（未标注即按 C++ 处理）。</summary>
+        public static bool IsIspcBackend(ISymbol symbol, INamedTypeSymbol? attrSymbol)
+            => attrSymbol != null && GetBackendTarget(symbol, attrSymbol) == NativeTranspiler.BackendTarget.Ispc;    }
 }

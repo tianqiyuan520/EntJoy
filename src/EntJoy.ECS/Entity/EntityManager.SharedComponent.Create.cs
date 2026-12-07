@@ -24,14 +24,20 @@ namespace EntJoy.ECS
             {
                 var targetArch = GetOrCreateArchetype(types);
                 if (sharedValues == null || sharedValues.Length == 0)
-                    return CreateEntityInChunk(targetArch, -1);
+                {
+                    var emptySharedEntity = CreateEntityInChunk(targetArch, -1);
+                    DispatchAddedForNewEntity(emptySharedEntity, targetArch, types);
+                    return emptySharedEntity;
+                }
 
                 ResolveSharedSlots(targetArch, sharedValues,
                     out bool[] slotSet, out object[] slotValue, out int[] managedIdx);
 
                 int chunkIdx = FindExistingChunkForShared(targetArch, slotSet, managedIdx, slotValue);
                 if (chunkIdx == -1) chunkIdx = CreateSharedChunk(targetArch, slotSet, slotValue, managedIdx);
-                return CreateEntityInChunk(targetArch, chunkIdx);
+                var created = CreateEntityInChunk(targetArch, chunkIdx);
+                DispatchAddedForNewEntity(created, targetArch, types);
+                return created;
             }
         }
 
@@ -46,17 +52,27 @@ namespace EntJoy.ECS
             for (int s = 0; s < sharedValues.Length; s++)
             {
                 var (stype, svalue) = sharedValues[s];
-                if (svalue == null)
-                    throw new ArgumentNullException(nameof(sharedValues), $"Shared value for {stype} cannot be null.");
                 int compIdx = arch.GetComponentTypeIndex(ComponentTypeManager.GetComponentType(stype));
                 var ct = arch.Types[compIdx];
                 if (!ct.IsShared)
                     throw new ArgumentException(
                         $"Type {stype.FullName} is not an ISharedComponentData. Only shared components can take an initial value.",
                         nameof(sharedValues));
+                if (svalue == null && !ct.IsManagedShared)
+                    throw new ArgumentNullException(nameof(sharedValues), $"Shared value for {stype} cannot be null.");
+                if (svalue != null && svalue.GetType() != ct.Type)
+                    throw new ArgumentException(
+                        $"Shared value for {stype.FullName} must be of type {ct.Type.FullName}; got {svalue.GetType().FullName}.",
+                        nameof(sharedValues));
                 slotSet[compIdx] = true;
                 slotValue[compIdx] = svalue;
                 if (ct.IsManagedShared) managedIdx[compIdx] = FindOrAddManagedValue(ct.Id, svalue);
+            }
+            for (int c = 0; c < arch.ComponentCount; c++)
+            {
+                var ct = arch.Types[c];
+                if (!ct.IsShared || slotSet[c]) continue;
+                SetDefaultSharedSlot(ct, c, slotSet, slotValue, managedIdx);
             }
         }
 
@@ -64,7 +80,7 @@ namespace EntJoy.ECS
         private int CreateSharedChunk(Archetype arch, bool[] slotSet, object[] slotValue, int[] managedIdx)
         {
             int chunkIdx = arch.CreateChunk();
-            var newChunk = arch.ChunkList[chunkIdx];
+            var newChunk = arch.ChunkListInternal[chunkIdx];
             for (int i = 0; i < arch.ComponentCount; i++)
             {
                 if (!slotSet[i]) continue;
@@ -74,6 +90,49 @@ namespace EntJoy.ECS
             return chunkIdx;
         }
 
+        // 未指定 shared 值的创建入口必须落到默认 shared 组合的块，不能沿用任意末块的分组。
+        private int FindOrCreateDefaultSharedChunk(Archetype arch)
+        {
+            var slotSet = new bool[arch.ComponentCount];
+            var slotValue = new object[arch.ComponentCount];
+            var managedIdx = new int[arch.ComponentCount];
+            for (int c = 0; c < arch.ComponentCount; c++)
+            {
+                var type = arch.Types[c];
+                if (!type.IsShared) continue;
+                SetDefaultSharedSlot(type, c, slotSet, slotValue, managedIdx);
+            }
+            int chunkIdx = FindExistingChunkForShared(arch, slotSet, managedIdx, slotValue);
+            return chunkIdx >= 0 ? chunkIdx : CreateSharedChunk(arch, slotSet, slotValue, managedIdx);
+        }
+
+        // 默认 shared 槽位：blittable 使用 default(T)，managed 使用保留索引 0。
+        private static void SetDefaultSharedSlot(ComponentType type, int componentIndex, bool[] slotSet,
+            object[] slotValue, int[] managedIdx)
+        {
+            slotSet[componentIndex] = true;
+            if (type.IsManagedShared)
+                managedIdx[componentIndex] = 0;
+            else
+                slotValue[componentIndex] = Activator.CreateInstance(type.Type);
+        }
+
+        private void AddNewEntityWithDefaultShared(Archetype arch, Entity entity, ref int sharedChunk,
+            out int chunkIndex, out int slot)
+        {
+            if (!arch.HasSharedColumns)
+            {
+                arch.AddEntity(entity, out chunkIndex, out slot);
+                return;
+            }
+            var chunks = arch.ChunkListInternal;
+            if (sharedChunk < 0 || chunks[sharedChunk].EntityCount >= chunks[sharedChunk].Capacity)
+                sharedChunk = FindOrCreateDefaultSharedChunk(arch);
+            arch.AddEntityToChunk(entity, sharedChunk);
+            chunkIndex = sharedChunk;
+            slot = chunks[sharedChunk].EntityCount - 1;
+        }
+
         // 登记新实体的位置、版本与查询失效；chunkIdx 为 -1 时由原型挑一个可容纳的块。
         private Entity CreateEntityInChunk(Archetype arch, int chunkIdx)
         {
@@ -81,15 +140,18 @@ namespace EntJoy.ECS
             int chunk, slot;
             if (chunkIdx < 0)
             {
-                arch.AddEntity(entity, out chunk, out slot);
+                int sharedChunk = -1;
+                AddNewEntityWithDefaultShared(arch, entity, ref sharedChunk, out chunk, out slot);
             }
             else
             {
                 arch.AddEntityToChunk(entity, chunkIdx);
                 chunk = chunkIdx;
-                slot = arch.ChunkList[chunkIdx].EntityCount - 1;
+                slot = arch.ChunkListInternal[chunkIdx].EntityCount - 1;
             }
-            UpdateEntityLocation(entity.Id, arch, chunk, slot);
+            // 位置与版本必须和 blittable 定位表同一次写入：漏写 version 会让该实体在 ECB/原生写入
+            // 的版本校验里永远判旧（写入被静默丢弃）。复用的实体 id 尤其会踩到。
+            UpdateEntityLocation(entity.Id, arch, chunk, slot, entity.Version);
             GetEntityInfoRef(entity.Id).Version = entity.Version;
             InvalidateStructuralQueries();
             return entity;
@@ -120,7 +182,7 @@ namespace EntJoy.ECS
                     : FindChunkWithBlittableBoxed(arch, singleIdx, slotValue[singleIdx], singleCt.Type);
             }
 
-            var list = arch.ChunkList;
+            var list = arch.ChunkListInternal;
             for (int i = 0; i < list.Count; i++)
             {
                 if (list[i].MemoryBlock == excluded) continue;

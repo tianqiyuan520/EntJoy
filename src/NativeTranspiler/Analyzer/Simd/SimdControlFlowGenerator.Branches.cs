@@ -15,234 +15,77 @@ namespace NativeTranspiler.Analyzer
 
         private void GenerateIfStatement(IfStatementSyntax stmt)
         {
-            var conditions = new List<string>();
-            var current = stmt;
-            StatementSyntax? elseBody = null;
-            SimdMask savedMask = SimdMask.Empty;
-            bool savedMaskEmitted = false;
-            // 已处理分支的条件按顺序排除，后续分支只接收尚未命中的 lane。
-            string excludedMaskVar = null;
-            // excludedCount = excludedMaskVar 已包含的条件个数（= conditions.Count 在上一分支时的值）
-            int excludedCount = 0;
-
             foreach (var name in AnalyzeModifiedVars(stmt))
                 PredeclareBranchVar(name);
 
-            while (true)
+            SimdMask entry = _currentMask;
+            if (_isUniformScalarLoop && stmt.Else == null && IsSingleContinue(stmt.Statement))
             {
-                string condExpr = TranslateCondition(current.Condition);
-
-                // Docs-style uniform scalar: invert bad condition, narrow mask, continue when all dead.
-                //   Skip __cond_N, skip savedMask (all_true is redundant), go straight to __good_N.
-                if (_isUniformScalarLoop && IsSingleContinue(current.Statement))
+                string active = $"__good_{_labelCounter++}";
+                AppendLine($"simd_mask {active} = {entry} & ~({TranslateCondition(stmt.Condition)});");
+                _currentMask = active;
+                if (_loopStack.Count > 0 && _loopStack.Peek().TrackerVar.IsEmpty)
                 {
-                    string goodExpr = $"simd_mask{{ n_not_mask({CppIntegerSemantics.MemberOperand(condExpr)}.m) }}";
-                    string goodName = $"__good_{_labelCounter++}";
-                    AppendLine($"simd_mask {goodName} = {goodExpr};");
-                    // Combine with previous mask to narrow unfound lanes
-                    SimdMask prev = savedMask.IsEmpty ? _currentMask : savedMask;
-                    if (!prev.IsAllTrue)
-                    {
-                        string combined = $"simd_mask{{ n_and_mask({prev}.m, {goodName}.m) }}";
-                        AppendLine($"{goodName} = {combined};");
-                    }
-                    _currentMask = goodName;
-                    // inside an UNROLLED loop there is no real C++ loop, so a
-                    //   `continue;` would jump to the outermost batch loop (for si), skipping
-                    //   the remaining unrolled iterations AND the final store — output all zeros.
-                    //   Unrolled-loop frames have an empty TrackerVar (see GenerateUnrolledLoop);
-                    //   real scalar-for frames carry a non-empty saved-mask tracker.
-                    if (_loopStack.Count > 0 && _loopStack.Peek().TrackerVar.IsEmpty)
-                    {
-                        string contTarget = _loopStack.Peek().ContinueLabel;
-                        _gotoTargets.Add(contTarget);
-                        AppendLine($"if (!{_currentMask}.any_true()) {{ goto {contTarget}; }}");
-                    }
-                    else
-                    {
-                        AppendLine($"if (!{_currentMask}.any_true()) {{ continue; }}");
-                    }
-                    savedMask = goodName;
+                    string label = _loopStack.Peek().ContinueLabel;
+                    _gotoTargets.Add(label);
+                    AppendLine($"if (!{active}.any_true()) {{ goto {label}; }}");
                 }
                 else
+                    AppendLine($"if (!{active}.any_true()) {{ continue; }}");
+                return;
+            }
+
+            SimdMask remaining = entry;
+            for (var branch = stmt; ; )
+            {
+                _currentMask = remaining;
+                string condition = TranslateCondition(branch.Condition);
+                string matched = $"__cond_{_maskCounter++}";
+                AppendLine($"simd_mask {matched} = {condition};");
+                string active = matched;
+                if (!remaining.IsAllTrue)
                 {
-                    bool isAllTrue = _currentMask.IsAllTrue;
-
-                    // When all_true: skip emitting savedMask, but register it for restore
-                    if (!isAllTrue)
-                    {
-                        if (!savedMaskEmitted)
-                        {
-                            if (_currentMask.IsNamedVar)
-                            {
-                                savedMask = _currentMask;
-                            }
-                            else
-                            {
-                                savedMask = $"__mask_{_maskCounter++}";
-                                AppendLine($"simd_mask {savedMask} = {_currentMask};");
-                            }
-                            savedMaskEmitted = true;
-                        }
-                    }
-                    else
-                    {
-                        // Sentinel: no emit needed, but restore will set _currentMask=all_true()
-                        savedMask = SimdMask.AllTrue;
-                    }
-
-                    string trueMask;
-                    if (isAllTrue)
-                    {
-                        // All lanes active on entry: the branch mask is JUST the condition
-                        // (no savedMask AND needed). The condition MUST still be emitted —
-                        // combine as all_true & !c0 & c1 (not c0 & !c0 & c1 = false).
-                        savedMask = SimdMask.AllTrue;
-                        savedMaskEmitted = true;
-                        string condVar = $"__cond_{_maskCounter++}";
-                        AppendLine($"simd_mask {condVar} = {condExpr};");
-                        trueMask = condVar;
-                        conditions.Add(condVar);
-                        _currentMask = trueMask;
-                    }
-                    else
-                    {
-                        string condVar = $"__cond_{_maskCounter++}";
-                        AppendLine($"simd_mask {condVar} = {condExpr};");
-
-                        bool trueMaskIsCompound = false;
-                        if (isAllTrue)
-                            trueMask = condVar;
-                        else if (conditions.Count == 0)
-                        {
-                            trueMask = $"simd_mask{{ n_and_mask({savedMask}.m, {condVar}.m) }}";
-                            trueMaskIsCompound = true;
-                        }
-                        else
-                        {
-                            EnsureExcludedMaskUpTo(conditions, ref excludedMaskVar, ref excludedCount);
-                            string notPrev = excludedMaskVar ?? SimdMask.AllTrue;
-                            trueMask = $"simd_mask{{ n_and_mask({notPrev}.m, {condVar}.m) }}";
-                            trueMaskIsCompound = true;
-                            // Skip redundant AND when savedMask is all_true: all_true & X == X
-                            if (!savedMask.IsAllTrue)
-                                trueMask = $"simd_mask{{ n_and_mask({savedMask}.m, {trueMask}.m) }}";
-                        }
-
-                        conditions.Add(condVar);
-                        _currentMask = trueMask;
-                        if (trueMaskIsCompound)
-                        {
-                            string cm = $"__cm_{_maskCounter++}";
-                            AppendLine($"simd_mask {cm} = {trueMask};");
-                            _currentMask = cm;
-                        }
-                    }
-                    bool bodyEmpty = current.Statement is BlockSyntax blk && blk.Statements.Count == 0;
-                    bool maskContinue = _loopStack.Count > 0 && !_loopStack.Peek().BodyMaskVar.IsEmpty;
-                    bool bodyHasGoto = !bodyEmpty && HasControlFlowGoto(current.Statement, maskContinue);
-                    if (bodyHasGoto)
-                        AppendLine($"if ({trueMask}.any_true())");
-                    if (!bodyEmpty)
-                    {
-                        GenerateBlock(EnsureBlock(current.Statement), skipBraces: false);
-                    }
+                    active = $"__matched_{_maskCounter++}";
+                    AppendLine($"simd_mask {active} = {remaining} & {matched};");
                 }
 
-                if (current.Else == null) break;
-
-                if (current.Else.Statement is IfStatementSyntax nextIf)
+                if (branch.Else != null)
                 {
-                    current = nextIf;
+                    string next = $"__remaining_{_maskCounter++}";
+                    AppendLine($"simd_mask {next} = {remaining} & ~{matched};");
+                    remaining = next;
                 }
+                EmitMaskedBranch(branch.Statement, active);
+                if (branch.Else == null) break;
+                if (branch.Else.Statement is IfStatementSyntax nextBranch)
+                    branch = nextBranch;
                 else
                 {
-                    elseBody = current.Else.Statement;
+                    EmitMaskedBranch(branch.Else.Statement, remaining);
                     break;
                 }
             }
 
-            // Final else: precompute else mask and emit as variable
-            if (elseBody != null)
-            {
-                string elseMaskExpr;
-                // 优先复用递推排除变量（~c0 & ... & ~c_{k-1}），避免内联 O(N) 嵌套。
-                //   else 分支需排除全部条件 → 确保递推变量覆盖到 conditions.Count。
-                EnsureExcludedMaskUpTo(conditions, ref excludedMaskVar, ref excludedCount);
-                string notChain = excludedMaskVar ?? SimdMask.AllTrue;
-                if (savedMaskEmitted)
-                {
-                    // Skip redundant AND when savedMask is all_true: all_true & X == X
-                    if (savedMask.IsAllTrue)
-                        elseMaskExpr = notChain;
-                    else
-                        elseMaskExpr = $"simd_mask{{ n_and_mask({savedMask}.m, {notChain}.m) }}";
-                }
-                else if (savedMask.IsAllTrue)
-                    elseMaskExpr = notChain;
-                else
-                    elseMaskExpr = _currentMask;
-
-                // Precompute else mask as a variable (avoids repeated inline computation)
-                string elseMaskVar = $"__else_mask_{_maskCounter++}";
-                AppendLine($"simd_mask {elseMaskVar} = {elseMaskExpr};");
-                _currentMask = elseMaskVar;
-
-                bool elseBodyEmpty = elseBody is BlockSyntax elseBlk && elseBlk.Statements.Count == 0;
-                bool maskContinue = _loopStack.Count > 0 && !_loopStack.Peek().BodyMaskVar.IsEmpty;
-                bool elseHasGoto = !elseBodyEmpty && HasControlFlowGoto(elseBody, maskContinue);
-                if (elseHasGoto)
-                    AppendLine($"if ({elseMaskVar}.any_true())");
-                if (!elseBodyEmpty)
-                {
-                    GenerateBlock(EnsureBlock(elseBody), skipBraces: false);
-                }
-            }
-
-            // Restore (skip if mask was never saved — e.g., dead-false continue)
-            if (savedMaskEmitted || !savedMask.IsEmpty)
-                _currentMask = savedMask;
-            // A branch may have removed lanes through break/continue. Restoring
-            // its entry mask must not reactivate those lanes for later statements.
+            _currentMask = entry;
+            // A branch that breaks or continues removes lanes from the loop body mask.
             if (_loopStack.Count > 0 && !_loopStack.Peek().BodyMaskVar.IsEmpty
-                && _currentMask != _loopStack.Peek().BodyMaskVar)
+                && entry != _loopStack.Peek().BodyMaskVar)
             {
-                SimdMask bodyMask = _loopStack.Peek().BodyMaskVar;
                 string postMask = $"__post_if_{_maskCounter++}";
-                AppendLine($"simd_mask {postMask} = simd_mask{{ n_and_mask({_currentMask}.m, {bodyMask}.m) }};");
+                AppendLine($"simd_mask {postMask} = {entry} & {_loopStack.Peek().BodyMaskVar};");
                 _currentMask = postMask;
             }
         }
 
-        /// <summary>
-        /// 确保递推排除变量 excludedMaskVar 已覆盖 ~c0 & ~c1 & ... & ~c_{k-1}
-        /// （conditions 中的全部历史条件 —— 调用时 conditions 为已加入条件，不含当前分支条件；
-        /// else 分支时含全部条件，语义相同：排除它们全部）。增量式：每个条件只生成一次
-        /// n_and_mask，分支掩码深度从 O(N) 降到 O(1)，总生成量保持 O(N)。
-        /// </summary>
-        private void EnsureExcludedMaskUpTo(List<string> conditions, ref string excludedMaskVar, ref int excludedCount)
+        private void EmitMaskedBranch(StatementSyntax statement, SimdMask active)
         {
-            int target = conditions.Count;
-            if (target == 0) return;
-
-            if (excludedCount == 0)
-            {
-                // 首次：生成 ~c0
-                excludedMaskVar = $"__excl_{_maskCounter++}";
-                AppendLine($"simd_mask {excludedMaskVar} = simd_mask{{ n_not_mask({conditions[0]}.m) }};");
-                excludedCount = 1;
-            }
-            // 增量扩展：从 excludedCount 到 target，逐个 AND ~c_i
-            for (int i = excludedCount; i < target; i++)
-            {
-                string newExcl = $"__excl_{_maskCounter++}";
-                AppendLine($"simd_mask {newExcl} = simd_mask{{ n_and_mask({excludedMaskVar}.m, simd_mask{{ n_not_mask({conditions[i]}.m) }}.m) }};");
-                excludedMaskVar = newExcl;
-                excludedCount = i + 1;
-            }
+            if (statement is BlockSyntax { Statements.Count: 0 }) return;
+            _currentMask = active;
+            bool maskContinue = _loopStack.Count > 0 && !_loopStack.Peek().BodyMaskVar.IsEmpty;
+            if (HasControlFlowGoto(statement, maskContinue))
+                AppendLine($"if ({active}.any_true())");
+            GenerateBlock(EnsureBlock(statement), skipBraces: false);
         }
-
-        /// <summary>检查 if 语句体是否是单条的 continue;</summary>
         private static bool IsSingleContinue(StatementSyntax stmt)
         {
             if (stmt is ContinueStatementSyntax) return true;

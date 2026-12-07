@@ -7,17 +7,7 @@ using Xunit;
 
 namespace EntJoy.ECS.Tests
 {
-    /// <summary>
-    /// 容器释放与句柄回收的两条不变式（审计 B18）：
-    ///
-    /// **① 释放前把关**：`Dispose()` 必须拒绝「容器仍被活动 Job 持有」的情况。
-    /// 否则句柄索引会被放回空闲队列，而分配器会把刚释放的块交给下一个同尺寸请求 ——
-    /// Job 的后续写入就落到**另一个活容器**的内存上（裸指针路径还绕过了索引器检查）。
-    ///
-    /// **② Temp 句柄索引必须回收**：帧末 `TempAllocator.Reset` 走的是 `MarkReleased`。
-    /// 若它只把状态置为 Released 而不归还索引，则每帧每块 Temp 内存都会永久消耗一个 index
-    /// （上限 1,048,576），耗尽后**所有**容器创建都会抛 "Out of safety handles"。
-    /// </summary>
+    /// <summary>容器释放受活跃作业声明保护。Temp 回收同时归还内存和句柄槽位。</summary>
     public class ContainerDisposeGuardTests
     {
         private unsafe struct WriteAndHoldJob : IJobParallelFor
@@ -82,13 +72,37 @@ namespace EntJoy.ECS.Tests
                 // 每帧一块 Temp（正确用法：不手动 Dispose，帧末统一回收）
                 var a = new NativeArray<int>(16, Allocator.Temp);
                 a[0] = f;
-                TempAllocator.Reset();   // 帧末（SystemRunner.Update 每帧调用）→ 必须把索引还回空闲队列
+                TempAllocator.Reset();
             }
 
             int after = (int)nextIndex.GetValue(null)!;
             int growth = after - before;
             Assert.True(growth <= 8,
                 $"Temp 句柄索引未随帧末回收：{Frames} 帧后 _nextIndex 增长 {growth}（应接近 0；否则约 100 万帧后所有容器创建都会抛 Out of safety handles）");
+        }
+
+        [Fact]
+        public unsafe void StaleCopyOfDisposedContainer_AfterAddressReuse_MustNotFreeLiveBlock()
+        {
+            // 陈旧释放的危险形态：块回到 free list → 同一地址交给新容器 → 旧副本 Dispose 若照常 Free，
+            // 释放的是别人的活块。判据用分配器计数：陈旧 Dispose 根本没走到 PersistentAllocator.Free。
+            var first = new NativeArray<int>(16, Allocator.Persistent);
+            IntPtr reusedAddress = (IntPtr)first.GetUnsafePtr();
+            var stale = first;                    // 结构体副本：句柄指向同一个 index/version
+
+            first.Dispose();
+
+            var second = new NativeArray<int>(16, Allocator.Persistent);
+            second[0] = 42;
+            Assert.Equal(reusedAddress, (IntPtr)second.GetUnsafePtr());   // 地址确实被复用，否则本用例没有意义
+
+            int freesBefore = PersistentAllocator.GetStats().Frees;
+            stale.Dispose();                       // 陈旧副本：必须幂等空操作
+            Assert.Equal(freesBefore, PersistentAllocator.GetStats().Frees);
+
+            Assert.Equal(42, second[0]);           // 活块未被释放
+            Assert.Equal(16, second.Length);
+            second.Dispose();
         }
     }
 }

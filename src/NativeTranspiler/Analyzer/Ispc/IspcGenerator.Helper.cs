@@ -14,6 +14,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 
+using static NativeTranspiler.Analyzer.Common.CodeWriter;
+
 namespace NativeTranspiler.Analyzer.Common
 {
     public static partial class IspcGenerator
@@ -48,8 +50,7 @@ namespace NativeTranspiler.Analyzer.Common
         /// <summary>收集某个 job 的 Execute 体内静态调用的传递闭包。</summary>
         internal static List<IMethodSymbol> CollectIspcHelperClosure(INamedTypeSymbol jobStruct, Compilation compilation)
         {
-            var execute = jobStruct.GetMembers().OfType<IMethodSymbol>()
-                .FirstOrDefault(m => m.Name == Config.Execute);
+            var execute = SymbolHelper.FindExecuteMethod(jobStruct);
             return execute == null
                 ? new List<IMethodSymbol>()
                 : CollectIspcHelperClosure(execute, compilation);
@@ -70,7 +71,7 @@ namespace NativeTranspiler.Analyzer.Common
             var fields = GetFieldsFromMethod(method);
             var methodSyntax = SymbolHelper.GetMethodSyntax(method);
             var includes = CollectMethodIncludes(method, compilation, fields);
-            WriteIspcPreamble(sb, fields, includes.OrderBy(x => x).ToList());
+            WriteIspcPreamble(sb, includes.OrderBy(x => x));
 
             if (methodSyntax == null)
             {
@@ -92,16 +93,12 @@ namespace NativeTranspiler.Analyzer.Common
             }
             else if (methodSyntax.ExpressionBody != null)
             {
-                // 表达式体方法（`=> expr`）没有 BlockSyntax Body，必须补 return
-                sb.Append("    ");
-                if (method.ReturnType.SpecialType != SpecialType.System_Void)
-                    sb.Append("return ");
-                sb.Append(translator.TranslateExpressionToString(methodSyntax.ExpressionBody.Expression));
-                sb.AppendLine(";");
+                AppendIspcBody(sb, translator.TranslateExpressionBody(methodSyntax.ExpressionBody.Expression,
+                    method.ReturnType.SpecialType == SpecialType.System_Void ? "" : "return "));
             }
             else
             {
-                sb.AppendLine("    // (empty method body)");
+                AppendAt(sb, 1, "// (empty method body)");
             }
 
             sb.AppendLine("}");
@@ -120,12 +117,14 @@ namespace NativeTranspiler.Analyzer.Common
             {
                 if (NativeTranspiler.IsEntJoyNativeContainerType(p.Type))
                 {
-                    var elemType = NativeTranspiler.GetContainerElementType(p.Type);
-                    var ispcElem = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(elemType));
                     if (NativeTranspiler.IsEntJoyContainerNamed(p.Type, Config.NativeList))
-                        pars.Add($"uniform UnsafeList_Context_{ispcElem}* uniform {p.Name}");
+                        pars.Add($"uniform __EntJoyListView* uniform {p.Name}");
                     else
+                    {
+                        var elemType = NativeTranspiler.GetContainerElementType(p.Type);
+                        var ispcElem = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(elemType));
                         pars.Add($"uniform {ispcElem} {p.Name}_ptr[], uniform int {p.Name}_length");
+                    }
                 }
                 else if (p.Type is IPointerTypeSymbol ptrType)
                 {

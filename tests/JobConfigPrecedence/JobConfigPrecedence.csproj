@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\EntJoy.Jobs\EntJoy.Jobs.csproj" />
+    <None Include="..\..\tools\NativeDllCore\build-local\Release\NativeDll.dll"
+          CopyToOutputDirectory="PreserveNewest" Link="NativeDll.dll" />
+  </ItemGroup>
+</Project>

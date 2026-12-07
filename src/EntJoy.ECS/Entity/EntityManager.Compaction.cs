@@ -51,7 +51,7 @@ namespace EntJoy.ECS
 
         private unsafe void CompactArchetype(Archetype arch, float thresholdPercent)
         {
-            var span = CollectionsMarshal.AsSpan(arch.ChunkList);
+            var span = CollectionsMarshal.AsSpan(arch.ChunkListInternal);
             // 从后往前遍历；每次增删块后重新取 span，避免索引失效。
             for (int i = span.Length - 1; i >= 0 && span.Length > 1; i--)
             {
@@ -60,7 +60,7 @@ namespace EntJoy.ECS
                 {
                     // 空块由这里统一移除并归还内存（销毁路径不再即时回收）。
                     RemoveEmptyChunkAt(arch, i);
-                    span = CollectionsMarshal.AsSpan(arch.ChunkList);
+                    span = CollectionsMarshal.AsSpan(arch.ChunkListInternal);
                     continue;
                 }
                 if (thin.EntityCount * 100f >= thin.Capacity * thresholdPercent) continue;
@@ -72,7 +72,7 @@ namespace EntJoy.ECS
                 if (!MoveEntitiesTo(arch, span, i, targetIdx)) continue;
 
                 RemoveEmptyChunkAt(arch, i);
-                span = CollectionsMarshal.AsSpan(arch.ChunkList);
+                span = CollectionsMarshal.AsSpan(arch.ChunkListInternal);
             }
         }
 
@@ -133,6 +133,7 @@ namespace EntJoy.ECS
                     if (thin.Meta.EnableBitOffsets[comp] == -1) continue;
                     target.SetComponentEnabled(comp, targetSlot, thin.GetComponentEnabled(comp, lastSlot));
                 }
+                CopyEntityChangeState(arch, thinIdx, lastSlot, arch, targetIdx, targetSlot);
 
                 // 移除源（最后一个，无 swap-pop；源组件已被 move 清空，Dispose no-op）
                 thin.RemoveEntity(lastSlot, continueOnDisposeError: false, skipDisposal: true);
@@ -145,10 +146,10 @@ namespace EntJoy.ECS
 
         private void RemoveEmptyChunkAt(Archetype arch, int chunkIndex)
         {
-            var list = arch.ChunkList;
+            var list = arch.ChunkListInternal;
             int lastIndex = list.Count - 1;
-            // 空 chunk 的内存块（swap 前记录：swap 后 chunkIndex 位置被 last 覆盖）
-            nint freedChunk = list[chunkIndex].MemoryBlock;
+            // 空 chunk 本身（swap 前记录：swap 后 chunkIndex 位置被 last 覆盖）
+            Chunk freedChunk = list[chunkIndex];
             if (chunkIndex != lastIndex)
             {
                 list[chunkIndex] = list[lastIndex];

@@ -16,10 +16,9 @@ namespace NativeTranspiler.Analyzer
         // 标量字段的绑定形式见下方 typeOk 判据；字段用途按符号解析（无语义模型时退回名字兜底）。
         private static void AppendLocalVariableDeclarations(INamedTypeSymbol jobStruct, StringBuilder sb,
             SemanticModel? semanticModel = null, Compilation? compilation = null, bool contextAbi = false,
-            IFieldSymbol? zeroMaskField = null,
-            HashSet<IFieldSymbol>? stableArrays = null)
+            HashSet<IFieldSymbol>? stableArrays = null, bool hoistedContext = false, bool snapshotScalars = true)
         {
-            if (contextAbi) AppendContextFieldDeclarations(jobStruct, sb, stableArrays);
+            if (contextAbi) AppendContextFieldDeclarations(jobStruct, sb, stableArrays, hoistedContext);
             foreach (var field in jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
             {
                 if (NativeTranspiler.IsEntJoyNativeContainerType(field.Type))
@@ -43,7 +42,7 @@ namespace NativeTranspiler.Analyzer
             foreach (var f in jobStruct.GetMembers().OfType<IFieldSymbol>().Where(x => !x.IsStatic))
                 if (ValueBindTypeOk(f.Type) && loopUse.Used.Contains(f.Name) && !loopUse.Written.Contains(f.Name))
                     liveScalars++;
-            bool bindByValue = liveScalars <= RegisterBudget;
+            bool bindByValue = snapshotScalars && liveScalars <= RegisterBudget;
             foreach (var field in jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
             {
                 if (NativeTranspiler.IsEntJoyNativeContainerType(field.Type)) continue;
@@ -53,13 +52,6 @@ namespace NativeTranspiler.Analyzer
                 // 其余一律按引用。形参仍是 `T*` ⇒ 不动 ABI，只是函数体内的局部绑定形式。
                 string scalarSrc = $"{field.Name}_ptr";
                 bool typeOk = ValueBindTypeOk(field.Type);
-                if (SymbolEqualityComparer.Default.Equals(field, zeroMaskField))
-                {
-                    sb.AppendLine($"    static constexpr {cppType} __ejZeroMaskValue = 0;");
-                    string reference = bindByValue ? "" : "&";
-                    sb.AppendLine($"    const {cppType}{reference} {field.Name} = __ejZeroMask ? __ejZeroMaskValue : *{scalarSrc};");
-                    continue;
-                }
                 if (bindByValue && typeOk && loopUse.Used.Contains(field.Name) && !loopUse.Written.Contains(field.Name))
                     sb.AppendLine($"    const {cppType} {field.Name} = *{scalarSrc};");
                 else
@@ -75,30 +67,90 @@ namespace NativeTranspiler.Analyzer
         /// 句柄稳定的数组按值缓存指针，其余指针槽按引用绑定。
         /// </summary>
         internal static void AppendContextFieldDeclarations(INamedTypeSymbol jobStruct, StringBuilder sb,
-            HashSet<IFieldSymbol>? stableArrays = null)
+            HashSet<IFieldSymbol>? stableArrays = null, bool hoistedContext = false, string context = "__job")
         {
-            foreach (var slot in BuildFieldLayout(jobStruct))
+            var slots = BuildFieldLayout(jobStruct);
+            if (slots.Count == 0) return;
+            string ctxType = "__Ctx_" + SymbolHelper.Sanitize(jobStruct.Name);
+            if (!hoistedContext) AppendContextStruct(ctxType, slots, sb);
+            sb.AppendLine($"    auto* __ctx = reinterpret_cast<{ctxType}*>({context});");
+            foreach (var slot in slots)
             {
                 string name = slot.Field.Name;
-                string address = CppIntegerSemantics.CastOperand(
-                    CppIntegerSemantics.JobAddress("__job", slot.Offset));
                 switch (slot.Kind)
                 {
                     case FieldKind.NativeList:
-                        sb.AppendLine($"    EntJoy::Collections::UnsafeList<{slot.ElementType}>*& {name}_listData = *(EntJoy::Collections::UnsafeList<{slot.ElementType}>**){address};");
+                        sb.AppendLine($"    EntJoy::Collections::UnsafeList<{slot.ElementType}>*& {name}_listData = __ctx->{name};");
                         break;
                     case FieldKind.Container:
                         string binding = stableArrays?.Contains(slot.Field) == true ? "* const " : "*& ";
-                        sb.AppendLine($"    {slot.ElementType}{binding}{name}_ptr = *({slot.ElementType}**){address};");
-                        sb.AppendLine($"    int& {name}_length = *(int*){CppIntegerSemantics.CastOperand(CppIntegerSemantics.JobAddress("__job", slot.LengthOffset))};");
+                        sb.AppendLine($"    {slot.ElementType}{binding}{name}_ptr = __ctx->{name};");
+                        sb.AppendLine($"    int& {name}_length = __ctx->{name}_length;");
                         break;
                     case FieldKind.Pointer:
-                        sb.AppendLine($"    {slot.CppType}& {name}_ptr = *({slot.CppType}*){address};");
+                        sb.AppendLine($"    {slot.CppType}& {name}_ptr = __ctx->{name};");
                         break;
                     default:
-                        sb.AppendLine($"    {slot.CppType}* {name}_ptr = ({slot.CppType}*){address};");
+                        sb.AppendLine($"    {slot.CppType}* {name}_ptr = &__ctx->{name};");
                         break;
                 }
+            }
+        }
+
+        /// <summary>
+        /// 发射上下文镜像结构体：成员类型由字段类别决定，槽宽由 C# 侧的字段大小决定
+        /// （NativeArray/NativeList 的槽里除了指针与长度还有运行时字段），多出来的部分补成显式字节数组。
+        /// 偏移由编译器排布，再用 static_assert 与 C# 写入侧的数字对账 ⇒ 任何一侧布局漂移都在编译期失败。
+        /// </summary>
+        internal static void AppendContextStruct(string ctxType, List<FieldSlot> slots, StringBuilder sb, bool atFileScope = false)
+        {
+            string outer = atFileScope ? "" : "    ";
+            string inner = atFileScope ? "    " : "        ";
+            sb.AppendLine(outer + "// Context mirror: member offsets come from the compiler, then are asserted against the C# writer.");
+            sb.AppendLine($"{outer}struct {ctxType}");
+            sb.AppendLine(outer + "{");
+            foreach (var slot in slots)
+            {
+                string name = slot.Field.Name;
+                int csharpSize = GetCSharpFieldSize(slot.Field.Type);
+                int consumed;
+                if (slot.Kind == FieldKind.Container)
+                {
+                    sb.AppendLine($"{inner}{slot.ElementType}* {name};");
+                    sb.AppendLine($"{inner}int {name}_length;");
+                    consumed = NativePointerSize + sizeof(int);
+                }
+                else if (slot.Kind == FieldKind.NativeList)
+                {
+                    sb.AppendLine($"{inner}EntJoy::Collections::UnsafeList<{slot.ElementType}>* {name};");
+                    consumed = NativePointerSize;
+                }
+                else
+                {
+                    sb.AppendLine($"{inner}{slot.CppType} {name};");
+                    consumed = csharpSize;
+                }
+                int pad = csharpSize - consumed;
+                if (pad > 0)
+                    sb.AppendLine($"{inner}char __pad_{name}[{pad}];");
+            }
+            sb.AppendLine(outer + "};");
+            // 每个成员的偏移与结构体总大小一次断言：与 C# 写入方的数字逐项对账。
+            if (slots.Count > 0)
+            {
+                int alignment = slots.Max(slot => GetCSharpFieldAlignment(slot.Field.Type));
+                int end = slots.Max(slot => slot.Offset + GetCSharpFieldSize(slot.Field.Type));
+                int size = (end + alignment - 1) / alignment * alignment;
+                var checks = new List<string> { $"sizeof({ctxType}) == {size}", $"alignof({ctxType}) == {alignment}" };
+                foreach (var slot in slots)
+                {
+                    checks.Add($"offsetof({ctxType}, {slot.Field.Name}) == {slot.Offset}");
+                    if (slot.Kind == FieldKind.Container)
+                        checks.Add($"offsetof({ctxType}, {slot.Field.Name}_length) == {slot.LengthOffset}");
+                    else if (slot.Kind != FieldKind.NativeList)
+                        checks.Add($"sizeof({ctxType}::{slot.Field.Name}) == {GetCSharpFieldSize(slot.Field.Type)}");
+                }
+                sb.AppendLine($"{outer}static_assert({string.Join(" &&\n" + inner, checks)}, \"context layout drifted: {ctxType}\");");
             }
         }
 
@@ -108,8 +160,7 @@ namespace NativeTranspiler.Analyzer
             if (compilation == null) return null;
             try
             {
-                var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>()
-                    .FirstOrDefault(m => m.Name == Config.Execute);
+                var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
                 var syntax = executeMethod == null ? null : SymbolHelper.GetMethodSyntax(executeMethod);
                 return syntax == null ? null : compilation.GetSemanticModel(syntax.SyntaxTree);
             }
@@ -120,6 +171,16 @@ namespace NativeTranspiler.Analyzer
         // ⇒ 依赖它的循环行程数在编译期不可知（每轮重载 + 无法 unroll/向量化）。按值绑定后 `X` 是入口
         // 取一次的局部常量 ⇒ 行程数成为编译期常量。是否按值由 `bindByValue` 决定（见 AppendLocalVariableDeclarations）。
 
+        // 实例方法、属性或传出 this 可能间接修改 job 字段。
+        private static bool HasIndirectJobFieldWrites(INamedTypeSymbol jobStruct, SemanticModel model, SyntaxNode[] nodes)
+            => nodes.Any(n => n is RefExpressionSyntax)
+                || nodes.OfType<ThisExpressionSyntax>().Any(t => t.Parent is not MemberAccessExpressionSyntax)
+                || nodes.OfType<InvocationExpressionSyntax>().Any(i =>
+                    model.GetSymbolInfo(i).Symbol is IMethodSymbol m && !m.IsStatic
+                    && SymbolEqualityComparer.Default.Equals(m.ContainingType, jobStruct))
+                || nodes.OfType<IdentifierNameSyntax>().Any(i =>
+                    model.GetSymbolInfo(i).Symbol is IPropertySymbol p && !p.IsStatic
+                    && SymbolEqualityComparer.Default.Equals(p.ContainingType, jobStruct));
         /// <summary>某个 job 的字段在循环里的用处分组（按符号解析，不再按名字猜）。</summary>
         private sealed class FieldLoopUse
         {
@@ -144,8 +205,7 @@ namespace NativeTranspiler.Analyzer
         private static FieldLoopUse GetFieldLoopUse(INamedTypeSymbol jobStruct, SemanticModel? semanticModel)
         {
             var use = new FieldLoopUse();
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>()
-                .FirstOrDefault(m => m.Name == Config.Execute);
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             var body = executeMethod == null ? null : SymbolHelper.GetMethodBody(executeMethod);
             if (body == null) return use;
 
@@ -329,14 +389,15 @@ namespace NativeTranspiler.Analyzer
         private static string BuildJobParameters(INamedTypeSymbol jobStruct)
         {
             var parameters = new List<string>();
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().First(m => m.Name == Config.Execute);
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             if (executeMethod.Parameters.Length == 1 && executeMethod.Parameters[0].Type.SpecialType == SpecialType.System_Int32)
                 parameters.Add($"int {executeMethod.Parameters[0].Name}");
             AppendFieldParameters(jobStruct, parameters);
             return string.Join(", ", parameters);
         }
 
-        private static string BuildChunkJobParameters(INamedTypeSymbol jobStruct, bool includeTypeIds = true, bool includeHeader = false)
+        private static string BuildChunkJobParameters(INamedTypeSymbol jobStruct, bool includeTypeIds = true,
+            bool includeHeader = false, bool preserveFieldReferences = false)
         {
             // includeTypeIds=false → 轻量 ChunkData 路径（IJobEntity/Chunk 无需类型匹配）
             // includeTypeIds=true → 完整 ChunkJobData 路径（需要 __requiredComponentTypeIds）
@@ -346,16 +407,24 @@ namespace NativeTranspiler.Analyzer
                 parameters.Add("const int* __requiredComponentTypeIds");
             if (includeHeader)
                 parameters.Add("const __EntJoyChunkContextHeader* __header");
-            AppendFieldParameters(jobStruct, parameters);
+            AppendFieldParameters(jobStruct, parameters, preserveFieldReferences);
             return string.Join(", ", parameters);
         }
 
-        private static void AppendFieldParameters(INamedTypeSymbol jobStruct, List<string> parameters)
+        private static string BuildChunkCallArguments(string chunkData, string fields, bool isEntity, bool usesSendEvent)
+        {
+            if (!isEntity) chunkData += ", __requiredComponentTypeIds";
+            if (usesSendEvent) chunkData += ", __header";
+            if (fields.Length != 0) chunkData += ", " + fields;
+            return chunkData;
+        }
+
+        private static void AppendFieldParameters(INamedTypeSymbol jobStruct, List<string> parameters, bool preserveFieldReferences = false)
         {
             // 形参构造点通常没有语义模型 ⇒ 用名字兜底。仅影响 `__restrict` 限定符，误判方向无害
             // （多一个限定符 vs 少一个优化），且语义安全性由下面的论证独立成立。
-            var loopUse = GetFieldLoopUse(jobStruct, null);
-            bool restrictList = ListLengthRestrictEnabled(jobStruct, loopUse);
+            var loopUse = preserveFieldReferences ? null : GetFieldLoopUse(jobStruct, null);
+            bool restrictList = loopUse != null && ListLengthRestrictEnabled(jobStruct, loopUse);
             foreach (var field in jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
             {
                 if (NativeTranspiler.IsEntJoyNativeContainerType(field.Type))
@@ -372,7 +441,7 @@ namespace NativeTranspiler.Analyzer
                         // 语义中立：restrict 只断言"该对象不经其它指针访问"，不断言不被写 ——
                         // 凡是通过同一个指针写（`L.Add()` 内联或不可见调用）的循环，行程数仍逐轮重载
                         // （微实验已验证 inlined/opaque 两种写法）。真正被排除的只有"另一指针也在写它"。
-                        string lr = restrictList && loopUse.TripCount.Contains(field.Name) ? "__restrict " : "";
+                        string lr = restrictList && loopUse!.TripCount.Contains(field.Name) ? "__restrict " : "";
                         parameters.Add($"EntJoy::Collections::UnsafeList<{cppElementType}>* {lr}{field.Name}_listData");
                     }
                     else // NativeArray
@@ -381,7 +450,8 @@ namespace NativeTranspiler.Analyzer
                         var cppElementType = (NativeTranspiler.IsReadOnlyNativeArray(field.Type) ? "const " : "") + NativeTranspiler.MapCSharpTypeToCpp(elementType);
                         // 数组形参不加 `__restrict`：job 的数组字段可能互为别名（读邻居/写自身），
                         // 无别名证据时不能声明 noalias。
-                        parameters.Add($"{cppElementType}* {field.Name}_ptr, int {field.Name}_length");
+                        string lengthType = preserveFieldReferences ? "int&" : "int";
+                        parameters.Add($"{cppElementType}* {field.Name}_ptr, {lengthType} {field.Name}_length");
                     }
                 }
                 else if (field.Type is IPointerTypeSymbol)
@@ -396,7 +466,7 @@ namespace NativeTranspiler.Analyzer
                     // 纯值字段形参：可选 `__restrict`（只给这一类别名判定成立的地方加，见
                     // ScalarRestrictEnabled 的机理注释；数组/分量指针仍不加）。
                     // （MSVC/clang-cl/GCC 都认），于是默认档发射面逐字不变。
-                    string restrict = ScalarRestrictEnabled(field.Name, loopUse) ? "__restrict " : "";
+                    string restrict = loopUse != null && ScalarRestrictEnabled(field.Name, loopUse) ? "__restrict " : "";
                     parameters.Add($"{cppType}* {restrict}{field.Name}_ptr");
                 }
             }
@@ -414,66 +484,127 @@ namespace NativeTranspiler.Analyzer
         }
 
         /// <summary>
-        /// 生成调用独立 IJobChunk Execute 函数的实参列表。
-        /// 用于适配器中替代内联 Execute 体。
-        /// </summary>
-        private static string BuildChunkExecuteCallArgs(INamedTypeSymbol jobStruct, bool includeTypeIds = true, bool includeHeader = false)
-        {
-            var fieldArgs = BuildChunkExecuteFieldArgs(jobStruct);
-            var parts = new List<string>();
-            if (includeTypeIds)
-            {
-                parts.Add("__chunkData");
-                parts.Add("__requiredComponentTypeIds");
-            }
-            else
-            {
-                parts.Add("__chunkData");
-            }
-            if (includeHeader)
-                parts.Add("__header");
-            if (!string.IsNullOrEmpty(fieldArgs))
-                parts.Add(fieldArgs);
-            return string.Join(", ", parts);
-        }
-
-        /// <summary>
-        /// 为 IJobEntity 生成轻量 ChunkData 调用的实参列表。
-        /// 用 &amp;__chunkDataLite 替代 __chunkData（ChunkJobData* → ChunkData*），不含 __requiredComponentTypeIds。
-        /// </summary>
-        private static string BuildLiteChunkExecuteCallArgs(INamedTypeSymbol jobStruct, bool includeHeader = false)
-        {
-            var fieldArgs = BuildChunkExecuteFieldArgs(jobStruct);
-            var parts = new List<string> { "&__chunkDataLite" };
-            if (includeHeader)
-                parts.Add("__header");
-            if (!string.IsNullOrEmpty(fieldArgs))
-                parts.Add(fieldArgs);
-            return string.Join(", ", parts);
-        }
-
-        /// <summary>
         /// 仅生成字段参数部分（不含 __chunkData 和 __requiredComponentTypeIds）
         /// </summary>
-        private static string BuildChunkExecuteFieldArgs(INamedTypeSymbol jobStruct)
+        private static string BuildFieldArguments(List<FieldSlot> slots)
         {
             var args = new List<string>();
-            foreach (var field in jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
+            foreach (var slot in slots)
             {
-                if (NativeTranspiler.IsEntJoyNativeContainerType(field.Type))
+                string name = slot.Field.Name;
+                switch (slot.Kind)
                 {
-                    if (NativeTranspiler.IsEntJoyContainerNamed(field.Type, Config.NativeList))
-                        args.Add($"{field.Name}_listData");
-                    else
-                    {
-                        args.Add($"{field.Name}_ptr");
-                        args.Add($"{field.Name}_length");
-                    }
+                    case FieldKind.NativeList:
+                        args.Add($"{name}_listData");
+                        break;
+                    case FieldKind.Container:
+                        args.Add($"{name}_ptr");
+                        args.Add($"{name}_length");
+                        break;
+                    default:
+                        args.Add($"{name}_ptr");
+                        break;
                 }
-                else
-                    args.Add($"{field.Name}_ptr");
             }
             return string.Join(", ", args);
         }
+        // 只读句柄的指针可在批入口取值；元素访问不改变句柄，长度仍独立绑定。
+        private static HashSet<IFieldSymbol>? FindStableArrayFields(
+            INamedTypeSymbol jobStruct, SemanticModel model, MethodDeclarationSyntax method)
+        {
+            if (method.Body == null) return null;
+            var nodes = method.Body.DescendantNodes().ToArray();
+            if (HasIndirectJobFieldWrites(jobStruct, model, nodes)) return null;
+            var stable = new HashSet<IFieldSymbol>(jobStruct.GetMembers().OfType<IFieldSymbol>()
+                .Where(f => !f.IsStatic && !f.IsVolatile
+                    && NativeTranspiler.IsEntJoyContainerNamed(f.Type, Config.NativeArray)),
+                SymbolEqualityComparer.Default);
+            var used = new HashSet<IFieldSymbol>(SymbolEqualityComparer.Default);
+            foreach (var id in nodes.OfType<IdentifierNameSyntax>())
+            {
+                if (model.GetSymbolInfo(id).Symbol is not IFieldSymbol field || !stable.Contains(field)) continue;
+                used.Add(field);
+                ExpressionSyntax reference = id;
+                if (id.Parent is MemberAccessExpressionSyntax qualified && qualified.Name == id)
+                {
+                    if (qualified.Expression is not ThisExpressionSyntax) { stable.Remove(field); continue; }
+                    reference = qualified;
+                }
+                if (reference.Parent is ElementAccessExpressionSyntax element && element.Expression == reference) continue;
+                if (reference.Parent is MemberAccessExpressionSyntax member && member.Expression == reference)
+                {
+                    if (member.Name.Identifier.ValueText == "Length") continue;
+                    if (member.Name.Identifier.ValueText == Config.GetUnsafePtr
+                        && member.Parent is InvocationExpressionSyntax call && call.ArgumentList.Arguments.Count == 0) continue;
+                }
+                stable.Remove(field);
+            }
+            stable.IntersectWith(used);
+            return stable;
+        }
+
+        /// <summary>字段在生成 C++ 里的形态：容器需拆指针+长度，其余按指针/标量绑定。</summary>
+        internal enum FieldKind
+        {
+            NativeList,
+            Container,
+            Pointer,
+            Scalar
+        }
+
+        /// <summary>一个 job 字段的 ABI 槽位：偏移、类别与对应的 C++ 类型名。</summary>
+        internal readonly struct FieldSlot
+        {
+            public FieldSlot(IFieldSymbol field, int offset, int lengthOffset, FieldKind kind, string cppType, string elementType)
+            {
+                Field = field;
+                Offset = offset;
+                LengthOffset = lengthOffset;
+                Kind = kind;
+                CppType = cppType;
+                ElementType = elementType;
+            }
+
+            public IFieldSymbol Field { get; }
+            public int Offset { get; }
+            /// <summary>容器字段的长度槽偏移（指针之后 8 字节）；非容器为 -1。</summary>
+            public int LengthOffset { get; }
+            public FieldKind Kind { get; }
+            public string CppType { get; }
+            public string ElementType { get; }
+        }
+
+        /// <summary>
+        /// 按 C# 声明顺序展开 job 字段的 ABI 槽位。
+        /// 字段分类与类型映射只在这里做一次，各发射点只负责按自己的风格格式化。
+        /// </summary>
+        internal static List<FieldSlot> BuildFieldLayout(INamedTypeSymbol jobStruct)
+        {
+            var slots = new List<FieldSlot>();
+            foreach (var (field, offset, _) in JobFacts.FieldOffsets(jobStruct))
+            {
+                string cppType = NativeTranspiler.MapCSharpTypeToCpp(field.Type);
+                string elementType = cppType;
+                FieldKind kind;
+                if (NativeTranspiler.IsEntJoyNativeContainerType(field.Type))
+                {
+                    kind = NativeTranspiler.IsEntJoyContainerNamed(field.Type, Config.NativeList)
+                        ? FieldKind.NativeList
+                        : FieldKind.Container;
+                    elementType = GetCppElementType(field.Type);
+                }
+                else if (field.Type is IPointerTypeSymbol)
+                {
+                    kind = FieldKind.Pointer;
+                }
+                else
+                {
+                    kind = FieldKind.Scalar;
+                }
+                slots.Add(new FieldSlot(field, offset, kind == FieldKind.Container ? offset + 8 : -1, kind, cppType, elementType));
+            }
+            return slots;
+        }
+
     }
 }

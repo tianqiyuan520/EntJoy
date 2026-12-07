@@ -17,7 +17,7 @@ namespace EntJoy.ECS
         public Entity NewEntity(params Type[] componentTypes)
         {
             // 延迟作用域内创建需要实体句柄重映射（Flecs 的 deferred entity ID），暂不支持。
-            if (_deferring != null)
+            if (CurrentDeferredBuffer() != null)
                 throw new InvalidOperationException(
                     "延迟作用域内不能创建实体：请在作用域外创建，或用 DeferredCommandBuffer.CreateEntity 记录，回放后从 CreatedEntities 取实际句柄。");
             // 小集合走栈缓冲：这条重载是逐实体创建的热路径，托管数组会变成每实体一次分配。
@@ -50,22 +50,12 @@ namespace EntJoy.ECS
             {
                 var newEntity = AllocateEntityId();
                 var targetArch = GetOrCreateArchetype(types);
-                targetArch.AddEntity(newEntity, out var chunkIndex, out var slotInChunk);
+                int sharedChunk = -1;
+                AddNewEntityWithDefaultShared(targetArch, newEntity, ref sharedChunk, out var chunkIndex, out var slotInChunk);
                 InvalidateStructuralQueries();
                 UpdateEntityLocation(newEntity.Id, targetArch, chunkIndex, slotInChunk, newEntity.Version);
 
-                if (_observerCount > 0 && _observers != null)
-                {
-                    foreach (var t in types)
-                    {
-                        if (t.IsRelation) continue;
-                        if (!_observers.TryGetValue(t.Id, out var reg) || reg.Added.Count == 0) continue;
-                        int compIdx = targetArch.GetComponentTypeIndex(t);
-                        var chunk = targetArch.ChunkList[chunkIndex];
-                        void* valPtr = (void*)(chunk.GetComponentArrayPointer(compIdx) + slotInChunk * t.Size);
-                        DispatchAdded(reg.Added, &newEntity, valPtr, 1);
-                    }
-                }
+                DispatchAddedForNewEntity(newEntity, targetArch, types);
 
                 return newEntity;
             }
@@ -88,15 +78,17 @@ namespace EntJoy.ECS
             {
                 var targetArch = GetOrCreateArchetype(types);
                 int created = 0;
+                int sharedChunk = -1;
                 for (int i = 0; i < count; i++)
                 {
                     var newEntity = AllocateEntityId();
-                    targetArch.AddEntity(newEntity, out var chunkIndex, out var slotInChunk);
+                    AddNewEntityWithDefaultShared(targetArch, newEntity, ref sharedChunk, out var chunkIndex, out var slotInChunk);
                     UpdateEntityLocation(newEntity.Id, targetArch, chunkIndex, slotInChunk, newEntity.Version);
                     output[created++] = newEntity;
                 }
                 InvalidateStructuralQueries();
-                // 非托管路径不派发 Observer Added：批量派发需要托管 Entity[]，需要时用托管重载。
+                if (_observerCount > 0 && _observers != null)
+                    DispatchCreateEntitiesAdded(targetArch, types, output, created);
                 return created;
             }
         }
@@ -134,12 +126,11 @@ namespace EntJoy.ECS
         internal unsafe bool TryGetComponentPointer(Entity entity, int componentTypeId, int elemSize, out void* ptr)
         {
             ptr = null;
-            if ((uint)entity.Id >= (uint)_locateBCapacity) return false;
-            ref var loc = ref _locateB[entity.Id];
+            if (!_entityLocations.Contains(entity.Id)) return false;
+            var loc = _entityLocations.GetLocation(entity.Id);
             if (loc.ChunkMemory == null || loc.SlotInChunk < 0) return false;
             if (loc.Version != entity.Version) return false;
-            if ((uint)entity.Id >= (uint)entities.Length) return false;
-            var arch = entities[entity.Id].Archetype;
+            var arch = GetEntityInfoRef(entity.Id).Archetype;
             if (arch == null) return false;
             var ct = new ComponentType(componentTypeId);
             if (!arch.HasComponent(ct)) return false;
@@ -148,9 +139,19 @@ namespace EntJoy.ECS
             return true;
         }
 
+        /// <summary>单条写入后置位：实体位与列位。</summary>
+        internal void MarkComponentWritten(Entity entity, int componentTypeId)
+        {
+            ref var info = ref GetEntityInfoRef(entity.Id);
+            var archetype = info.Archetype;
+            if (archetype == null) return;
+            if (!archetype.TryGetComponentTypeIndex(new ComponentType(componentTypeId), out int column)) return;
+            archetype.NotifyComponentChanged(info.ChunkIndex, info.SlotInChunk, column);
+        }
+
         /// <summary>
-        /// 把一段连续取值批量写进给定实体的某组件列（用，ECB 回放零反射路径）。
-        /// 逐实体经 blittable 定位表解析列基址（见 <see cref="EntityLocateB"/>），不做任何反射/装箱。
+        /// 把一段连续取值批量写进指定实体的某组件列（ECB 回放走这条零反射路径）；逐实体经 blittable 定位表解析列基址
+        /// （见 <see cref="EntityLocateB"/>），不做反射/装箱。
         /// </summary>
         /// <param name="componentTypeId">目标组件类型 Id。</param>
         /// <param name="elemSize">组件元素字节数（= sizeof(T)）。</param>
@@ -161,7 +162,6 @@ namespace EntJoy.ECS
         internal unsafe int WriteComponentRange(int componentTypeId, int elemSize, Entity* srcEntities, byte* srcValues, int count)
         {
             if (count <= 0 || elemSize <= 0 || srcEntities == null || srcValues == null) return 0;
-            if (_locateB == null) return 0;
             using var mutation = BeginStructuralMutation();
             var metadata = ComponentTypeManager.GetComponentType(componentTypeId);
             if (metadata.IsRelation) return WriteRelationRange(metadata, elemSize, srcEntities, srcValues, count);
@@ -173,12 +173,11 @@ namespace EntJoy.ECS
             for (int i = 0; i < count; i++)
             {
                 int id = srcEntities[i].Id;
-                if ((uint)id >= (uint)_locateBCapacity) continue;
-                ref var loc = ref _locateB[id];
+                if (!_entityLocations.Contains(id)) continue;
+                var loc = _entityLocations.GetLocation(id);
                 if (loc.ChunkMemory == null || loc.SlotInChunk < 0) continue;
                 if (loc.Version != srcEntities[i].Version) continue;
-                if ((uint)id >= (uint)entities.Length) continue;
-                var arch = entities[id].Archetype;
+                var arch = GetEntityInfoRef(id).Archetype;
                 if (arch == null) continue;
                 // 同一批通常同原型：只在切换时重解析列下标（这是字典查询）。
                 if (arch.ArchetypeId != cachedArchetypeId)
@@ -190,8 +189,8 @@ namespace EntJoy.ECS
                 if (compIdx < 0) continue;
                 byte* dst = (byte*)loc.ChunkMemory + loc.ChunkOffsets[compIdx] + loc.SlotInChunk * elemSize;
                 Buffer.MemoryCopy(srcValues + (long)i * elemSize, dst, elemSize, elemSize);
-                ref var info = ref entities[id];
-                arch.NotifyComponentChanged(info.ChunkIndex, info.SlotInChunk);
+                ref var info = ref GetEntityInfoRef(id);
+                arch.NotifyComponentChanged(info.ChunkIndex, info.SlotInChunk, compIdx);
                 written++;
             }
             return written;
@@ -209,7 +208,12 @@ namespace EntJoy.ECS
                 int updated = 0;
                 for (int i = 0; i < count; i++)
                 {
-                    if (!IsAlive(srcEntities[i]) || !GetEntityInfoRef(srcEntities[i].Id).Archetype.Has(metadata.Type)) continue;
+                    // 已销毁的实体按"命令作废"跳过；缺列是调用方错误，必须显式抛出——
+                    // 静默丢弃会让延迟写入与 SetComponent<T> 的语义分叉。
+                    if (!IsAlive(srcEntities[i])) continue;
+                    if (!GetEntityInfoRef(srcEntities[i].Id).Archetype.Has(metadata.Type))
+                        throw new InvalidOperationException(
+                            $"Entity {srcEntities[i].Id} has no {metadata.Type} column; add the component before writing it.");
                     SetSingleRelationCore(srcEntities[i], metadata, srcValues + (long)i * elemSize, elemSize);
                     updated++;
                 }
@@ -231,11 +235,12 @@ namespace EntJoy.ECS
             {
                 var targetArch = GetOrCreateArchetype(types);
                 var result = new Entity[count];
+                int sharedChunk = -1;
 
                 for (int i = 0; i < count; i++)
                 {
                     var newEntity = AllocateEntityId();
-                    targetArch.AddEntity(newEntity, out var chunkIndex, out var slotInChunk);
+                    AddNewEntityWithDefaultShared(targetArch, newEntity, ref sharedChunk, out var chunkIndex, out var slotInChunk);
                     UpdateEntityLocation(newEntity.Id, targetArch, chunkIndex, slotInChunk, newEntity.Version);
                     result[i] = newEntity;
                 }
@@ -245,7 +250,8 @@ namespace EntJoy.ECS
                 // Observer：Added（批量合并——循环内收集，锁外一次派发）
                 if (_observerCount > 0 && _observers != null)
                 {
-                    DispatchCreateEntitiesAdded(targetArch, types, result, count);
+                    fixed (Entity* resultPtr = result)
+                        DispatchCreateEntitiesAdded(targetArch, types, resultPtr, count);
                 }
                 return result;
             }
@@ -255,23 +261,28 @@ namespace EntJoy.ECS
         /// CreateEntities 批量 Added 派发：按组件类型分桶，每类型一次回调（ReadOnlySpan）。
         /// 调用方保证在主线程、锁外（回调内结构变更需走 ECB）。
         /// </summary>
-        private unsafe void DispatchCreateEntitiesAdded(Archetype targetArch, ComponentType[] types, Entity[] result, int count)
+        private unsafe void DispatchCreateEntitiesAdded(Archetype targetArch, ComponentType[] types, Entity* result, int count)
         {
             foreach (var t in types)
             {
                 if (t.IsRelation) continue;
-                if (!_observers!.TryGetValue(t.Id, out var reg) || reg.Added.Count == 0) continue;
+                if (!_observers!.TryGetValue(t.Id, out var reg) || (reg.Added.Count == 0 && reg.ManagedAdded.Count == 0)) continue;
 
                 int compIdx = targetArch.GetComponentTypeIndex(t);
-                int compSize = t.Size;
+                if (t.IsManagedShared)
+                {
+                    if (reg.ManagedAdded.Count != 0)
+                        DispatchManagedSharedEntities(reg.ManagedAdded, result, count, compIdx);
+                    continue;
+                }
+                int compSize = targetArch.Types[compIdx].Size;
                 int totalBytes = count * compSize;
                 // 值不连续（实体跨块），先拷进连续缓冲再派发。
                 if (totalBytes <= StackBufferLimit)
                 {
                     byte* stackValues = stackalloc byte[totalBytes == 0 ? 1 : totalBytes];
                     GatherCreatedValues(result, count, compIdx, compSize, stackValues);
-                    fixed (Entity* entitiesPtr = result)
-                        DispatchAdded(reg.Added, entitiesPtr, stackValues, count);
+                    DispatchAdded(reg.Added, result, stackValues, count);
                     continue;
                 }
                 DispatchLargeAdded(reg.Added, result, count, compIdx, compSize, totalBytes);
@@ -279,7 +290,7 @@ namespace EntJoy.ECS
         }
 
         // 超过栈缓冲上限改用 ArrayPool；pin 必须覆盖拷贝与派发全过程。
-        private unsafe void DispatchLargeAdded(List<IComponentObserver> observers, Entity[] result, int count,
+        private unsafe void DispatchLargeAdded(List<IComponentObserver> observers, Entity* result, int count,
             int compIdx, int compSize, int totalBytes)
         {
             var pooled = System.Buffers.ArrayPool<byte>.Shared.Rent(totalBytes);
@@ -288,8 +299,7 @@ namespace EntJoy.ECS
                 fixed (byte* valuesPtr = pooled)
                 {
                     GatherCreatedValues(result, count, compIdx, compSize, valuesPtr);
-                    fixed (Entity* entitiesPtr = result)
-                        DispatchAdded(observers, entitiesPtr, valuesPtr, count);
+                    DispatchAdded(observers, result, valuesPtr, count);
                 }
             }
             finally
@@ -301,16 +311,43 @@ namespace EntJoy.ECS
         // 拷贝上限：超过这个字节数改用池化数组，避免大组件数组撑爆栈。
         private const int StackBufferLimit = 4096;
 
-        private unsafe void GatherCreatedValues(Entity[] result, int count, int compIdx, int compSize, byte* destination)
+        private unsafe void GatherCreatedValues(Entity* result, int count, int compIdx, int compSize, byte* destination)
         {
             int write = 0;
             for (int i = 0; i < count; i++)
             {
                 var loc = GetEntityInfoRef(result[i].Id);
-                var chunk = loc.Archetype!.ChunkList[loc.ChunkIndex];
-                void* srcPtr = (void*)(chunk.GetComponentArrayPointer(compIdx) + loc.SlotInChunk * compSize);
+                var arch = loc.Archetype!;
+                var chunk = arch.ChunkListInternal[loc.ChunkIndex];
+                void* srcPtr = arch.Types[compIdx].IsShared
+                    ? (void*)chunk.GetSharedValuePointer(compIdx)
+                    : (void*)(chunk.GetComponentArrayPointer(compIdx) + loc.SlotInChunk * compSize);
                 Unsafe.CopyBlock(destination + write, srcPtr, (uint)compSize);
                 write += compSize;
+            }
+        }
+
+        private unsafe void DispatchAddedForNewEntity(Entity entity, Archetype archetype, ReadOnlySpan<ComponentType> types)
+        {
+            if (_observerCount == 0 || _observers == null) return;
+            ref var info = ref GetEntityInfoRef(entity.Id);
+            var chunk = archetype.ChunkListInternal[info.ChunkIndex];
+            foreach (var type in types)
+            {
+                if (type.IsRelation) continue;
+                if (!_observers.TryGetValue(type.Id, out var reg) || (reg.Added.Count == 0 && reg.ManagedAdded.Count == 0)) continue;
+                int compIdx = archetype.GetComponentTypeIndex(type);
+                if (type.IsManagedShared)
+                {
+                    if (reg.ManagedAdded.Count != 0)
+                        DispatchManagedSharedEntities(reg.ManagedAdded, &entity, 1, compIdx);
+                    continue;
+                }
+                int compSize = archetype.Types[compIdx].Size;
+                void* valuePtr = type.IsShared
+                    ? (void*)chunk.GetSharedValuePointer(compIdx)
+                    : (void*)(chunk.GetComponentArrayPointer(compIdx) + info.SlotInChunk * compSize);
+                DispatchAdded(reg.Added, &entity, valuePtr, 1);
             }
         }
 

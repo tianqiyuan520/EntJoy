@@ -113,7 +113,9 @@ bool RunPackedRound(int k, int throwAt, bool expectPublish = true)
     for (int i = 0; i < k; ++i)
     {
         if (out[i] == nullptr) { ok = false; break; }
-        auto* state = static_cast<JobSystem::HandleState*>(out[i]);
+        // 发布出来的是编码句柄（槽位|代），不是 HandleState*。
+        auto* state = JobSystem::ResolveHandle(out[i]);
+        if (state == nullptr) { ok = false; break; }
         // JobHandle(state, addRef=false) 的析构即释放句柄自身的用户引用
         //（打包路径/Exports::toHandle 已发布该引用）——不得再手动 ReleaseState，
         // 否则同一 state 被回收两次 → 池中出现重复条目 → 两个 job 拿到同一对象。
@@ -167,7 +169,7 @@ void TestExportsPackedGrouping()
     for (int i = 0; i < k; ++i)
     {
         if (out[i] == nullptr) continue;
-        auto* state = static_cast<JobSystem::HandleState*>(out[i]);
+        auto* state = JobSystem::ResolveHandle(out[i]);
         // 句柄自身的用户引用由 JobHandle 析构释放（toHandle/打包发布各 Acquire 一次）。
         JobSystem::JobHandle h(state, false);
         h.Complete();
@@ -333,7 +335,7 @@ int main()
         bool terminal = true;
         for (int i = 0; i < k; ++i)
         {
-            auto* state = static_cast<JobSystem::HandleState*>(out[i]);
+            auto* state = JobSystem::ResolveHandle(out[i]);
             if (state == nullptr) { terminal = false; break; }
             JobSystem::JobHandle h(state, false);
             h.Complete();   // 不阻塞；已完成或已被 shutdown 强制终结

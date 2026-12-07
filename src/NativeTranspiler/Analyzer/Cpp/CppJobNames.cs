@@ -13,12 +13,10 @@ namespace NativeTranspiler.Analyzer
     {
         public static string GetCppJobFunctionName(INamedTypeSymbol jobStruct, bool isBatch = false)
         {
-            var containingNamespace = jobStruct.ContainingNamespace?.ToDisplayString() ?? "";
-            var typePath = SymbolHelper.BuildFullTypePath(jobStruct);
-            var safeNamespace = SymbolHelper.Sanitize(containingNamespace);
-            var safeTypePath = SymbolHelper.Sanitize(typePath);
+            var safeNamespace = SymbolHelper.NamespaceToken(jobStruct.ContainingNamespace);
+            var safeTypePath = SymbolHelper.Sanitize(SymbolHelper.BuildFullTypePath(jobStruct));
             string suffix = isBatch ? "_Batch" : "";
-            return $"SharpNative_Job_{safeNamespace}_{safeTypePath}_Execute{suffix}";
+            return SymbolHelper.CollapseUnderscores($"SharpNative_Job_{safeNamespace}_{safeTypePath}_Execute{suffix}");
         }
 
         public static bool IsParallelForJob(INamedTypeSymbol jobStruct) =>
@@ -77,33 +75,11 @@ namespace NativeTranspiler.Analyzer
         }
 
         /// <summary>
-        /// 获取适配函数指针的获取函数名
-        /// </summary>
-        public static string GetAdapterPtrGetterName(INamedTypeSymbol jobStruct)
-        {
-            return "Get_" + GetAdapterFunctionName(jobStruct) + "Ptr";
-        }
-
-        public static string GetRangeAdapterPtrGetterName(INamedTypeSymbol jobStruct)
-        {
-            return "Get_" + GetRangeAdapterFunctionName(jobStruct) + "Ptr";
-        }
-
-        /// <summary>
         /// `IJobFor` 专用的 index 形 adapter 名
-        ///（`void(void* context, int index)`，对应原生 `IndexJobFunc`）。
-        /// 复用批形 adapter 的命名规则（`<base>_Adapter`）再加 `_Index` 后缀，避免两处各自拼名。
+        /// `void(void* context, int index)`，对应原生 `IndexJobFunc`。
         /// </summary>
         public static string GetIndexAdapterFunctionName(INamedTypeSymbol jobStruct)
             => GetAdapterFunctionName(jobStruct) + "_Index";
 
-        /// <summary>index 形 adapter 的 getter 导出名（与 C++ 侧 `Get_{name}Ptr()` 逐字对应）。</summary>
-        public static string GetIndexAdapterPtrGetterName(INamedTypeSymbol jobStruct)
-            => "Get_" + GetIndexAdapterFunctionName(jobStruct) + "Ptr";
-
-        public static string GetEntityBatchAdapterPtrGetterName(INamedTypeSymbol jobStruct)
-        {
-            return "Get_" + GetEntityBatchAdapterFunctionName(jobStruct) + "Ptr";
-        }
-    }
+}
 }

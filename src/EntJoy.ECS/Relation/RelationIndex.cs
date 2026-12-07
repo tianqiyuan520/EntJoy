@@ -78,16 +78,6 @@ namespace EntJoy.ECS
         public HashSet<Entity> GetSourcesOfType(Entity target, int relTypeId)
             => _index.TryGetValue(Key(target), out var byType) && byType.TryGetValue(relTypeId, out var set) ? set : null;
 
-        /// <summary>按 target ID 统计跨类型关系条目数（诊断用，不用于实体身份校验）。</summary>
-        public int GetSourceCount(int targetId)
-        {
-            int total = 0;
-            foreach (var entry in _index)
-                if ((int)(uint)entry.Key == targetId)
-                    foreach (var set in entry.Value.Values) total += set.Count;
-            return total;
-        }
-
         /// <summary>清理：删除指定 target 的整个索引条目（实体销毁后调用）。</summary>
         public void ClearTarget(Entity target)
         {

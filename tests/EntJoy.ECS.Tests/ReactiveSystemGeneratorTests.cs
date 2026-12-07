@@ -30,6 +30,17 @@ namespace EntJoy.ECS.Tests
         }
     }
 
+    [Reactive(ObserverEvents.Added)]
+    public struct OverloadedReactiveHandler
+    {
+        public static int Calls;
+        private static void Execute(int helper) { }
+        public static void Execute(in ReadOnlySpan<Entity> entities, in ReadOnlySpan<Health> values)
+        {
+            Calls += entities.Length;
+        }
+    }
+
     /// <summary>
     /// S32 Reactive System 生成：验证 [Reactive] 处理器经 ReactiveSystemRegistry.RegisterAll
     /// 自动注册 Observer，组件事件触发时 Execute 被自动派发。
@@ -72,6 +83,19 @@ namespace EntJoy.ECS.Tests
             world.EntityManager.RemoveComponent<Health>(e);                       // Removed → Execute
 
             Assert.Equal(2, AutoSetRemovedHandler.SetCalls);
+        }
+
+        [Fact]
+        public void RegisterAll_OverloadedStaticExecute_SelectsReactiveSignature()
+        {
+            OverloadedReactiveHandler.Calls = 0;
+            using var world = new World("S32OverloadedReactive");
+            World.DefaultWorld = world;
+
+            ReactiveSystemRegistry.RegisterAll(world);
+            world.EntityManager.NewEntity(typeof(Health));
+
+            Assert.Equal(1, OverloadedReactiveHandler.Calls);
         }
     }
 }

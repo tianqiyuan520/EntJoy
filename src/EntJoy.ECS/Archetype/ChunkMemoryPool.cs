@@ -22,7 +22,6 @@ namespace EntJoy.ECS
 
         private static readonly object _lock = new();
         private static readonly List<nint> _pool = new(256);
-        private static int s_allocs, s_frees, s_hits, s_misses;
         private static long s_reservedBytes;
         internal static long ReservedBytes => Volatile.Read(ref s_reservedBytes);
         internal static long PooledBytes { get { lock (_lock) return (long)_pool.Count * (kBlockSize + kOverAlloc); } }
@@ -43,8 +42,6 @@ namespace EntJoy.ECS
             {
                 var large = Marshal.AllocHGlobal(checked(minBytes + kOverAlloc));
                 Interlocked.Add(ref s_reservedBytes, (long)minBytes + kOverAlloc);
-                Interlocked.Increment(ref s_misses);
-                Interlocked.Increment(ref s_allocs);
                 return large;
             }
             nint raw;
@@ -54,16 +51,12 @@ namespace EntJoy.ECS
                 {
                     raw = _pool[^1];
                     _pool.RemoveAt(_pool.Count - 1);
-                    Interlocked.Increment(ref s_hits);
-                    Interlocked.Increment(ref s_allocs);
                     return raw;
                 }
             }
             // 池空：直通 OS
             var allocated = Marshal.AllocHGlobal(kBlockSize + kOverAlloc);
             Interlocked.Add(ref s_reservedBytes, kBlockSize + kOverAlloc);
-            Interlocked.Increment(ref s_misses);
-            Interlocked.Increment(ref s_allocs);
             return allocated;
         }
 
@@ -77,7 +70,6 @@ namespace EntJoy.ECS
         public static void Free(nint raw, int bytes)
         {
             if (raw == nint.Zero) return;
-            Interlocked.Increment(ref s_frees);
 
             if (bytes > kBlockSize)
             {
@@ -126,10 +118,5 @@ namespace EntJoy.ECS
             }
         }
 
-        public static (int allocs, int frees, int hits, int misses) GetStats()
-        {
-            return (Volatile.Read(ref s_allocs), Volatile.Read(ref s_frees),
-                    Volatile.Read(ref s_hits), Volatile.Read(ref s_misses));
-        }
-    }
+            }
 }

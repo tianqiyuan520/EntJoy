@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 
@@ -9,6 +10,10 @@ namespace EntJoy.ECS
     /// 用自定义委托而非 <see cref="Action{T1,T2}"/>：ReadOnlySpan 是 ref struct，不能作泛型类型参数。
     /// </summary>
     public delegate void ObserverCallback<TComponent>(ReadOnlySpan<Entity> entities, ReadOnlySpan<TComponent> values) where TComponent : unmanaged;
+
+    public delegate void ManagedSharedObserverCallback<TComponent>(
+        ReadOnlySpan<Entity> entities, ReadOnlySpan<TComponent> values)
+        where TComponent : ISharedComponentData;
 
     /// <summary>
     /// 非泛型派发接口：挂钩点（AddComponentRaw 等）只认识它，不感知具体组件类型。
@@ -56,6 +61,42 @@ namespace EntJoy.ECS
         }
     }
 
+    internal unsafe interface IManagedSharedObserver
+    {
+        ObserverHandle Handle { get; }
+        void Dispatch(Entity* entities, object[] values, int count);
+    }
+
+    internal sealed unsafe class ManagedSharedComponentObserver<T> : IManagedSharedObserver
+        where T : ISharedComponentData
+    {
+        private readonly ManagedSharedObserverCallback<T> _callback;
+        public ObserverHandle Handle { get; }
+
+        public ManagedSharedComponentObserver(ObserverHandle handle, ManagedSharedObserverCallback<T> callback)
+        {
+            Handle = handle;
+            _callback = callback;
+        }
+
+        public void Dispatch(Entity* entities, object[] values, int count)
+        {
+            if (count <= 0) return;
+            var typed = ArrayPool<T>.Shared.Rent(count);
+            try
+            {
+                for (int i = 0; i < count; i++)
+                    typed[i] = values[i] is T value ? value : default!;
+                _callback(new ReadOnlySpan<Entity>(entities, count), new ReadOnlySpan<T>(typed, 0, count));
+            }
+            finally
+            {
+                Array.Clear(typed, 0, count);
+                ArrayPool<T>.Shared.Return(typed);
+            }
+        }
+    }
+
     /// <summary>
     /// 每个组件类型的注册表：按事件位分桶。同一组件类型的多个注册共享同一 T。
     /// </summary>
@@ -65,5 +106,9 @@ namespace EntJoy.ECS
         public List<IComponentObserver> Removed = new();
         public List<IComponentObserver> Set = new();      // Set 桶复用 DispatchAdded（新值语义）
         public List<IComponentObserver> Destroyed = new();
+        public List<IManagedSharedObserver> ManagedAdded = new();
+        public List<IManagedSharedObserver> ManagedSet = new();
+        public List<IManagedSharedObserver> ManagedRemoved = new();
+        public List<IManagedSharedObserver> ManagedDestroyed = new();
     }
 }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace EntJoy.ECS
@@ -15,12 +16,12 @@ namespace EntJoy.ECS
 
         private static int NextWriterCommand(ref EcbWriterState state, int offset)
         {
-            int opcode = *(int*)(state.Staging + offset);
+            int opcode = Unsafe.ReadUnaligned<int>(state.Staging + offset);
             return opcode switch
             {
                 OP_DESTROY_RANGE => checked(offset + sizeof(int) * 3),
                 OP_SET_COMPONENT_SINGLE => checked(offset + sizeof(int) * 3 + sizeof(Entity)
-                    + *(int*)(state.Staging + offset + sizeof(int) * 2 + sizeof(Entity))),
+                    + Unsafe.ReadUnaligned<int>(state.Staging + offset + sizeof(int) * 2 + sizeof(Entity))),
                 >= OP_SET_RELATIONSHIP_TARGET and <= OP_CLEAR_MULTI_RELATIONSHIPS => checked(offset + RelationshipCommandSize),
                 _ => throw new InvalidOperationException($"Unsupported ParallelWriter opcode {opcode}.")
             };
@@ -40,9 +41,9 @@ namespace EntJoy.ECS
             for (int writer = 0; writer < batch.Length; writer++)
                 for (int offset = 0; offset < batch[writer].Offset; offset = NextWriterCommand(ref batch[writer], offset))
                 {
-                    int opcode = *(int*)(batch[writer].Staging + offset);
+                    int opcode = Unsafe.ReadUnaligned<int>(batch[writer].Staging + offset);
                     int key = IsRelationshipOpcode(opcode)
-                        ? *(int*)(batch[writer].Staging + offset + sizeof(int)) : 0;
+                        ? Unsafe.ReadUnaligned<int>(batch[writer].Staging + offset + sizeof(int)) : 0;
                     commands.Add(new ParallelCommand(writer, offset, key));
                 }
             commands.Sort(static (a, b) =>
@@ -54,23 +55,37 @@ namespace EntJoy.ECS
             return commands;
         }
 
+        // 组件写入的唯一出口：关系列走关系维护逻辑，普通列落值后必置变更位。
+        // 排序回放与录制序回放共用它，使"同批是否含关系命令"不改变变更位结果。
+        private static void WriteComponentCommand(EntityManager manager, Entity entity, int typeId, int size, byte* payload)
+        {
+            if (new ComponentType(typeId).IsRelation)
+            {
+                manager.WriteComponentRange(typeId, size, &entity, payload, 1);
+                return;
+            }
+            if (!manager.TryGetComponentPointer(entity, typeId, size, out void* target)) return;
+            Buffer.MemoryCopy(payload, target, size, size);
+            manager.MarkComponentWritten(entity, typeId);
+        }
+
         private static void WriteInlineComponent(EntityManager manager, byte* command)
         {
-            var entity = *(Entity*)(command + sizeof(int));
-            int typeId = *(int*)(command + sizeof(int) + sizeof(Entity));
-            int size = *(int*)(command + sizeof(int) * 2 + sizeof(Entity));
-            byte* payload = command + sizeof(int) * 3 + sizeof(Entity);
-            if (new ComponentType(typeId).IsRelation) manager.WriteComponentRange(typeId, size, &entity, payload, 1);
-            else if (manager.TryGetComponentPointer(entity, typeId, size, out void* target)) Buffer.MemoryCopy(payload, target, size, size);
+            WriteComponentCommand(manager,
+                Unsafe.ReadUnaligned<Entity>(command + sizeof(int)),
+                Unsafe.ReadUnaligned<int>(command + sizeof(int) + sizeof(Entity)),
+                Unsafe.ReadUnaligned<int>(command + sizeof(int) * 2 + sizeof(Entity)),
+                command + sizeof(int) * 3 + sizeof(Entity));
         }
 
         private static void ReplayParallelCommand(EntityManager manager, ref EcbWriterState state, int offset)
         {
             byte* command = state.Staging + offset;
-            switch (*(int*)command)
+            switch (Unsafe.ReadUnaligned<int>(command))
             {
                 case OP_DESTROY_RANGE:
-                    manager.DestroyEntities(state.Destroys + *(int*)(command + 4), *(int*)(command + 8));
+                    manager.DestroyEntities(state.Destroys + Unsafe.ReadUnaligned<int>(command + sizeof(int)),
+                        Unsafe.ReadUnaligned<int>(command + 2 * sizeof(int)));
                     break;
                 case OP_SET_COMPONENT_SINGLE: WriteInlineComponent(manager, command); break;
                 case OP_SET_RELATIONSHIP_TARGET:
@@ -112,7 +127,7 @@ namespace EntJoy.ECS
             for (int i = 0; i < batch.Length; i++)
             {
                 batch[i] = _writers[i];
-                ordered |= batch[i].HasRelationshipCommands;
+                ordered |= batch[i].HasRelationshipCommands != 0;
                 _writers[i] = new EcbWriterState { Capacity = batch[i].Capacity, DestroyCapacity = batch[i].DestroyCapacity, Shared = batch[i].Shared };
             }
             return ordered;

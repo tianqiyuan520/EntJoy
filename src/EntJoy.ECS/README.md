@@ -12,10 +12,15 @@ dotnet add package EntJoy.ECS
 
 目标框架 `net8.0`，启用 `AllowUnsafeBlocks`。本包包含 ECS 源生成器，并依赖 Jobs → Collections → Mathematics；使用 ECS 时只需安装本包。
 
+源生成器基于 Roslyn 4.14。构建时使用包含 Roslyn 4.14 或更高版本的 .NET SDK，项目目标框架可为 `net8.0`。
+
 ## 使用边界
 
 - `World` 管理数据生命周期；结构变化前完成访问相关数据的 Job。
 - `IJobEntity` 按实体处理组件，`IJobChunk` 按 Chunk 访问组件列；调度扩展位于 `EntJoy.ECS.JobSystem`。
+- 用 `WithChanged<T>()` 查询本帧有该列写入的 Chunk，用 `ChangedSince(int)` 查询达到指定变更世代的 Chunk。遍历中通过 `World.BeginDeferred()` 记录结构变更，在作用域退出时回放。
+- 原生作业可读取 `CreateNativeEntityLookup().Locate[id]`。托管调用用 `TryGet()` 并核对 `Entity.Version`，组件随机访问用 `CreateNativeLookup<T>(archetype)`。结构变更后重新获取借用视图。
+- `World.TakeSnapshot()` / `Restore()` 保存实体、共享值、启用位和关系。需要序列化逻辑值的组件用 `IComponentSnapshot<T>` 和 `RegisterSnapshot<T>()`。
 - 普通 C# 使用无需本地原生编译工具；转译 Job 需要 CMake + MSVC 或 ClangCL，ISPC 后端还需 Intel ISPC。
 - 当前原生包提供 win-x64。四个包版本同步，发布与安装说明见[项目首页](https://github.com/tianqiyuan520/EntJoy#发布与安装)。
 

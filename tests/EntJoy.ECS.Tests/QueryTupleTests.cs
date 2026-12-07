@@ -13,6 +13,16 @@ namespace EntJoy.ECS.Tests
     {
         private struct SparseColumn<T> : IComponentData { public int Value; }
 
+        [Fact]
+        public void HighArityQueryTypes_AreCanonicalInCoreAssembly()
+        {
+            var core = typeof(World).Assembly;
+            Assert.Equal(core, typeof(QuerySelection<Position, Velocity, Health>).Assembly);
+            Assert.Equal(core, typeof(ChunkEnumerable<Position, Velocity, Health>).Assembly);
+            Assert.Equal(core, typeof(ChunkResult<Position, Velocity, Health>).Assembly);
+            Assert.Equal(core, typeof(IEntityForEach<Position, Velocity, Health>).Assembly);
+        }
+
         [Theory]
         [InlineData(0)]
         [InlineData(1)]
@@ -533,7 +543,7 @@ namespace EntJoy.ECS.Tests
                 if (material == 7) matching = entity;
             }
             var builder = new QueryBuilder().WithAll<Position, Velocity>().WithAll<Health>()
-                .WithShared(new Material(7)).WithChanged<Position>();
+                .WithShared(new Material(7)).WithChanged();
             int Count()
             {
                 int count = 0;
@@ -629,6 +639,28 @@ namespace EntJoy.ECS.Tests
             int count = 0;
             foreach (var chunk in world.Query<Position, Velocity, Health>()) count += chunk.Count;
             Assert.Equal(0, count);
+        }
+
+        [Fact]
+        public void QueryChunks_Triple_ReusesResolvedEntityQuery()
+        {
+            TestBackend.EnsureInitialized();
+            using var world = new World("ChunkQueryReuse");
+            var em = world.EntityManager;
+            em.NewEntity(typeof(Position), typeof(Velocity), typeof(RelActiveComponent));
+            em.NewEntity(typeof(Position), typeof(Velocity), typeof(RelActiveComponent));
+
+            int byBuilder = 0;
+            foreach (var chunk in world.QueryChunks<Position, Velocity, RelActiveComponent>())
+                byBuilder += chunk.Length;
+
+            var query = em.GetArchetypeQuery(new QueryBuilder().WithAll<Position, Velocity, RelActiveComponent>());
+            int byQuery = 0;
+            foreach (var chunk in world.QueryChunks<Position, Velocity, RelActiveComponent>(query))
+                byQuery += chunk.Length;
+
+            Assert.Equal(2, byBuilder);
+            Assert.Equal(byBuilder, byQuery);
         }
     }
 }

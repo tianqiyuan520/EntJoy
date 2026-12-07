@@ -30,7 +30,8 @@ public sealed unsafe class SwapPopLocationConsistencyTests
         ref var infoC = ref em.GetEntityInfoRef(c.Id);
         int chunkIndexOfC = infoC.ChunkIndex;
         int slotOfC = infoC.SlotInChunk;
-        EntityLocateB before = em.GetEntityLocatePtr()[c.Id];
+        var locations = em.CreateNativeEntityLookup().Locate;
+        EntityLocateB before = locations[c.Id];
         Assert.True(before.IsAllocated);
 
         // 销毁同 chunk 的另一个实体 ⇒ c 被搬到空洞
@@ -41,7 +42,7 @@ public sealed unsafe class SwapPopLocationConsistencyTests
         em.DestroyEntity(victim);
 
         ref var moved = ref em.GetEntityInfoRef(c.Id);
-        EntityLocateB after = em.GetEntityLocatePtr()[c.Id];
+        EntityLocateB after = locations[c.Id];
 
         Assert.Equal(chunkIndexOfC, moved.ChunkIndex);
         Assert.Equal(victimSlot, moved.SlotInChunk);

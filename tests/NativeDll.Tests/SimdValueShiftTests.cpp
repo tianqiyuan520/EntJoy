@@ -38,5 +38,32 @@ int main()
             }
         }
     }
+    auto one = simd_value<int>{n_set1_epi32(1)};
+    auto left32 = one << 32;
+    int leftBits[NSIMD_WIDTH];
+    left32.store(leftBits);
+    for (int lane = 0; lane < NSIMD_WIDTH; lane++)
+        if (leftBits[lane] != 1)
+        {
+            std::fprintf(stderr, "FAIL: immediate 1 << 32 lane=%d actual=%d expected=1\n", lane, leftBits[lane]);
+            return 1;
+        }
+    auto left33 = one << 33;
+    left33.store(leftBits);
+    for (int lane = 0; lane < NSIMD_WIDTH; lane++)
+        if (leftBits[lane] != 2)
+        {
+            std::fprintf(stderr, "FAIL: immediate 1 << 33 lane=%d actual=%d expected=2\n", lane, leftBits[lane]);
+            return 1;
+        }
+    auto minusEight = simd_value<int>{n_set1_epi32(-8)};
+    auto right33 = minusEight >> 33;
+    right33.store(leftBits);
+    for (int lane = 0; lane < NSIMD_WIDTH; lane++)
+        if (leftBits[lane] != -4)
+        {
+            std::fprintf(stderr, "FAIL: immediate -8 >> 33 lane=%d actual=%d expected=-4\n", lane, leftBits[lane]);
+            return 1;
+        }
     std::printf("PASS: varying left shifts preserve C# count masking and overflow, width=%d.\n", NSIMD_WIDTH);
 }

@@ -24,23 +24,17 @@ namespace EntJoy.ECS.JobSystem
             ComponentType[]? writtenComponents = null) where T : struct, IJobChunk
             => ScheduleCore(ref job, query, world, dependsOn, writtenComponents, workerCap);
 
-        // 未显式传 dependsOn 时继承系统执行上下文的依赖（对齐 DOTS SystemState.Dependency），
-        // 提交后再把本 Job 写回上下文，后续系统才能串在前面。
+        // 依赖继承与回写由 ChunkJobScheduler 的公开入口统一处理（见 SystemDependencyScope），
+        // 这里只负责解析 World，避免两条入口各写一份上下文逻辑。
         private static JobHandle ScheduleCore<T>(ref T job, QueryBuilder query, World world,
             JobHandle dependsOn, ComponentType[]? writtenComponents, int workerCap) where T : struct, IJobChunk
         {
             world ??= World.DefaultWorld;
             if (world == null) throw new InvalidOperationException("No active World found.");
-            if (dependsOn.IsNull && SystemExecutionContext.IsActive)
-                dependsOn = SystemExecutionContext.Dependency;
 
-            var result = workerCap > 0
-                ? ChunkJobScheduler.ScheduleChunkWithWorkerCap(ref job, world.EntityManager, query, workerCap, dependsOn, writtenComponents: writtenComponents)
-                : ChunkJobScheduler.ScheduleChunk(ref job, world.EntityManager, query, dependsOn, writtenComponents: writtenComponents);
-
-            if (SystemExecutionContext.IsActive)
-                SystemExecutionContext.Dependency = result;
-            return result;
+            return ChunkJobScheduler.ScheduleChunkWithWorkerCapAndRangeSize(
+                ref job, world.EntityManager, query, Math.Max(0, workerCap), rangeSize: 0,
+                dependsOn: dependsOn, writtenComponents: writtenComponents, world: world);
         }
 
         /// <summary>同步执行 IJobChunk（无调度开销）。</summary>
@@ -51,8 +45,12 @@ namespace EntJoy.ECS.JobSystem
             if (world == null) throw new InvalidOperationException("No active World found.");
             var entityManager = world.EntityManager;
             using var mutation = entityManager.BeginStructuralMutation();
+            SystemDependencyScope.WaitForPending();
             entityManager.CompleteActiveJobs();
-            ChunkJobScheduler.ExecuteOnQuery(ref job, entityManager, query);
+            var previousWorld = World.DefaultWorld;
+            World.DefaultWorld = world;
+            try { ChunkJobScheduler.ExecuteOnQuery(ref job, entityManager, query); }
+            finally { World.DefaultWorld = previousWorld; }
         }
     }
 }

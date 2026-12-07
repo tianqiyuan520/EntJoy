@@ -12,6 +12,8 @@ dotnet add package EntJoy.Jobs
 
 Target `net8.0` and enable `AllowUnsafeBlocks`. Array jobs need no ECS reference. ECS applications can install EntJoy.ECS instead.
 
+Build with a .NET SDK that includes Roslyn 4.14 or newer. The project can target `net8.0`.
+
 ## Jobs and execution
 
 | Interface | Purpose |
@@ -21,9 +23,9 @@ Target `net8.0` and enable `AllowUnsafeBlocks`. Array jobs need no ECS reference
 | `IJobParallelFor` | Parallel independent indices |
 | `IJobParallelForBatch` | Contiguous batches |
 
-Initialize with `JobScheduler.Initialize()`, submit with `Schedule`, express dependencies with `JobHandle`, wait with `Complete()`, and finish with `JobScheduler.Shutdown()`. The calling thread can assist execution.
+Use `JobScheduler.Initialize(JobConfig)` before the first submission to configure workers and native options. Submit with `Schedule`, express dependencies with `JobHandle`, and wait with `Complete()`. After completing work and releasing resources, call `JobScheduler.Shutdown()`.
 
-Ordinary C# jobs prefer the native scheduler and fall back to Managed when unavailable. Transpiled jobs require the native runtime. Job structs are copied by value; callers ensure thread safety for managed references.
+Ordinary C# jobs can run on either scheduler. A `[NativeTranspile]` binding uses the generated native kernel when available and otherwise uses its generated managed adapter. Job structs are copied by value. Callers ensure thread safety for managed references. Call `NativeJobScheduler.Report()` for native diagnostics.
 
 ## Native toolchain
 

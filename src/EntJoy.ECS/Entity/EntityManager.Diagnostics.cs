@@ -50,7 +50,7 @@ namespace EntJoy.ECS
         private static int CountThinChunks(Archetype arch, float thinThresholdPercent)
         {
             int thin = 0;
-            foreach (var chunk in arch.ChunkList)
+            foreach (var chunk in arch.ChunkListInternal)
                 if (chunk.EntityCount > 0 && chunk.EntityCount * 100f < chunk.Capacity * thinThresholdPercent) thin++;
             return thin;
         }
@@ -65,7 +65,7 @@ namespace EntJoy.ECS
                 TypeSignature = string.Join(", ", names),
                 ChunkCount = arch.ChunkCount,
                 EntityCount = arch.EntityCount,
-                Capacity = arch.ChunkCount > 0 ? arch.ChunkList[0].Capacity : 0,
+                Capacity = arch.ChunkCount > 0 ? arch.ChunkListInternal[0].Capacity : 0,
                 SlabCount = arch.SlabCount,
                 SlabBytes = arch.SlabBytes,
             };
@@ -95,7 +95,7 @@ namespace EntJoy.ECS
                 return "<destroyed entity>";
             if (info.Version != entity.Version)
                 return "<stale entity>";
-            return DumpEntityInChunk(info.Archetype, info.Archetype.ChunkList[info.ChunkIndex], info.SlotInChunk, entity);
+            return DumpEntityInChunk(info.Archetype, info.Archetype.ChunkListInternal[info.ChunkIndex], info.SlotInChunk, entity);
         }
 
         /// <summary>打印指定组件签名 Archetype 的所有实体。</summary>
@@ -117,7 +117,7 @@ namespace EntJoy.ECS
 
             var sb = new StringBuilder();
             sb.AppendLine($"Archetype [{string.Join(", ", arch.Types.ToArray().Select(t => t.Type.Name))}] chunk={arch.ChunkCount} 实体={arch.EntityCount}");
-            foreach (var chunk in arch.ChunkList)
+            foreach (var chunk in arch.ChunkListInternal)
             {
                 for (int slot = 0; slot < chunk.EntityCount; slot++)
                     sb.Append(DumpEntityInChunk(arch, chunk, slot, chunk.GetEntity(slot)));
@@ -130,7 +130,7 @@ namespace EntJoy.ECS
         {
             CheckDisposed();
             var sb = new StringBuilder();
-            sb.AppendLine($"World: {entityCount} 实体, archetype 数={archetypeCount}");
+            sb.AppendLine($"World: {LiveEntityCount} 实体, archetype 数={archetypeCount}");
             for (int i = 0; i < archetypeCount; i++)
             {
                 var arch = allArchetypes[i];
@@ -192,19 +192,24 @@ namespace EntJoy.ECS
         public unsafe WorldSnapshot TakeSnapshot()
         {
             CheckDisposed();
+            using var mutation = BeginStructuralMutation();
             CompleteActiveJobs();
-            using var ms = new System.IO.MemoryStream();
-            using var w = new System.IO.BinaryWriter(ms);
-            w.Write(SnapshotMagic.ToCharArray());
-            w.Write(IntPtr.Size);
+            using (EnterStructural())
+            {
+                using var ms = new System.IO.MemoryStream();
+                using var w = new System.IO.BinaryWriter(ms);
+                w.Write(SnapshotMagic.ToCharArray());
+                w.Write(IntPtr.Size);
 
-            var archetypes = CollectSnapshotArchetypes();
-            ValidateSnapshotRelationships();
-            WriteSnapshotSignatures(w, archetypes);
-            WriteSnapshotRows(w, archetypes);
-            WriteManagedRelations(w);
-            w.Flush();
-            return new WorldSnapshot(ms.ToArray());
+                var archetypes = CollectSnapshotArchetypes();
+                ValidateSnapshotRelationships();
+                var signatures = WriteSnapshotSignatures(w, archetypes);
+                WriteSnapshotRows(w, archetypes, signatures);
+                WriteSnapshotEnableable(w, archetypes);
+                WriteManagedRelations(w);
+                w.Flush();
+                return new WorldSnapshot(ms.ToArray());
+            }
         }
 
         private List<Archetype> CollectSnapshotArchetypes()
@@ -217,34 +222,45 @@ namespace EntJoy.ECS
         }
 
         // 签名段：每个原型的组件类型 id、大小、类型名与模块版本，供恢复时校验兼容性。
-        private void WriteSnapshotSignatures(System.IO.BinaryWriter w, List<Archetype> archetypes)
+        private static SnapshotColumn[][] WriteSnapshotSignatures(System.IO.BinaryWriter w, List<Archetype> archetypes)
         {
             w.Write(archetypes.Count);
-            foreach (var arch in archetypes)
+            var signatures = new SnapshotColumn[archetypes.Count][];
+            for (int a = 0; a < archetypes.Count; a++)
             {
+                var arch = archetypes[a];
+                var signature = signatures[a] = new SnapshotColumn[arch.ComponentCount];
                 w.Write(arch.ComponentCount);
-                foreach (var t in arch.Types)
+                for (int c = 0; c < signature.Length; c++)
                 {
-                    ValidateSnapshotComponent(t);
+                    var t = arch.Types[c];
+                    var column = new SnapshotColumn(t, ComponentTypeManager.HasSnapshotHook(t.Id));
+                    ValidateSnapshotComponent(column);
+                    signature[c] = column;
                     w.Write(t.Id);
                     w.Write(t.Size);
                     w.Write(t.Type.AssemblyQualifiedName);
                     w.Write(t.Type.Module.ModuleVersionId.ToByteArray());
+                    w.Write((byte)(column.UsesHook ? 1 : 0));
                 }
             }
+            return signatures;
         }
 
         // 数据段：总实体数，随后逐实体写 id/版本/原型下标与全部组件字节。
-        private unsafe void WriteSnapshotRows(System.IO.BinaryWriter w, List<Archetype> archetypes)
+        // 拥有原生资源的组件（带快照钩子）只写逻辑状态，字节长度随数据走；其余写裸布局字节。
+        private static unsafe void WriteSnapshotRows(System.IO.BinaryWriter w, List<Archetype> archetypes, SnapshotColumn[][] signatures)
         {
             int totalEntities = 0;
             foreach (var arch in archetypes) totalEntities += arch.EntityCount;
             w.Write(totalEntities);
 
+            using var payloadStream = new System.IO.MemoryStream();
+            using var payloadWriter = new System.IO.BinaryWriter(payloadStream);
             for (int archIdx = 0; archIdx < archetypes.Count; archIdx++)
             {
                 var arch = archetypes[archIdx];
-                foreach (var chunk in arch.ChunkList)
+                foreach (var chunk in arch.ChunkListInternal)
                 {
                     for (int slot = 0; slot < chunk.EntityCount; slot++)
                     {
@@ -254,11 +270,62 @@ namespace EntJoy.ECS
                         w.Write(archIdx);
                         for (int c = 0; c < arch.ComponentCount; c++)
                         {
-                            var t = arch.Types[c];
-                            byte* compPtr = (byte*)chunk.GetComponentArrayPointer(c) + slot * t.Size;
-                            w.Write(new ReadOnlySpan<byte>(compPtr, t.Size));
+                            var column = signatures[archIdx][c];
+                            var t = column.Type;
+                            byte* compPtr = t.IsShared ? (byte*)chunk.GetSharedValuePointer(c)
+                                : (byte*)chunk.GetComponentArrayPointer(c) + slot * t.Size;
+                            if (!column.UsesHook)
+                            {
+                                w.Write(new ReadOnlySpan<byte>(compPtr, t.Size));
+                                continue;
+                            }
+                            payloadStream.SetLength(0);
+                            ComponentTypeManager.WriteComponentSnapshot(t, compPtr, payloadWriter);
+                            payloadWriter.Flush();
+                            w.Write((int)payloadStream.Length);
+                            w.Write(payloadStream.GetBuffer(), 0, (int)payloadStream.Length);
                         }
                     }
+                }
+            }
+        }
+
+        // 可启用状态段：每个原型的每个 enableable 列写一份按实体顺序打包的位图。
+        private static void WriteSnapshotEnableable(System.IO.BinaryWriter w, List<Archetype> archetypes)
+        {
+            var sections = new List<(int Archetype, List<(int Column, byte[] Bits)> Columns)>();
+            for (int archIdx = 0; archIdx < archetypes.Count; archIdx++)
+            {
+                var arch = archetypes[archIdx];
+                var columns = new List<(int Column, byte[] Bits)>();
+                for (int c = 0; c < arch.ComponentCount; c++)
+                {
+                    if (!arch.Types[c].IsEnableable) continue;
+                    int entityCount = arch.EntityCount;
+                    var bits = new byte[SnapshotBitByteCount(entityCount)];
+                    int bit = 0;
+                    foreach (var chunk in arch.ChunkListInternal)
+                    {
+                        for (int slot = 0; slot < chunk.EntityCount; slot++, bit++)
+                        {
+                            if (chunk.GetComponentEnabled(c, slot)) bits[bit >> 3] |= (byte)(1 << (bit & 7));
+                        }
+                    }
+                    columns.Add((c, bits));
+                }
+                if (columns.Count > 0) sections.Add((archIdx, columns));
+            }
+
+            w.Write(sections.Count);
+            foreach (var (archetype, columns) in sections)
+            {
+                w.Write(archetype);
+                w.Write(columns.Count);
+                foreach (var (column, bits) in columns)
+                {
+                    w.Write(column);
+                    w.Write(bits.Length);
+                    w.Write(bits);
                 }
             }
         }
@@ -267,15 +334,18 @@ namespace EntJoy.ECS
         public void Restore(WorldSnapshot snapshot) => RestorePreparedSnapshot(snapshot);
 
         /// <summary>
-        /// 设置组件值（泛型版本）。值不经装箱、不拿 GCHandle，直接写列；
-        /// 关系列（走 Add 语义）、有观察者（要派发新值）、原型含可析构列或 shared 列（要先收拾旧值与分组）时退回对象路径。
+        /// 设置组件值（泛型版本）。直写列的快速路径不经装箱、不拿 GCHandle；
+        /// 关系列（走 Add 语义）或存在观察者时退回 <see cref="SetRaw"/>（装箱 + 钉住，慢路径）；
+        /// 原型含可析构列或 shared 列时也要先收拾旧值与分组。
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set<T>(Entity entity, T t) where T : struct
         {
             CheckDisposed();
-            using var mutation = BeginStructuralMutation();
             var metadata = ComponentTypeManager.GetComponentType<T>();
+            if (metadata.IsShared)
+                throw new NotSupportedException($"Shared component '{typeof(T).FullName}' must be updated through SetSharedComponent<T>.");
+            using var mutation = BeginStructuralMutation();
             if (metadata.IsRelation || _observerCount != 0)
             {
                 SetRaw(entity, typeof(T), t);
@@ -303,8 +373,11 @@ namespace EntJoy.ECS
         public unsafe void SetRaw(Entity entity, Type componentType, object value)
         {
             CheckDisposed();
+            var metadata = ComponentTypeManager.GetComponentType(componentType);
+            if (metadata.IsShared)
+                throw new NotSupportedException($"Shared component '{componentType.FullName}' must be updated through SetSharedComponent<T>.");
             using var mutation = BeginStructuralMutation();
-            if (ComponentTypeManager.GetComponentType(componentType).IsRelation)
+            if (metadata.IsRelation)
             {
                 ValidateEntity(entity);
                 if (!GetEntityInfoRef(entity.Id).Archetype.Has(componentType))
@@ -342,14 +415,12 @@ namespace EntJoy.ECS
 
         /// <summary>读取组件值引用（OOD 稀疏访问面）：ref 在下次结构变更前有效，与 <see cref="EntityIndexInWorld"/> 同一纪律。
         /// 读路径 lock-free 依赖"结构性 API 先 CompleteActiveJobs 且 job 执行中抛异常"，多线程读取可定义
-        /// ENTJOY_SAFE_ENTITY_READS 恢复锁。</summary>
+        /// 结构性变更期间的读一致性由外部结构锁保证。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ref T GetComponent<T>(Entity entity) where T : struct, IComponentData
         {
             CheckDisposed();
-#if ENTJOY_SAFE_ENTITY_READS
-            using (EnterStructural())
-#endif
+
             {
                 ref var entityInfoRef = ref GetAliveInfoRef(entity);
                 var arch = entityInfoRef.Archetype;
@@ -373,7 +444,7 @@ namespace EntJoy.ECS
             CheckDisposed();
             ValidateEntity(entity);
             ref var info = ref GetEntityInfoRef(entity.Id);
-            return info.Archetype.ChunkList[info.ChunkIndex]
+            return info.Archetype.ChunkListInternal[info.ChunkIndex]
                 .GetComponentReadOnly<T>(info.SlotInChunk, info.Archetype.GetComponentTypeIndex<T>());
         }
     }
@@ -393,7 +464,7 @@ namespace EntJoy.ECS
             {
                 ref var info = ref GetAliveInfoRef(entity);
                 int componentIndex = RequireComponentIndex<T>(info.Archetype, entity);
-                info.Archetype.ChunkList[info.ChunkIndex].SetComponentEnabled(componentIndex, info.SlotInChunk, enabled);
+                info.Archetype.ChunkListInternal[info.ChunkIndex].SetComponentEnabled(componentIndex, info.SlotInChunk, enabled);
             }
         }
 
@@ -402,13 +473,11 @@ namespace EntJoy.ECS
         public bool IsComponentEnabled<T>(Entity entity) where T : struct, IEnableableComponent
         {
             CheckDisposed();
-#if ENTJOY_SAFE_ENTITY_READS
-            using (EnterStructural())
-#endif
+
             {
                 ref var info = ref GetAliveInfoRef(entity);
                 int componentIndex = RequireComponentIndex<T>(info.Archetype, entity);
-                return info.Archetype.ChunkList[info.ChunkIndex].GetComponentEnabled(componentIndex, info.SlotInChunk);
+                return info.Archetype.ChunkListInternal[info.ChunkIndex].GetComponentEnabled(componentIndex, info.SlotInChunk);
             }
         }
 

@@ -54,8 +54,7 @@ public static unsafe class Uint2SimdFixture
 
     private static void RunRange<T>(nint library, ref T job, int length, int chunk) where T : unmanaged
     {
-        var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)NativeLibrary.GetExport(
-            library, $"SharpNative_Job_NativeTranspilerFixture_{typeof(T).Name}_Execute_Adapter");
+        var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)GeneratedExports.RangeKernel<T>(library);
         fixed (T* context = &job)
             for (int start = 0; start < length; start += chunk)
                 kernel(context, start, Math.Min(chunk, length - start));

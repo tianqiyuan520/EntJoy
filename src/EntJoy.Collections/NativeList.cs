@@ -14,16 +14,12 @@ namespace EntJoy.Collections
     public unsafe partial struct NativeList<T> : IDisposable where T : unmanaged
     {
         private UnsafeList<T>* _listData;   // 指向堆上数据的指针
-        private Allocator _allocator;        // 保存分配器，用于释放自身
         private AtomicSafetyHandle _safety;
 
-#if DEBUG
-        private int _sentinelRegistered;   // 0 = 未注册，1 = 已注册
-#endif
-
-        public int Length => _listData != null ? _listData->Length : 0;
-        public int Capacity => _listData != null ? _listData->Capacity : 0;
-        public bool IsCreated => _listData != null && _listData->Ptr != null;
+        public int Length => HasLiveStorage ? _listData->Length : 0;
+        public int Capacity => HasLiveStorage ? _listData->Capacity : 0;
+        public bool IsCreated => HasLiveStorage;
+        private bool HasLiveStorage => _listData != null && SafetyHandleManager.IsLive(_safety);
 
         public NativeList(Allocator allocator = Allocator.Persistent) : this(1, allocator) { }
 
@@ -35,12 +31,11 @@ namespace EntJoy.Collections
                 throw new NotSupportedException(
                     "NativeList does not support Temp/TempJob (UnsafeList has no safety handle). Use Persistent and Dispose explicitly.");
 
-            _allocator = allocator;
             _safety = SafetyHandleManager.Allocate();
             _listData = null;
             try
             {
-                _listData = (UnsafeList<T>*)UnsafeUtility.Malloc(sizeof(UnsafeList<T>), allocator, _safety.Index);
+                _listData = UnsafeUtility.Malloc<UnsafeList<T>>(sizeof(UnsafeList<T>), allocator, _safety.Index);
                 *_listData = new UnsafeList<T>(initialCapacity, allocator);
             }
             catch
@@ -52,7 +47,6 @@ namespace EntJoy.Collections
 
 #if DEBUG
             DisposeSentinel.Register(_safety.Index, Environment.StackTrace ?? "");
-            _sentinelRegistered = 1;
 #endif
         }
 
@@ -67,7 +61,6 @@ namespace EntJoy.Collections
                 if (index < 0 || (uint)index >= (uint)_listData->Length)
                     throw new IndexOutOfRangeException();
 #endif
-                //return _listData->Ptr[index];
                 return UnsafeUtility.ReadArrayElement<T>(_listData->Ptr, index);
             }
             [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
@@ -78,7 +71,6 @@ namespace EntJoy.Collections
                 if (index < 0 || (uint)index >= (uint)_listData->Length)
                     throw new IndexOutOfRangeException();
 #endif
-                //_listData->Ptr[index] = value;
                 UnsafeUtility.WriteArrayElement(_listData->Ptr, index, value);
             }
         }
@@ -86,7 +78,7 @@ namespace EntJoy.Collections
         [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
         public UnsafeList<T>* GetListData()
         {
-            return _listData;
+            return EnsureCreated();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -138,117 +130,61 @@ namespace EntJoy.Collections
         public void TrimExcess()
         {
             SafetyHandleManager.CheckWriteAndThrow(_safety);
-            if (_listData == null) return;
-            if (_listData->Length == 0)
-            {
-                // F-07：空列表必须真的把容量归零。
-                //   若只调 `Resize(0)`（只把 Length 置 0，缓冲区仍持有）⇒ 与"容量缩减到 0"的注释不符，
-                //   一个曾经长到很大的列表会一直占着内存直到 Dispose。
-                _listData->Dispose();          // 释放内部缓冲区并置 Ptr=null
-                _listData->Length = 0;
-                _listData->Capacity = 0;
-                return;
-            }
-
-            if (_listData->Length < _listData->Capacity)
-            {
-                var newList = new UnsafeList<T>(_listData->Length, _allocator);
-                UnsafeUtility.MemCpy(newList.Ptr, _listData->Ptr, _listData->Length * sizeof(T));
-                _listData->Dispose();
-                *_listData = newList;
-            }
+            var data = EnsureCreated();
+            if (data->Length < data->Capacity) data->SetCapacity(data->Length);
         }
 
+        /// <summary>未创建（default 构造或已 Dispose）的列表没有缓冲区可读，统一在这里报同一个错误。</summary>
+        private UnsafeList<T>* EnsureCreated()
+        {
+            if (_listData == null)
+                throw new InvalidOperationException("NativeList is not created (default constructed or already disposed).");
+            if (!SafetyHandleManager.IsLive(_safety)) throw new ObjectDisposedException(nameof(NativeList<T>));
+            return _listData;
+        }
+
+        /// <summary>
+        /// 返回当前缓冲区的视图。重新分配缓冲区或释放列表会使视图失效。
+        /// </summary>
         public NativeArray<T> AsArray()
         {
-            if (_listData == null || _listData->Length == 0)
-                return default;
-            // 返回一个不拥有所有权的视图
-            return NativeArray<T>.CreateView(_listData->Ptr, _listData->Length, _safety, _allocator);
+            UnsafeList<T>* data = EnsureCreated();
+            SafetyHandleManager.CheckReadAndThrow(_safety);
+            SafetyHandleManager.TrackBufferVersion(_safety, &data->BufferVersion);
+            return NativeArray<T>.CreateView(data->Ptr, data->Length, _safety, data->Allocator, data->BufferVersion);
         }
 
-        public void* GetUnsafePtr() => _listData->Ptr;
+        public void* GetUnsafePtr() => EnsureCreated()->Ptr;
 
-        public Span<T> AsSpan() => new Span<T>(_listData->Ptr, _listData->Length);
+        /// <summary>返回可写 Span 并登记写声明（Span 可写，按写入对待）。只读用途用 <see cref="AsReadOnlySpan"/>。</summary>
+        public Span<T> AsSpan()
+        {
+            SafetyHandleManager.CheckWriteAndThrow(_safety);
+            UnsafeList<T>* data = EnsureCreated();
+            return new Span<T>(data->Ptr, data->Length);
+        }
+
+        /// <summary>返回只读 Span 并登记读声明：可与其它读者并行。</summary>
+        public ReadOnlySpan<T> AsReadOnlySpan()
+        {
+            SafetyHandleManager.CheckReadAndThrow(_safety);
+            UnsafeList<T>* data = EnsureCreated();
+            return new ReadOnlySpan<T>(data->Ptr, data->Length);
+        }
 
         public static implicit operator Span<T>(NativeList<T> list) => list.AsSpan();
-        public static implicit operator ReadOnlySpan<T>(NativeList<T> list) => new ReadOnlySpan<T>(list._listData->Ptr, list._listData->Length);
+        public static implicit operator ReadOnlySpan<T>(NativeList<T> list) => list.AsReadOnlySpan();
 
         public void Dispose()
         {
             if (_listData == null) return;
 
-#if DEBUG
-            int safetyIndex = _safety.Index;   // 先保存：Release 后 _safety.Index 变 -1，否则 Unregister 注销不到原 index
-#endif
-            // 释放前把关：仍被活动 Job 持有时拒绝释放（否则 Job 的写入会落到复用后的新容器内存上）
-            SafetyHandleManager.CheckDeallocateAndThrow(_safety);
-            // 同 NativeArray —— 帧末已回收过的 Temp 容器再 Dispose 必须是幂等空操作，
-            //   不得重复入队 index（可能已复用给新容器）或按地址释放已归属他人的块。
-            if ((_allocator == Allocator.Temp || _allocator == Allocator.TempJob) &&
-                !SafetyHandleManager.IsLive(_safety))
+            if (SafetyHandleManager.Release(ref _safety))
             {
-                _listData = null;
-                return;
+                _listData->Dispose();
+                UnsafeUtility.Free(_listData, _listData->Allocator);
             }
-            SafetyHandleManager.Release(ref _safety);
-            _listData->Dispose();               // 释放内部缓冲区
-            UnsafeUtility.Free(_listData, _allocator); // 释放 UnsafeList 结构体本身
             _listData = null;
-
-#if DEBUG
-            if (_sentinelRegistered == 1)
-            {
-                DisposeSentinel.Unregister(safetyIndex);
-                _sentinelRegistered = 0;
-            }
-#endif
         }
-
-        //        public JobHandle Dispose(JobHandle deps)
-        //        {
-        //            if (_listData == null) return deps;
-
-        //            // 直接释放内存，而不是使用Job
-        //            SafetyHandleManager.Release(ref _safety);
-        //            _listData->Dispose();               // 释放内部缓冲区
-        //            UnsafeUtility.Free(_listData, _allocator); // 释放 UnsafeList 结构体本身
-        //#if DEBUG
-        //            _sentinel?.Dispose();
-        //#endif
-        //            _listData = null;
-        //            _safety = default;
-        //#if DEBUG
-        //            _sentinel = null;
-        //#endif
-        //            return deps;
-        //        }
-
-
-        // 释放作业的内部结构
-        //        internal unsafe struct NativeListDisposeJob : IJob
-        //        {
-        //            public UnsafeList<T>* ListData;   // 注意：这里无法使用泛型，因为 IJob 需要具体类型，可能需要改为 UntypedUnsafeList
-        //            public Allocator Allocator;
-        //            public AtomicSafetyHandle Safety;
-        //#if DEBUG
-        //            public DisposeSentinel Sentinel;
-        //#endif
-
-        //            public void Execute()
-        //            {
-        //                SafetyHandleManager.Release(ref Safety);
-        //                ListData->Dispose();
-        //                UnsafeUtility.Free(ListData, Allocator);
-        //#if DEBUG
-        //                Sentinel?.Dispose();
-        //#endif
-        //            }
-        //        }
     }
-
-
-
-
-
 }

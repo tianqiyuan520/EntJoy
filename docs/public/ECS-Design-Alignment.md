@@ -6,7 +6,7 @@
 
 参考实现都是两级结构：匹配到的原型（表）列表，每个原型一段连续的块数组；每块给列指针，循环体由调用方写。Arch 是 `query.GetChunkIterator()` + `chunk.GetSpan<T>()`，EnTT 是 `pool.begin()`，Flecs 是 `ecs_query_next` + `ecs_field`，DOTS 是 `ArchetypeChunk` + `GetNativeArray`。
 
-EntJoy 同构：`Chunks()` 按原型列表推进，`QueryChunk.Span<T>()` 给列视图。块级过滤（shared / changed）在进入结果前判定；逐实体过滤不在块视图里表达，构造时直接拒绝。
+EntJoy 同构：块视图按原型列表推进，`ChunkResult<T...>.Span<T>()` 给列视图。块级过滤（shared / changed）在进入结果前判定；逐实体过滤不在块视图里表达，构造时直接拒绝。
 
 读数：两组件 28.0–30.2 µs，Arch 27.0–27.3 µs。**已对齐。**
 
@@ -42,7 +42,7 @@ EntJoy 原先在同一件事上查了两遍：入口校验过实体句柄后，�
 
 ## 变更过滤
 
-DOTS 的 `WithChangeFilter<T>()` 是块级过滤：整块里任意实体被改过，整块都进来，精确到实体由调用方再判。EntJoy 的 `WithChanged<T>()` 同义，同样挂在查询链上。
+DOTS 的 `WithChangeFilter<T>()` 是块级过滤：整块里任意实体被改过，整块都进来，精确到实体由调用方再判。EntJoy 的 `WithChanged<T>()` 与之同形（块内每列一位掩码），`WithChanged()` 则是更粗的「任一组件被写」。两者都不按实体版本号，版本阈值筛选不受支持。
 
 读数（同一世界内配对）：所有块都脏 78.9–79.8 µs，为不过滤的 1.02 倍；所有块都干净 1.1 µs，为 0.013 倍。
 

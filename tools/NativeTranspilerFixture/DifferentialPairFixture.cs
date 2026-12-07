@@ -176,8 +176,7 @@ public static unsafe class DifferentialPairFixture
                     void CheckPairJob<T>(T job) where T : unmanaged
                     {
                         Reset(output);
-                        var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)NativeLibrary.GetExport(
-                            library, $"SharpNative_Job_NativeTranspilerFixture_{typeof(T).Name}_Execute_Adapter");
+                        var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)GeneratedExports.RangeKernel<T>(library);
                         for (int start = 0; start < length; start += batch)
                             kernel(&job, start, Math.Min(batch, length - start));
                         for (int i = 0; i < length; i++)
@@ -224,8 +223,7 @@ public static unsafe class DifferentialPairFixture
             {
                 for (int i = 0; i < length; i++) ((int*)output.GetUnsafePtr())[i] = 0;
                 var job = new DifferentialPairFieldJob { Items = items, Output = output };
-                var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)NativeLibrary.GetExport(
-                    library, "SharpNative_Job_NativeTranspilerFixture_DifferentialPairFieldJob_Execute_Adapter");
+                var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)GeneratedExports.RangeKernel(library, "DifferentialPairFieldJob");
                 for (int start = 0; start < length; start += batch)
                     kernel(&job, start, Math.Min(batch, length - start));
 
@@ -272,8 +270,7 @@ public static unsafe class DifferentialPairFixture
                     void CheckFloatJob<T>(T job) where T : unmanaged
                     {
                         for (int i = 0; i < length; i++) ((float2*)output.GetUnsafePtr())[i] = new float2(0.5f, -0.5f);
-                        var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)NativeLibrary.GetExport(
-                            library, $"SharpNative_Job_NativeTranspilerFixture_{typeof(T).Name}_Execute_Adapter");
+                        var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)GeneratedExports.RangeKernel<T>(library);
                         for (int start = 0; start < length; start += batch)
                             kernel(&job, start, Math.Min(batch, length - start));
                         for (int i = 0; i < length; i++)

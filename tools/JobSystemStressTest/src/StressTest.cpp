@@ -69,8 +69,8 @@ static void RunWithTimeout(const char* name, Fn&& fn)
     if (status == std::future_status::timeout)
     {
         std::fprintf(stderr, "[TIMEOUT] %s (>%ds)\n", name, g_timeoutSec);
-        if (JobSystem::g_chaseLevScheduler)
-            JobSystem::g_chaseLevScheduler->DumpState(name);
+        if (auto* scheduler = JobSystem::LoadChaseLevScheduler())
+            scheduler->DumpState(name);
         std::abort();
     }
     future.get();
@@ -539,7 +539,7 @@ static void StressInitShutdownCycle()
 static void StressMainThreadAssist()
 {
     JobSystem::g_mainThreadAssistEnabled = true;
-    JobSystem::g_chaseLevScheduler->ApplyAffinity(false);
+    JobSystem::LoadChaseLevScheduler()->ApplyAffinity(false);
 
     constexpr int kRounds = 10;
     for (int round = 0; round < kRounds; ++round)

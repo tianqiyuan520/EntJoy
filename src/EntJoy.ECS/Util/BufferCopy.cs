@@ -3,8 +3,8 @@ using System.Runtime.CompilerServices;
 namespace EntJoy.ECS
 {
     /// <summary>
-    /// 组件值的字节搬运。长度在运行时才确定，<see cref="Unsafe.CopyBlock"/> 对任意长度都落到 memmove 调用；
-    /// 结构变更逐实体搬组件列时，几字节的组件付这个调用开销不划算，小尺寸改走定长字搬运。
+    /// 组件值的字节搬运。长度要到运行时才确定，<see cref="Unsafe.CopyBlock"/> 对任意长度都落到 memmove 调用；
+    /// 结构变更逐实体重组组件列时，几字节的组件付这个调用开销不划算，小尺寸改走定长字搬运。
     /// 调用方保证源与目标不重叠（组件列之间、列与栈上临时值之间都不重叠）。
     /// </summary>
     internal static unsafe class BufferCopy

@@ -2,15 +2,7 @@
 
 关系表达“谁指向谁”。例如：苹果指向背包，表示苹果放在这个背包里。
 
-默认运行五个小场景，每步都有结果校验。`--advanced` 另外运行 C++/ISPC Job、ECB、复制、Prefab 和快照验证。
-
-```powershell
-dotnet build samples/EntJoySample/EntJoySample.csproj -c Release -p:ENTJOY_STARTUP=EntJoySample.Relationship.Program -o artifacts/relationship-sample
-dotnet artifacts/relationship-sample/EntJoySample.dll
-dotnet artifacts/relationship-sample/EntJoySample.dll --advanced
-```
-
-进阶模式需要已构建的 NativeDll 和 NativeTranspiled；默认模式支持托管调度器。
+启用 [SnapshotRuntimeExample](../09_ECS/Demos/World/SnapshotRuntimeExample.cs) 的 `Main` 可验证关系快照和组克隆时的端点重映射。以下是单目标、多目标、原生访问和关系生命周期的建模参考。
 
 ## 1. 物品放进背包
 
@@ -119,6 +111,6 @@ ECB 回放按命令提交。失败会报告位置，已提交前缀保留。并�
 
 成组复制时，组内目标改指副本，组外普通目标保持不变；组外已经占用的独占目标会使复制被拒绝。需要独立目标时，将目标一起放进复制集合。Prefab 实例去除 Prefab 标记。
 
-快照格式为 `EJSNAP03`，要求类型、模块及布局匹配；恢复会校验端点、独占和层级约束，成功后统一切换存储，失败保留当前状态。Observer 在完整提交后通知，快照恢复不逐边重放通知。
+当前写入格式为 `EJSNAP06`，要求类型、模块及布局匹配。恢复会校验端点、独占和层级约束，成功后统一切换存储，失败保留当前状态。关系 Observer 在关系提交后通知。快照恢复直接恢复关系状态。
 
 完整运行时边界见 [Runtime Contracts](../../../docs/public/Runtime-Contracts-and-Known-Limitations.md)。

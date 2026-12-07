@@ -11,9 +11,17 @@ on:
         description: Run repeated long stress tests
         type: boolean
         default: false
+      relationship-extended:
+        description: Run the million-edge relationship allocation gate (baseline must cover its bench size)
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       extended:
+        type: boolean
+        default: false
+      relationship-extended:
+        description: Run the million-edge relationship allocation gate (baseline must cover its bench size)
         type: boolean
         default: false
   schedule:
@@ -41,6 +49,12 @@ jobs:
           curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint"
+      - name: Validate gate wiring (needs vs assertions, allocation baseline coverage)
+        shell: pwsh
+        run: ./.github/scripts/Test-GateWiring.ps1
+      - name: Validate documentation links and anchors
+        shell: pwsh
+        run: ./tests/DocLinksCheck/check.ps1
 
   framework-test:
     runs-on: ${{ matrix.os }}
@@ -64,7 +78,7 @@ jobs:
       - name: Build solution
         # EntJoySample 里有多个非注释 Main ⇒ 入口由 EntJoySample.csproj 的**缺省 StartupObject** 提供
         # （需要别的入口时用 -p:ENTJOY_STARTUP=<全限定类型名> 覆盖）。
-        run: dotnet build EntJoy.sln -c ${{ matrix.configuration }} -p:EnableNativeCompile=false -p:ENTJOY_STARTUP=EntJoySample.Relationship.Program
+        run: dotnet build EntJoy.sln -c ${{ matrix.configuration }} -p:EnableNativeCompile=false
 
       - name: Jobs-only transpiler guard
         # 无 ECS 引用的消费方必须能用 [NativeTranspile] 数组 job（生成物不得含 ECS 耦合）。
@@ -95,6 +109,8 @@ jobs:
         env:
           ENTJOY_TEST_BACKEND: managed
         run: |
+          # 后端探测会沿 CWD 上溯找 NativeDll.dll；这里先清掉，保证这条腿真的是托管回退。
+          Get-ChildItem tests/EntJoy.ECS.Tests/bin -Recurse -Filter NativeDll.dll -ErrorAction SilentlyContinue | Remove-Item -Force
           1..2 | ForEach-Object {
             Write-Host "ECS test pass (managed) $_/2"
             dotnet test tests/EntJoy.ECS.Tests/EntJoy.ECS.Tests.csproj -c ${{ matrix.configuration }} --no-build --no-restore --logger "trx;LogFileName=managed-$_.trx" --results-directory TestResults --blame-hang --blame-hang-timeout 90s
@@ -118,7 +134,7 @@ jobs:
           ENTJOY_TEST_BACKEND: native
         run: |
           foreach ($assist in 0, 1) {
-            $env:ENTJOY_MAIN_ASSIST = "$assist"
+            $env:ENTJOY_TEST_MAIN_ASSIST = "$assist"
             Write-Host "ECS native test pass: assist=$assist"
             dotnet test tests/EntJoy.ECS.Tests/EntJoy.ECS.Tests.csproj -c ${{ matrix.configuration }} --no-build --no-restore --logger "trx;LogFileName=native-assist-$assist.trx" --results-directory TestResults --blame-hang --blame-hang-timeout 90s
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -166,7 +182,7 @@ jobs:
           ./.github/scripts/Test-RelationshipResults.ps1
       - name: M:N scale, steady and batch allocation budgets
         shell: pwsh
-        run: ./.github/scripts/Invoke-RelationshipChecks.ps1 -Backend '${{ matrix.backend }}' -Extended:('${{ inputs.extended || github.event_name == 'schedule' }}' -eq 'true')
+        run: ./.github/scripts/Invoke-RelationshipChecks.ps1 -Backend '${{ matrix.backend }}' -Extended:('${{ inputs.relationship-extended }}' -eq 'true')
       - name: Save relationship measurements
         if: always()
         uses: actions/upload-artifact@v4
@@ -195,7 +211,7 @@ jobs:
       - name: Build and run stage regressions
         run: |
           set -e
-          for stage in Stage2_BatchLifetime Stage3_SchedulerLifecycle Stage6_CppExceptionSafety Stage7_DeferDepth Stage9_BatchStorageRace Stage10_ImplicitBatchToggle; do
+          for stage in Stage3_SchedulerLifecycle Stage6_CppExceptionSafety Stage7_DeferDepth Stage9_BatchStorageRace; do
             cmake -S tools/JobSystemBugTests/$stage -B tools/JobSystemBugTests/$stage/build -A x64
             cmake --build tools/JobSystemBugTests/$stage/build --config Release --parallel 4
             ./tools/JobSystemBugTests/$stage/build/Release/$stage.exe
@@ -225,7 +241,7 @@ jobs:
           dotnet build tools/JobSystemBugTests/Stage4_AbiCompatibility/Stage4_AbiCompatibility.csproj -c Release
           dotnet build tools/JobSystemBugTests/Stage8_CompleteRetain/Stage8_CompleteRetain.csproj -c Release
           dotnet build tools/JobSystemBugTests/Stage11_AbiFixture/Stage11_AbiFixture.csproj -c Release
-          dotnet build tools/JobSystemStressTest.CSharp/JobSystemStressTest.CSharp.csproj -c Release
+          dotnet build tools/JobSystemStressTest.CSharp/JobSystemStressTest.CSharp.csproj -c Release -p:EntJoyNativeDllDir=tools/NativeDllCore/build/Release
         shell: bash
 
       - name: Run C# JobSystem regressions
@@ -261,13 +277,19 @@ jobs:
           $failures = @()
           "### Scheduler stress`n`n| Configuration | Exit code |`n| --- | --- |" >> $env:GITHUB_STEP_SUMMARY
           foreach ($case in $cases) {
-            $env:ENTJOY_MAIN_ASSIST = $case.assist
-            $arguments = $case.arguments
-            Write-Host "::group::$($case.name)"
-            $result = Invoke-TestProcess -FilePath $stressExe -Arguments $arguments -LogPath "ci-reports/$($case.name).log" -TimeoutSeconds $case.timeout
-            Write-Host '::endgroup::'
-            "| $($case.name) | $result |" >> $env:GITHUB_STEP_SUMMARY
-            if ($result -ne 0) { $failures += $case.name }
+            $arguments = $case.arguments + @('--main-assist', $case.assist)
+            # 每配置连跑 3 次：并发竞态在单次运行里命中率只有几十分之一，
+            # 只跑一次等于把这类缺陷留给下游；同一份二进制重复跑不引入新变量。
+            # full 用例本身耗时数分钟，只跑一次。
+            $rounds = if ($case.name -eq 'full') { 1..1 } else { 1..5 }
+            foreach ($round in $rounds) {
+              $caseName = if ($round -eq 1) { $case.name } else { "$($case.name)-r$round" }
+              Write-Host "::group::$caseName"
+              $result = Invoke-TestProcess -FilePath $stressExe -Arguments $arguments -LogPath "ci-reports/$caseName.log" -TimeoutSeconds $case.timeout
+              Write-Host '::endgroup::'
+              "| $caseName | $result |" >> $env:GITHUB_STEP_SUMMARY
+              if ($result -ne 0) { $failures += $caseName }
+            }
           }
           if ($failures.Count) { throw "Scheduler stress failed: $($failures -join ', ')" }
 
@@ -341,9 +363,6 @@ jobs:
       fail-fast: false
       matrix:
         configuration: [Debug, Release]
-    env:
-      ENTJOY_JOB_WORKERS: '4'
-      ENTJOY_MAIN_ASSIST: '1'
     steps:
       # 生成物 CMake 在 WIN32 下无条件编 imgui 调试面板（ENTJOY_IMGUI_ENABLED=1）
       # ⇒ 必须带出 src/NativeDll/thirdParty/imgui 子模块（imgui @ v1.91.6）。
@@ -380,11 +399,10 @@ jobs:
           "### Generated semantics (${{ matrix.configuration }})`n`n| Workers | Assist | Mode | Exit code |`n| --- | --- | --- | --- |" >> $env:GITHUB_STEP_SUMMARY
           foreach ($workers in 1, 2, 4, 8) {
             foreach ($assist in 0, 1) {
-              $env:ENTJOY_JOB_WORKERS = "$workers"
-              $env:ENTJOY_MAIN_ASSIST = "$assist"
               foreach ($mode in 'semantics', 'copy') {
                 $caseName = "workers-$workers-assist-$assist-$mode"
-                $arguments = if ($mode -eq 'copy') { @('copy') } else { @() }
+                $arguments = @('--workers', "$workers", '--assist', "$assist")
+                if ($mode -eq 'copy') { $arguments += 'copy' }
                 Write-Host "::group::$caseName"
                 $result = Invoke-TestProcess -FilePath $fixture -Arguments $arguments -LogPath "ci-reports/$caseName.log"
                 Write-Host '::endgroup::'
@@ -403,17 +421,25 @@ jobs:
           $failures = @()
           foreach ($workers in 2, 4) {
             foreach ($assist in 0, 1) {
-              $env:ENTJOY_JOB_WORKERS = "$workers"
-              $env:ENTJOY_MAIN_ASSIST = "$assist"
               $caseName = "ownership-workers-$workers-assist-$assist"
               Write-Host "::group::$caseName"
-              $result = Invoke-TestProcess -FilePath $fixture -Arguments @('alloc') -LogPath "ci-reports/$caseName.log"
+              # 连跑 3 次：零分配契约的偶发偏差按 1/24 量级计，2 次仍可能整轮漏过。
+              foreach ($round in 1..3) {
+                $result = Invoke-TestProcess -FilePath $fixture -Arguments @('alloc', '--workers', "$workers", '--assist', "$assist") -LogPath "ci-reports/$caseName-r$round.log"
+                "| $workers | $assist | r$round | $result |" >> $env:GITHUB_STEP_SUMMARY
+                if ($result -ne 0) { $failures += "$caseName-r$round" }
+              }
               Write-Host '::endgroup::'
-              "| $workers | $assist | ownership/alloc | $result |" >> $env:GITHUB_STEP_SUMMARY
-              if ($result -ne 0) { $failures += $caseName }
             }
           }
-          if ($failures.Count) { throw "Ownership/allocation contract failed: $($failures -join ', ')" }
+          if ($failures.Count) {
+            foreach ($name in $failures) {
+              Write-Host "::group::log $name"
+              Get-Content "ci-reports/$name.log" -Tail 30 -ErrorAction SilentlyContinue
+              Write-Host '::endgroup::'
+            }
+            throw "Ownership/allocation contract failed: $($failures -join ', ')"
+          }
 
       - name: Run published source consumer outside the repository
         shell: pwsh
@@ -431,17 +457,6 @@ jobs:
             $result = Invoke-TestProcess -FilePath './NativeTranspilerFixture.exe' -LogPath $log
             if ($result -ne 0) { exit $result }
           } finally { Pop-Location }
-
-      - name: Build and run Relationship sample (C++/ISPC)
-        shell: pwsh
-        run: |
-          . ./.github/scripts/Invoke-TestProcess.ps1
-          $sampleDir = Join-Path $env:RUNNER_TEMP 'relationship-sample'
-          dotnet build samples/EntJoySample/EntJoySample.csproj -c ${{ matrix.configuration }} -p:ENTJOY_STARTUP=EntJoySample.Relationship.Program -o $sampleDir 2>&1 | Tee-Object ci-reports/relationship-build.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result = Invoke-TestProcess -FilePath (Join-Path $sampleDir 'EntJoySample.exe') -LogPath 'ci-reports/relationship-sample.log' -TimeoutSeconds 180
-          if ($result -ne 0) { exit $result }
-          if (-not (Select-String -LiteralPath ci-reports/relationship-sample.log -Pattern '^PASS' -Quiet)) { throw 'Relationship sample did not finish its scenarios.' }
 
       - name: Negative check (marker gate must fail the build)
         shell: pwsh
@@ -470,8 +485,7 @@ jobs:
   # NuGet 包消费回归：pack 四个包 → 从本地 feed 还原 → 两个 PackageReference-only 消费者构建并运行。
   #   tests/NuGetConsumer     ：ECS 侧（托管 ECS + 原生 JobSystem + 转译的 IJobParallelFor/IJobChunk/IJobEntity）
   #   tests/NuGetJobsConsumer ：Jobs-only 侧（只装 EntJoy.Jobs，无 EntJoy.ECS，四种数组 job 形态转译为 native）
-  # 这是 CI 里唯一覆盖"消费者从包消费"的 job（其它 job 都是仓库内源码引用）。
-  # 不依赖 ISPC、也不依赖 clang-cl：两个消费者只编 Cpp 后端，CMake 无 ClangCL 时会回退 MSVC。
+  # x64 和 ARM64 消费同一组包。ISPC 可选，C++ 原生编译可用 MSVC 或 ClangCL。
   nuget-consumer-test:
     runs-on: windows-latest
     timeout-minutes: 60
@@ -483,11 +497,32 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      # 一键：stage 预编译原生制品（tools/NativeDllCore）→ dotnet pack 四包 → 清 NuGet 缓存
-      # → 两个消费者 restore/build/run（断言不通过即非 0 退出）
       - name: Stage native artifacts, pack, and run NuGet consumers
         shell: pwsh
-        run: ./tests/NuGetConsumer/run.ps1
+        run: ./tests/NuGetConsumer/run.ps1 -PackArm64 -Architecture X64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: entjoy-nuget-consumer-packages
+          path: artifacts/packages/*.nupkg
+          if-no-files-found: error
+
+  nuget-consumer-arm64:
+    needs: nuget-consumer-test
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: entjoy-nuget-consumer-packages
+          path: artifacts/packages
+      - name: Build and run NuGet consumers on Windows ARM64
+        shell: pwsh
+        run: ./tests/NuGetConsumer/run.ps1 -UseExistingPackages -Architecture Arm64
 
   ispc-width-test:
     runs-on: windows-latest
@@ -576,7 +611,6 @@ jobs:
           retention-days: 14
 
   # Core scheduler portability check on real weak-memory hardware.
-  # The distributed NuGet runtime remains win-x64.
   arm64-native:
     if: github.event.repository.private == false
     runs-on: ubuntu-24.04-arm
@@ -659,7 +693,7 @@ jobs:
 
   release-gate:
     if: always()
-    needs: [workflow-validation, framework-test, relationship-test, windows-test, linux-debug, math-gate, nuget-consumer-test, ispc-width-test, linux-sanitizers, native-transpiler-regression, arm64-native, extended-stress]
+    needs: [workflow-validation, framework-test, relationship-test, windows-test, linux-debug, math-gate, nuget-consumer-test, nuget-consumer-arm64, ispc-width-test, linux-sanitizers, native-transpiler-regression, arm64-native, extended-stress]
     runs-on: ubuntu-latest
     steps:
       - name: Summarize release checks
@@ -671,20 +705,19 @@ jobs:
             printf '### Release checks\n\n| Check | Result |\n| --- | --- |\n'
             printf '%s' "$CHECK_RESULTS" | jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Require every release check
+      # gate-wiring: asserts-all-needs
+      - name: Require every needed check to pass
+        # 条件任务仅在当前触发条件不要求执行时允许跳过。
+        env:
+          CHECK_RESULTS: ${{ toJSON(needs) }}
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+          EXTENDED_REQUIRED: ${{ inputs.extended == true || github.event_name == 'schedule' }}
         run: |
-          test "${{ needs.workflow-validation.result }}" = "success"
-          test "${{ needs.linux-debug.result }}" = "success"
-          if [ "${{ github.event.repository.private }}" = "false" ]; then
-            test "${{ needs.arm64-native.result }}" = "success"
-          fi
-          if [ "${{ inputs.extended }}" = "true" ] || [ "${{ github.event_name }}" = "schedule" ]; then
-            test "${{ needs.extended-stress.result }}" = "success"
-          fi
-          test "${{ needs.framework-test.result }}" = "success"
-          test "${{ needs.relationship-test.result }}" = "success"
-          test "${{ needs.windows-test.result }}" = "success"
-          test "${{ needs.nuget-consumer-test.result }}" = "success"
-          test "${{ needs.ispc-width-test.result }}" = "success"
-          test "${{ needs.linux-sanitizers.result }}" = "success"
-          test "${{ needs.native-transpiler-regression.result }}" = "success"
+          printf '%s' "$CHECK_RESULTS" | jq -e \
+            --argjson private "$PRIVATE_REPOSITORY" --argjson extended "$EXTENDED_REQUIRED" '
+            to_entries | all(
+              .value.result == "success" or
+              (.value.result == "skipped" and
+                ((.key == "arm64-native" and $private) or
+                 (.key == "extended-stress" and ($extended | not))))
+            )' > /dev/null

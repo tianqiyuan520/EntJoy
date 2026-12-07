@@ -1,80 +1,75 @@
 using EntJoy.JobSystem;
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Threading;
 
 namespace EntJoy.ECS.JobSystem
 {
     public static unsafe partial class ChunkJobScheduler
     {
-        // 上下文块创建 / 清理
-        private unsafe static IntPtr CreateChunkContextBlock<T>(ref T job, ChunkJobData* chunksPtr, int chunkCount, bool hasEnabledFilter, ComponentType[] allEnabledTypes, int gcHandleStartIndex, bool ownsChunkData, int[] requiredComponentTypeIds = null, IDisposable cacheLease = null, bool jobBoxed = false, Chunk[]? chunkArray = null, List<EventBufferHeader>? eventBufferHeaders = null, World world = null, QueryBuilder query = default) where T : struct
+        private static IntPtr CreateChunkContextBlock<T>(ref T job, ChunkJobData* chunksPtr, int chunkCount,
+            int[] requiredComponentTypeIds, IDisposable cacheLease, World world, Chunk[]? chunkArray = null,
+            QueryBuilder query = default) where T : struct
         {
-            int jobSize = jobBoxed ? sizeof(IntPtr) : Unsafe.SizeOf<T>();
-            int headerSize = Unsafe.SizeOf<ChunkContextHeader>();
-            int[] typeHashes = CollectEnabledTypeHashes(hasEnabledFilter, allEnabledTypes);
-            int typesDataSize = typeHashes != null ? typeHashes.Length * sizeof(int) : 0;
-            int requiredTypesDataSize = requiredComponentTypeIds != null ? requiredComponentTypeIds.Length * sizeof(int) : 0;
-            int totalSize = headerSize + typesDataSize + requiredTypesDataSize + jobSize;
-            int pooledSize = IntPtr.Size + totalSize;
-
-            // 池块头部存整块字节数，清理时据此归还。
-            var pooledBlock = NativeJobCore.ContextPool.Rent(pooledSize);
-            var block = pooledBlock + IntPtr.Size;
-            *(int*)pooledBlock = pooledSize;
-            Unsafe.InitBlockUnaligned((void*)block, 0, (uint)totalSize);
-
-            var header = (ChunkContextHeader*)block;
-            header->chunkCount = chunkCount;
-            header->hasEnabledFilter = hasEnabledFilter ? 1 : 0;
-            header->gcHandleStartIndex = gcHandleStartIndex;
-            header->ownsChunkData = ownsChunkData ? 1 : 0;
-            header->chunksPtr = (IntPtr)chunksPtr;
-            header->cleanupInProgress = 0;
-            header->jobIsBoxed = jobBoxed ? 1 : 0;
-            // 托管回调的 Chunk[] 存在 ChunkArrayTable（按 context 指针索引，零 GCHandle）。
-            header->chunkArrayHandle = IntPtr.Zero;
-            if (chunkArray != null) ChunkArrayTable[(IntPtr)block] = chunkArray;
-
-            WriteEnabledTypeHashes(header, (byte*)block, headerSize, typeHashes);
-            WriteRequiredTypeIds(header, (byte*)block, headerSize, typesDataSize, requiredComponentTypeIds);
-            AttachEventBufferHeaders(header, eventBufferHeaders, world);
-
-            byte* jobPtr = (byte*)block + headerSize + typesDataSize + requiredTypesDataSize;
-            WriteJobPayload(jobPtr, ref job, jobBoxed, query, jobSize);
-
-            if (cacheLease != null)
+            IntPtr block = IntPtr.Zero;
+            try
             {
-                NativeChunkJobs.ChunkContextLeases[block] = GCHandle.Alloc(cacheLease, GCHandleType.Normal);
-            }
+                bool managedCallback = chunkArray != null;
+                bool jobBoxed = managedCallback && (NativeJobCore.JobHasManagedReferences<T>() || query.HasRelationshipFilter
+                    || ManagedValueLayout.AlignmentOf<T>() > IntPtr.Size);
+                NativeJobCore.JobContextWriter writer = default;
+                if (!managedCallback && !NativeJobCore.TryGetJobFieldWriter(typeof(T), out writer)
+                    && (NativeJobCore.JobHasManagedReferences<T>() || ManagedValueLayout.AlignmentOf<T>() > IntPtr.Size))
+                    throw new ArgumentException("The raw chunk job requires a native context writer for its layout.", nameof(job));
+                int jobSize = jobBoxed ? sizeof(IntPtr) : writer.Size > 0 ? writer.Size : Unsafe.SizeOf<T>();
+                int headerSize = sizeof(ChunkContextHeader);
+                var enabledTypes = chunkArray != null ? query.AllEnabled : null;
+                int typesDataSize = checked((enabledTypes?.Length ?? 0) * sizeof(int));
+                int requiredTypesDataSize = checked((requiredComponentTypeIds?.Length ?? 0) * sizeof(int));
+                int jobOffset = NativeChunkJobs.JobPayloadOffset(enabledTypes?.Length ?? 0, requiredComponentTypeIds?.Length ?? 0);
+                int totalSize = checked(jobOffset + jobSize);
+                int pooledSize = checked(IntPtr.Size + totalSize);
 
-            return block;
+                var pooledBlock = NativeJobCore.ContextPool.Rent(pooledSize);
+                *(int*)pooledBlock = pooledSize;
+                block = pooledBlock + IntPtr.Size;
+                Unsafe.InitBlockUnaligned((void*)block, 0, (uint)totalSize);
+
+                var header = (ChunkContextHeader*)block;
+                header->chunkCount = chunkCount;
+                header->gcHandleStartIndex = -1;
+                header->chunksPtr = (IntPtr)chunksPtr;
+                header->jobIsBoxed = jobBoxed ? 1 : 0;
+                if (chunkArray != null)
+                {
+                    ChunkArrayTable[block] = chunkArray;
+                    header->chunkArrayHandle = (IntPtr)1;
+                }
+
+                WriteEnabledTypeHashes(header, (byte*)block, headerSize, enabledTypes);
+                WriteRequiredTypeIds(header, (byte*)block, headerSize, typesDataSize, requiredComponentTypeIds);
+                AttachContextEvents<T>(header, world, managedCallback);
+                WriteJobPayload((byte*)block + jobOffset, ref job, jobBoxed, query, jobSize, writer.Write);
+
+                if (cacheLease != null) NativeChunkJobs.ChunkContextLeases[block] = cacheLease;
+                return block;
+            }
+            catch
+            {
+                try { NativeChunkJobs.ReleaseChunkContext(block, deliverEvents: false); }
+                finally { cacheLease?.Dispose(); }
+                throw;
+            }
         }
 
-        private static int[] CollectEnabledTypeHashes(bool hasEnabledFilter, ComponentType[] allEnabledTypes)
+        private static void WriteEnabledTypeHashes(ChunkContextHeader* header, byte* block, int headerSize, ComponentType[]? enabledTypes)
         {
-            if (!hasEnabledFilter || allEnabledTypes == null) return null;
-            var hashes = new int[allEnabledTypes.Length];
-            for (int i = 0; i < allEnabledTypes.Length; i++) hashes[i] = allEnabledTypes[i].GetHashCode();
-            return hashes;
-        }
-
-        // 启用位过滤的类型哈希表紧跟在 header 之后。
-        private static unsafe void WriteEnabledTypeHashes(ChunkContextHeader* header, byte* block, int headerSize, int[] typeHashes)
-        {
-            if (typeHashes == null)
-            {
-                header->allEnabledCount = 0;
-                header->queryAllEnabledTypes = IntPtr.Zero;
-                return;
-            }
-            var typeHashPtr = (int*)(block + headerSize);
-            for (int i = 0; i < typeHashes.Length; i++) typeHashPtr[i] = typeHashes[i];
-            header->allEnabledCount = typeHashes.Length;
-            header->queryAllEnabledTypes = (IntPtr)typeHashPtr;
+            if (enabledTypes == null || enabledTypes.Length == 0) return;
+            var typeHashes = (int*)(block + headerSize);
+            for (int i = 0; i < enabledTypes.Length; i++) typeHashes[i] = enabledTypes[i].GetHashCode();
+            header->hasEnabledFilter = 1;
+            header->allEnabledCount = enabledTypes.Length;
+            header->queryAllEnabledTypes = (IntPtr)typeHashes;
         }
 
         private static unsafe void WriteRequiredTypeIds(ChunkContextHeader* header, byte* block, int headerSize, int typesDataSize, int[] requiredComponentTypeIds)
@@ -91,45 +86,21 @@ namespace EntJoy.ECS.JobSystem
             header->requiredComponentTypeIds = (IntPtr)requiredTypePtr;
         }
 
-        // C++ 侧要的是 __EntJoyEventBuffer*[]：每个元素独立分配，避免结构数组布局歧义。
-        private static unsafe void AttachEventBufferHeaders(ChunkContextHeader* header, List<EventBufferHeader> eventBufferHeaders, World world)
-        {
-            if (eventBufferHeaders == null || eventBufferHeaders.Count == 0)
-            {
-                header->eventBufferCount = 0;
-                header->eventBufferHeaders = IntPtr.Zero;
-                header->eventWorldHandle = IntPtr.Zero;
-                return;
-            }
-            var ptrArrayBlock = Marshal.AllocHGlobal(eventBufferHeaders.Count * sizeof(IntPtr));
-            var ptrArr = (IntPtr*)ptrArrayBlock;
-            for (int i = 0; i < eventBufferHeaders.Count; i++)
-            {
-                var hdrPtr = Marshal.AllocHGlobal(sizeof(EventBufferHeader));
-                *(EventBufferHeader*)hdrPtr = eventBufferHeaders[i];
-                ptrArr[i] = hdrPtr;
-            }
-            header->eventBufferCount = eventBufferHeaders.Count;
-            header->eventBufferHeaders = ptrArrayBlock;
-            // 绑定 World 句柄：清理时据此把事件 drain 到正确的 EventStream。
-            header->eventWorldHandle = world != null
-                ? GCHandle.ToIntPtr(GCHandle.Alloc(world, GCHandleType.Normal))
-                : IntPtr.Zero;
-        }
 
-        private static unsafe void WriteJobPayload<T>(byte* jobPtr, ref T job, bool jobBoxed, QueryBuilder query, int jobSize) where T : struct
+        private static unsafe void WriteJobPayload<T>(byte* jobPtr, ref T job, bool jobBoxed, QueryBuilder query,
+            int jobSize, Delegate fieldWriter) where T : struct
         {
             if (jobBoxed)
             {
                 *(IntPtr*)jobPtr = GCHandle.ToIntPtr(GCHandle.Alloc(new ManagedJobBox<T> { Job = job, Query = query }, GCHandleType.Normal));
             }
-            else if (NativeJobScheduler.TryGetJobFieldWriter(typeof(T), out var fieldWriter))
+            else if (fieldWriter != null)
             {
                 ((NativeJobScheduler.JobFieldWriter<T>)fieldWriter)(jobPtr, ref job);
             }
             else
             {
-                Unsafe.CopyBlockUnaligned(jobPtr, Unsafe.AsPointer(ref job), (uint)jobSize);
+                Unsafe.CopyBlockUnaligned(ref *jobPtr, ref Unsafe.As<T, byte>(ref job), (uint)jobSize);
             }
         }
 
@@ -144,11 +115,9 @@ namespace EntJoy.ECS.JobSystem
         {
             using var queryLease = entityManager.EnterScheduledQueryIteration();
             var allEnabledTypes = query.AllEnabled;
-            // buildPayload: false —— 本路径直接遍历 Chunk 对象，不需要 ChunkJobData 表；
-            // 之前忽略了 out ptr 又照建 payload ， 每次托管回退调度泄漏一份 HGlobal 表 + 每 chunk 位图块。
-            ChunkJobCollector.CollectAndBuildManaged(entityManager, query, fillBitmaps: true, hasEnabledFilter: true,
-                out _, out var chunkArray, out var chunkCount, out var archetypes, buildPayload: false);
-            if (chunkCount == 0) return default;
+            var chunkArray = ChunkJobCollector.CollectMatchingChunks(entityManager, query, out var archetypes).ToArray();
+            int chunkCount = chunkArray.Length;
+            if (chunkCount == 0) return dependsOn;
 
             var parallelJob = new ManagedChunkParallelJob<T>
             {
@@ -176,7 +145,7 @@ namespace EntJoy.ECS.JobSystem
                 if ((uint)index >= (uint)ChunkCount) return;
                 var chunk = Chunks[index];
                 if (chunk.EntityCount == 0) return;
-                int words = (AllEnabledTypes?.Length > 0 || Query.HasRelationshipFilter) ? (chunk.EntityCount + 63) / 64 : 0;
+                int words = (AllEnabledTypes?.Length > 0 || Query.HasRelationshipFilter) ? ChunkEnabledMask.GetWordCount(chunk.EntityCount) : 0;
                 Span<ulong> scratch = words <= 64 ? stackalloc ulong[words] : new ulong[words];
                 var mask = ComputeChunkMask(chunk, AllEnabledTypes, Query, scratch);
                 if (!mask.HasMatches) return;
@@ -201,7 +170,7 @@ namespace EntJoy.ECS.JobSystem
             using var queryLease = entityManager.EnterQueryIteration();
             ChunkJobCollector.ValidateJobQuery(query);
             var allEnabledTypes = query.AllEnabled;
-            bool hasChunkFilters = query.HasSharedFilter || query.ChangedComponents?.Length > 0;
+            bool hasChunkFilters = query.HasSharedFilter || query.HasChangeFilter;
             bool hasEntityFilters = allEnabledTypes?.Length > 0 || query.HasRelationshipFilter;
             Span<ulong> scratch = stackalloc ulong[64];
             // 读令牌按调用借用一次：逐 Chunk 借用会在热路径上重复取令牌与校验。
@@ -209,10 +178,8 @@ namespace EntJoy.ECS.JobSystem
             QueryReadState relationshipState = default;
             bool plainBorrowed = false;
             bool relationshipBorrowed = false;
-            for (int archIdx = 0; archIdx < entityManager.ArchetypeCount; archIdx++)
+            foreach (var archetype in entityManager.GetArchetypeQuery(query).MatchingArchetypesSnapshot)
             {
-                var archetype = entityManager.Archetypes[archIdx];
-                if (archetype == null || !archetype.IsMatch(query)) continue;
                 QueryReadState readState;
                 if (archetype.HasRelationships)
                 {
@@ -238,12 +205,15 @@ namespace EntJoy.ECS.JobSystem
                     var chunk = chunks[ci];
                     if (chunk.EntityCount == 0) continue;
                     // job.Run(query) 同样必须应用 Shared / Changed 过滤
-                    if (hasChunkFilters && !MatchesChunkFilters(entityManager, query, chunk)) continue;
-                    ChunkEnabledMask mask = default;
+                    if (hasChunkFilters && !entityManager.MatchesChunk(query, chunk)) continue;
+                    ChunkEnabledMask mask = ChunkEnabledMask.All(chunk.EntityCount);
                     if (hasEntityFilters)
                     {
-                        int words = (chunk.EntityCount + 63) / 64;
+                        int words = ChunkEnabledMask.GetWordCount(chunk.EntityCount);
+                        // scratch 是调用方栈缓冲，仅在本次 ComputeChunkMask 调用内使用。
+#pragma warning disable CS9080
                         mask = ComputeChunkMask(chunk, allEnabledTypes, query, words <= scratch.Length ? scratch : new ulong[words]);
+#pragma warning restore CS9080
                     }
                     if (!mask.HasMatches) continue;
                     job.Execute(new ArchetypeChunk(chunk, readState), mask);

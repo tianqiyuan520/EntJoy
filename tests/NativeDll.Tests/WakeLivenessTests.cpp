@@ -22,9 +22,9 @@
 // 与死锁判定配套：`RunWithTimeout` 复用 ChaseLevIntegrationTests.cpp 的做法（超时 →
 // 打印 outstanding/nativeBatches → DumpState → abort），所以丢唤醒会以 rc!=0 结束而不是卡住。
 #include "TestGuards.h"   // 覆盖判据 / sanitizer 策略（本目录所有原生测试共用）
-#include "../NativeDll/JobSystem.h"
-#include "../NativeDll/JobSystemInternal.h"
-#include "../NativeDll/ChaseLevScheduler.h"
+#include "../NativeDll/jobsystem/JobSystem.h"
+#include "../NativeDll/jobsystem/JobSystemInternal.h"
+#include "../NativeDll/scheduler/ChaseLevScheduler.h"
 
 #include <atomic>
 #include <chrono>

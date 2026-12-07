@@ -8,11 +8,13 @@ namespace EntJoy.ECS
         internal static ChunkEnabledMask Compute(Chunk chunk, ComponentType[] enabledTypes,
             QueryBuilder query, Span<ulong> scratch)
         {
-            if ((enabledTypes == null || enabledTypes.Length == 0) && !query.HasRelationshipFilter) return default;
+            // 无过滤时返回"整块参与"，不返回 default——否则"无过滤"和"空块"都表现为长度 0。
+            if ((enabledTypes == null || enabledTypes.Length == 0) && !query.HasRelationshipFilter)
+                return ChunkEnabledMask.All(chunk.EntityCount);
 
             var archetype = chunk.Archetype;
             int entityCount = chunk.EntityCount;
-            int wordCount = (entityCount + 63) / 64;
+            int wordCount = ChunkEnabledMask.GetWordCount(entityCount);
             var combined = scratch.Slice(0, wordCount);
             combined.Fill(ulong.MaxValue);
 

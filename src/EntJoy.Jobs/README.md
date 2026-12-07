@@ -12,6 +12,8 @@ dotnet add package EntJoy.Jobs
 
 目标框架 `net8.0`，启用 `AllowUnsafeBlocks`。只写数组 Job 时无需引用 ECS；使用 ECS 时安装 EntJoy.ECS 即可。
 
+分析器与源生成器基于 Roslyn 4.14。构建时使用包含 Roslyn 4.14 或更高版本的 .NET SDK，项目目标框架可为 `net8.0`。
+
 ## 任务与执行
 
 | 接口 | 用途 |
@@ -21,9 +23,9 @@ dotnet add package EntJoy.Jobs
 | `IJobParallelFor` | 并行处理独立索引 |
 | `IJobParallelForBatch` | 按连续批次处理 |
 
-使用 `JobScheduler.Initialize()` 初始化，通过 `Schedule` 提交、`JobHandle` 表达依赖、`Complete()` 等待，最后调用 `JobScheduler.Shutdown()`。调用线程可协助执行。
+首次提交前可调用 `JobScheduler.Initialize(JobConfig)` 配置线程数和原生设置。用 `Schedule` 提交，`JobHandle` 表达依赖，`Complete()` 等待。完成作业并释放资源后调用 `JobScheduler.Shutdown()`。
 
-普通 C# Job 优先走原生调度器，原生运行时不可用时回退托管实现。转译 Job 需要原生运行时；Job 结构按值复制，托管引用的线程安全由调用方保证。
+普通 C# Job 可由原生或托管调度器执行。生成内核可用时 `[NativeTranspile]` 绑定使用该内核，否则由生成的托管适配器执行同一作业。Job 结构按值复制，托管引用的线程安全由调用方保证。通过 `NativeJobScheduler.Report()` 按需输出原生诊断。
 
 ## 原生工具链
 

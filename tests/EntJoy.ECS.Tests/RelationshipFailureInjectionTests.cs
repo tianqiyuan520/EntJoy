@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using EntJoy.ECS;
@@ -42,6 +43,27 @@ namespace EntJoy.ECS.Tests
             for (int i = 0; i < 1000; i++) { set.Add(entity); set.Remove(entity); }
             Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
         }
+        // 写列成功、索引未更新的半途失败态：重复同一调用是唯一的修复入口。
+        [Fact]
+        public void RepeatedSetRelationshipTarget_RepairsMissingIndexEntry()
+        {
+            TestBackend.EnsureInitialized();
+            using var world = new World("RelationIndexRepair");
+            var em = world.EntityManager;
+            var target = em.NewEntity(typeof(Position));
+            var source = em.NewEntity(typeof(NonCascadeRef));
+            var type = ComponentTypeManager.GetComponentType<NonCascadeRef>();
+
+            world.AddRelationship<NonCascadeRef>(source, target);
+            Index(em).RemoveRelTypeId(type.Id, source, RelationSlot.From(target));
+
+            world.AddRelationship<NonCascadeRef>(source, target);
+            em.DestroyEntity(target);
+
+            // 索引里恢复了这条边，目标销毁时才会走到解绑：关系列被清掉，source 仍存活。
+            Assert.False(em.GetEntityInfoRef(source.Id).Archetype.Has(type.Type));
+        }
+
         private static int Live(EntityManager manager) => manager.GetAllArchetypes().Sum(arch => arch.EntityCount);
         private static RelationIndex Index(EntityManager manager) => (RelationIndex)typeof(EntityManager)
             .GetField("_relationIndex", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(manager);
@@ -195,6 +217,115 @@ namespace EntJoy.ECS.Tests
             Assert.Equal(root, em.GetRelationship<LifecycleRelation>(survivor));
         }
 
+        // 提交阶段失败：已生效的解绑保留、未解绑的边不动、没有实体被销毁；重试收敛到与从未失败一致。
+        [Fact]
+        public void CommitPhaseDeleteFailure_KeepsGraphConsistentAndRetryConverges()
+        {
+            using var world = new World("DeleteCommitFailure");
+            var em = world.EntityManager;
+            var root = em.NewEntity(typeof(Position));
+            var first = em.NewEntity(typeof(Position));
+            var second = em.NewEntity(typeof(Position));
+            em.AddRelationship<LifecycleRelation>(first, root);
+            em.AddRelationship<LifecycleRelation>(second, root);
+
+            // 第二笔搬运前失败：第一笔已解绑，第二笔仍指向 root。
+            Fail(em, "delete-commit-move", at: 2);
+            Assert.Throws<OutOfMemoryException>(() => em.DestroyEntity(root));
+            em.RelationshipFailureInjector = null;
+
+            Assert.Equal(3, Live(em));
+            Assert.Equal(0, em.VerifyLocateTable(out _));
+
+            em.DestroyEntity(root);
+            Assert.Equal(2, Live(em));
+            Assert.False(em.GetEntityInfoRef(first.Id).Archetype.Has(ComponentTypeManager.GetComponentType<LifecycleRelation>()));
+            Assert.False(em.GetEntityInfoRef(second.Id).Archetype.Has(ComponentTypeManager.GetComponentType<LifecycleRelation>()));
+        }
+
+        [Theory]
+        [InlineData("relation-column-prepared")]
+        [InlineData("relation-owner-prepared")]
+        [InlineData("relation-prepared")]
+        public void FailedExclusiveTransferKeepsTheOriginalOwner(string checkpoint)
+        {
+            using var world = new World("ExclusiveTransfer");
+            var em = world.EntityManager;
+            var target = em.NewEntity(typeof(Position));
+            var first = em.NewEntity(typeof(OccupiedBy));
+            var second = em.NewEntity(typeof(Position));
+            em.AddRelationship<OccupiedBy>(first, target);
+            long version = em.RelationshipVersion;
+            var notifications = new List<Entity>();
+            em.AddObserver<OccupiedBy>(ObserverEvents.Removed | ObserverEvents.Added,
+                (entities, _) =>
+                {
+                    Assert.Equal(second, Assert.Single(em.GetRelationsOf<OccupiedBy>(target)));
+                    foreach (var entity in entities) notifications.Add(entity);
+                });
+
+            Fail(em, checkpoint);
+            Assert.Throws<OutOfMemoryException>(() => em.AddRelationship<OccupiedBy>(second, target));
+            em.RelationshipFailureInjector = null;
+
+            Assert.Equal(version, em.RelationshipVersion);
+            Assert.Empty(notifications);
+            Assert.Equal(target, em.GetRelationship<OccupiedBy>(first));
+            Assert.Equal(first, Assert.Single(em.GetRelationsOf<OccupiedBy>(target)));
+            Assert.False(em.GetEntityInfoRef(second.Id).Archetype.Has(ComponentTypeManager.GetComponentType<OccupiedBy>()));
+            Assert.Equal(3, Live(em));
+            Assert.Equal(0, em.VerifyLocateTable(out _));
+
+            em.AddRelationship<OccupiedBy>(second, target);
+            Assert.Equal(target, em.GetRelationship<OccupiedBy>(second));
+            Assert.Equal(second, Assert.Single(em.GetRelationsOf<OccupiedBy>(target)));
+            Assert.Equal(new[] { first, second }, notifications);
+            Assert.False(em.GetEntityInfoRef(first.Id).Archetype.Has(ComponentTypeManager.GetComponentType<OccupiedBy>()));
+            Assert.Equal(0, em.VerifyLocateTable(out _));
+        }
+
+        [Fact]
+        public void FailedRetargetKeepsTheOriginalColumnAndIndex()
+        {
+            using var world = new World("RelationRetarget");
+            var em = world.EntityManager;
+            var first = em.NewEntity(typeof(Position));
+            var second = em.NewEntity(typeof(Position));
+            var source = em.NewEntity(typeof(NonCascadeRef));
+            em.AddRelationship<NonCascadeRef>(source, first);
+
+            Fail(em, "relation-prepared");
+            Assert.Throws<OutOfMemoryException>(() => em.AddRelationship<NonCascadeRef>(source, second));
+            em.RelationshipFailureInjector = null;
+
+            Assert.Equal(first, em.GetRelationship<NonCascadeRef>(source));
+            Assert.Equal(source, Assert.Single(em.GetRelationsOf<NonCascadeRef>(first)));
+            Assert.Empty(em.GetRelationsOf<NonCascadeRef>(second));
+
+            em.AddRelationship<NonCascadeRef>(source, second);
+            em.DestroyEntity(second);
+            Assert.Equal(0, em.VerifyLocateTable(out _));
+            Assert.False(em.GetEntityInfoRef(source.Id).Archetype.Has(ComponentTypeManager.GetComponentType<NonCascadeRef>()));
+        }
+
+        // 提交段不做任何分配：该性质可测，能守住"别往提交段塞分配"。
+        [Fact]
+        public void RelationCommit_DoesNotAllocate()
+        {
+            using var world = new World("RelationCommitAllocations");
+            var em = world.EntityManager;
+            var target = em.NewEntity(typeof(Position));
+            var source = em.NewEntity(typeof(NonCascadeRef));
+            var type = ComponentTypeManager.GetComponentType<NonCascadeRef>();
+            for (int i = 0; i < 64; i++) em.AddRelationship<NonCascadeRef>(source, target);   // 预热容量
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 256; i++) em.AddRelationship<NonCascadeRef>(source, target);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+            Assert.Equal(0, allocated);
+        }
+
         [Fact]
         public void RepeatedLateDeleteFailures_ReuseEmptyPreparedStorage()
         {
@@ -231,9 +362,11 @@ namespace EntJoy.ECS.Tests
         }
 
         [Theory]
-        [InlineData("job-filter-bits")]
-        [InlineData("job-filter-enabled")]
-        public void NativeFilterPreparationFailure_LeavesTheGraphAndCollectorReusable(string checkpoint)
+        [InlineData("job-filter-bits", false)]
+        [InlineData("job-filter-bits", true)]
+        [InlineData("job-filter-enabled", false)]
+        [InlineData("job-filter-enabled", true)]
+        public unsafe void NativeFilterPreparationFailure_LeavesTheGraphAndCollectorReusable(string checkpoint, bool entityBatch)
         {
             using var world = new World("FilterPreparationFailure");
             var em = world.EntityManager;
@@ -242,13 +375,29 @@ namespace EntJoy.ECS.Tests
             em.AddRelationship<LifecycleRelation>(source, target);
             var query = new QueryBuilder().WithAll<Position>().WithRelationship<LifecycleRelation>(target).WithEnabled<RelationReadEnabled>();
             var required = new[] { ComponentTypeManager.GetComponentType(typeof(Position)).Id };
+            var chunks = ChunkJobCollector.CollectMatchingChunks(em, query, out _).ToArray();
+            Assert.Single(chunks);
             Fail(em, checkpoint);
-            Assert.Throws<OutOfMemoryException>(() => ChunkJobCollector.CollectAndBuildNative(em, query, required, out _, out _, out _));
+            Assert.Throws<OutOfMemoryException>(BuildAndCheck);
             em.RelationshipFailureInjector = null;
-            ChunkJobCollector.CollectAndBuildNative(em, query, required, out var data, out int count, out _);
-            try { Assert.Equal(1, count); Assert.Equal(1UL, data[0].filter.relationshipBits[0]); }
-            finally { ChunkJobCollector.FreeChunkJobDataPayload(data, count); }
+            BuildAndCheck();
             Assert.Equal(target, em.GetRelationship<LifecycleRelation>(source));
+
+            void BuildAndCheck()
+            {
+                if (entityBatch)
+                {
+                    var data = ChunkJobScheduler.BuildEntityBatchPayload(chunks, query, required);
+                    try { Assert.Equal(1UL, data[0].filter.relationshipBits[0]); }
+                    finally { System.Runtime.InteropServices.Marshal.FreeHGlobal((IntPtr)data); }
+                }
+                else
+                {
+                    var data = ChunkJobScheduler.BuildNativePayload(chunks, query, required);
+                    try { Assert.Equal(1UL, data[0].filter.relationshipBits[0]); }
+                    finally { System.Runtime.InteropServices.Marshal.FreeHGlobal((IntPtr)data); }
+                }
+            }
         }
 
         [Fact]
@@ -281,6 +430,46 @@ namespace EntJoy.ECS.Tests
                 Assert.False(em.IsComponentEnabled<RelationReadEnabled>(first));
                 Assert.True(em.IsComponentEnabled<RelationReadEnabled>(second));
             }
+        }
+
+        [Fact]
+        public void BatchedTargetDeletion_KeepsInterleavedEdgesWithTheirSource()
+        {
+            using var world = new World("InterleavedDelete");
+            var em = world.EntityManager;
+            var firstTarget = em.NewEntity(typeof(Position));
+            var secondTarget = em.NewEntity(typeof(Position));
+            var keptTarget = em.NewEntity(typeof(Position));
+            var first = em.NewEntity(typeof(Position), typeof(Material), typeof(MeshAsset));
+            var second = em.NewEntity(typeof(Position), typeof(Material), typeof(MeshAsset));
+            var mesh = new MeshAsset("survivor");
+            em.SetSharedComponent(first, mesh);
+            em.SetSharedComponent(first, new Material(32));
+            em.AddComponent(first, new LifecycleRelation { Target = RelationSlot.From(firstTarget), Data = 11 });
+            em.AddComponent(second, new LifecycleRelation { Target = RelationSlot.From(firstTarget), Data = 22 });
+            em.AddRelationship<NonCascadeRef>(first, secondTarget);
+            em.AddRelationship<NonCascadeRef>(second, keptTarget);
+
+            var payloads = new Dictionary<Entity, int>();
+            em.AddObserver<LifecycleRelation>(ObserverEvents.Removed, (entities, values) =>
+            {
+                for (int i = 0; i < entities.Length; i++) payloads.Add(entities[i], values[i].Data);
+            });
+            Entity* targets = stackalloc Entity[] { firstTarget, secondTarget };
+            Assert.Equal(2, em.DestroyEntities(targets, 2));
+
+            Assert.False(em.HasRelationship<LifecycleRelation>(first));
+            Assert.False(em.HasRelationship<LifecycleRelation>(second));
+            Assert.False(em.HasRelationship<NonCascadeRef>(first));
+            Assert.Equal(keptTarget, em.GetRelationship<NonCascadeRef>(second));
+            Assert.Equal(second, Assert.Single(em.GetRelationsOf<NonCascadeRef>(keptTarget)));
+            Assert.False(Index(em).TryGetSources(firstTarget, out _));
+            Assert.False(Index(em).TryGetSources(secondTarget, out _));
+            Assert.Equal(11, payloads[first]);
+            Assert.Equal(22, payloads[second]);
+            Assert.Same(mesh, em.GetSharedComponent<MeshAsset>(first));
+            Assert.Equal(32, em.GetSharedComponent<Material>(first).Id);
+            Assert.Equal(0, em.VerifyLocateTable(out _));
         }
 
         [Fact]

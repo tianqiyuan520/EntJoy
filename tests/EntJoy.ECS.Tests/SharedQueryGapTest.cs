@@ -147,7 +147,7 @@ namespace EntJoy.ECS.Tests
 
             var e = NewWithMaterial(em, 1);
             var query = world.GetOrCreateEntityQuery(
-                new QueryBuilder().WithAll<Position, Material>().WithChanged<Position>());
+                new QueryBuilder().WithAll<Position, Material>().WithChanged());
 
             // 创建即变更（既有语义）→ 先清帧末标记
             em.ClearAllChangedBitMasks();
@@ -172,7 +172,7 @@ namespace EntJoy.ECS.Tests
             NewWithMaterial(em, 1);  // 同 chunk 第二实体
 
             var query = world.GetOrCreateEntityQuery(
-                new QueryBuilder().WithAll<Position, Material>().WithChanged<Position>());
+                new QueryBuilder().WithAll<Position, Material>().WithChanged());
 
             em.ClearAllChangedBitMasks();
             Assert.Equal(0, query.CalculateEntityCount());

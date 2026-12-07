@@ -1,68 +1,64 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 
 namespace EntJoy.Collections
 {
     /// <summary>
-    /// 临时内存分配器：帧内 Temp 内存。大块（≥kPoolThreshold）走 free-list 分桶池，
-    /// 帧末 Reset 归还池而非直通 OS——避免每帧 new + 首次触摸缺页（GridSearch Query
-    /// 小块直通（碎块无收益）。对齐 PersistentAllocator 的 free-list 范式。
-    ///
-    /// 分配/释放快路径不再取全局锁——
-    /// 改为 per-thread pending 列表（每线程一把私有无争用 gate；帧末 Reset 依次收集）。
-    /// 全局 `_resetLock` 仅由 Reset 与跨线程 Free 慢路径获取。
+    /// 临时内存分配器：帧内 Temp 内存。大块（≥kPoolThreshold）走 free-list 分桶池，帧末 Reset 归还池而非直通 OS
+    /// （避免每帧 new + 首次触摸缺页）；小块直通，碎块池化无收益。分配/释放快路径走 per-thread pending 列表
+    /// （每线程一把锁，帧末逐表回收），全局 `_resetLock` 只由 Reset 与跨线程 Free 慢路径获取。
     /// </summary>
-    public static class TempAllocator
+    public static unsafe class TempAllocator
     {
-        // 池化阈值：≥64KB 才进池（覆盖 NativeArray 大缓冲）；MaxPerClass 防无限增长。
+        // 池化阈值：≥64KB 才进池（覆盖 NativeArray 大缓冲）；MaxPerClass 防无限增长。与 PersistentAllocator 的池
+        // 刻意分开：这里只池化 ≥64KB、靠块头记录 size class（释放时读回）、存活登记按线程维护并在 Reset 整批回收；
+        // 对方全局复用、用 s_live 判归属、不写块头。合并要把「池化阈值 / 归属判定 / 块头 / 每类上限」四项都参数化。
         private const int kPoolThreshold = 64 * 1024;
-        private const int HeaderSize = 16;
+        private struct AllocationHeader
+        {
+            public int Class;
+            public int Offset;
+        }
         private const int MaxClassIndex = 19;      // 2^19 = 512KB 上限；更大直通 OS
         private const int MaxPerClass = 32;
 
         private const int kOsMarker = MaxClassIndex + 1; // 无符号池块标记（直通 OS）
 
         private static readonly ConcurrentStack<IntPtr>[] _classes = new ConcurrentStack<IntPtr>[MaxClassIndex + 2];
-        private static int s_allocs, s_frees, s_hits, s_misses, s_toOS;
+        private static int s_allocs, s_hits, s_misses, s_toOS;
 
-        // 每线程存活登记（v3 Phase 1.1a）
+        // 每线程存活登记。
         // 每个托管线程（主线程 / 原生 worker 的托管入口）一条登记表：
-        // owner 单线程访问 → gate 无争用，分配/释放快路径不触碰任何跨线程共享锁。
+        // 分配和同线程释放只持有这张表的锁。
         private sealed class ThreadEntry
         {
+            public readonly Thread Owner = Thread.CurrentThread;
             public readonly object gate = new();
-            public readonly List<Pending> items = new();
-        }
-
-        private readonly struct Pending
-        {
-            public readonly IntPtr Payload;   // 返回给调用者的指针
-            public readonly int SafetyHandleIndex;
-            public readonly byte Released;    // 1 = 已被用户手动 Free（Reset 跳过）
-
-            public Pending(IntPtr payload, int safetyHandleIndex, byte released)
-            {
-                Payload = payload;
-                SafetyHandleIndex = safetyHandleIndex;
-                Released = released;
-            }
+            public readonly List<(IntPtr Payload, AtomicSafetyHandle Safety)> items = new();
         }
 
         [ThreadStatic]
         private static ThreadEntry? tls;
-        private static readonly ConcurrentBag<ThreadEntry> s_entries = new();
+        private static readonly List<ThreadEntry> s_entries = new();
 
-        // Reset 期间的协调锁：只被 Reset 与跨线程 Free 慢路径获取（分配/释放快路径无锁）。
+        // 保护登记表列表，并串行执行 Reset 与跨线程 Free。
         private static readonly object _resetLock = new();
+        private static readonly object s_frameGate = new();
+        // 计数与回收状态共享一次原子切换，最后一帧退出时不会放入新帧。
+        private const int Resetting = -1;
+        private static int s_frameCount;
+        [ThreadStatic] private static bool s_insideReset;
 
         /// <summary>
-        /// 由 ECS 层在 World 初始化时注册：在释放 Temp 内存前完成所有活跃 Job。
-        /// 签名：无参数、可抛异常（异常会被 Reset 捕获并在内存释放后重新抛出）。
+        /// Temp 回收前的用户回调。回调须先等完自己管理的作业，再报告作业异常。
         /// </summary>
         public static Action? OnBeforeReset;
+
+        // 返回等待完成后观察到的作业异常。抛出表示屏障未完成，Reset 保留内存。
+        internal static Func<ExceptionDispatchInfo?>? DrainJobsBeforeReset;
 
         /// <summary>
         /// 由 ECS 层在 World 初始化时注册：在 Temp 内存释放完成后刷新调度器异常记录。
@@ -74,42 +70,35 @@ namespace EntJoy.Collections
             var e = tls;
             if (e != null) return e;
             e = new ThreadEntry();
-            s_entries.Add(e); // 注册供 Reset 收集；线程退出残留的实例为空表（可忽略）
+            lock (_resetLock)
+                s_entries.Add(e);
             tls = e;
             return e;
         }
 
-        private static int SizeToClass(int size)
-        {
-            if (size <= 1) return 0;
-            return (int)(System.Numerics.BitOperations.Log2((uint)(size - 1)) + 1);
-        }
-
-        private static ConcurrentStack<IntPtr> GetOrCreateClass(int idx)
-        {
-            var cls = _classes[idx];
-            if (cls != null) return cls;
-            var fresh = new ConcurrentStack<IntPtr>();
-            return Interlocked.CompareExchange(ref _classes[idx], fresh, null) ?? fresh;
-        }
-
         /// <summary>分配临时内存，并关联安全句柄索引。</summary>
-        public static IntPtr Alloc(int size, int safetyHandleIndex)
+        public static IntPtr Alloc(int size, int safetyHandleIndex) => Alloc(size, safetyHandleIndex, IntPtr.Size);
+
+        internal static IntPtr Alloc(int size, int safetyHandleIndex, int alignment)
         {
-            if (size <= 0) size = 1;
-            IntPtr payload;
+            // 0 字节（空容器）仍给 1 字节以便返回非空指针；负数是调用方的尺寸计算溢出，必须立刻失败。
+            if (size < 0) throw new ArgumentOutOfRangeException(nameof(size), size, "Allocation size must not be negative.");
+            if (size == 0) size = 1;
+            var safety = SafetyHandleManager.GetActiveHandle(safetyHandleIndex);
+            var entry = GetOrCreateThreadEntry();
+            const int prefixSize = UnsafeUtility.MinimumBufferAlignment;
+            alignment = Math.Max(alignment, prefixSize);
+            long bytes = (long)size + alignment - prefixSize;
             int idx;
             IntPtr basePtr;
-            if (size >= kPoolThreshold && size <= (1 << MaxClassIndex))
+            if (size >= kPoolThreshold && bytes <= (1 << MaxClassIndex))
             {
-                idx = SizeToClass(size);
+                idx = SizeClassPool.Index((int)bytes);
                 var cls = _classes[idx];
-                if (cls != null && cls.TryPop(out IntPtr ptr))
+                if (cls != null && cls.TryPop(out basePtr))
                 {
-                    WriteHeader(ptr, idx);
                     Interlocked.Increment(ref s_allocs);
                     Interlocked.Increment(ref s_hits);
-                    payload = ptr + HeaderSize;
                 }
                 else
                 {
@@ -117,9 +106,7 @@ namespace EntJoy.Collections
                     Interlocked.Increment(ref s_misses);
                     // 按 class 上界对齐分配（1 << idx），保证池复用返回的块容量恒 ≥ 该 class 内
                     // 任意请求，避免同 class 更大请求 pop 出更小块后越界写。
-                    basePtr = Marshal.AllocHGlobal((1 << idx) + HeaderSize);
-                    WriteHeader(basePtr, idx);
-                    payload = basePtr + HeaderSize;
+                    basePtr = UnsafeUtility.AllocateBufferBacking((1 << idx) + prefixSize);
                 }
             }
             else
@@ -128,67 +115,60 @@ namespace EntJoy.Collections
                 Interlocked.Increment(ref s_allocs);
                 Interlocked.Increment(ref s_toOS);
                 idx = kOsMarker;
-                basePtr = Marshal.AllocHGlobal((nint)size + HeaderSize);
-                WriteHeader(basePtr, idx);
-                payload = basePtr + HeaderSize;
+                basePtr = UnsafeUtility.AllocateBufferBacking(bytes + prefixSize);
             }
 
-            // 存活登记：本线程私有列表（owner 无锁追加；Reset 持 gate 收集）。
-            var entry = GetOrCreateThreadEntry();
-            lock (entry.gate)
-                entry.items.Add(new Pending(payload, safetyHandleIndex, 0));
+            var payload = (IntPtr)UnsafeUtility.AlignAddress((nuint)basePtr + prefixSize, alignment);
+            *((AllocationHeader*)payload - 1) = new AllocationHeader
+            {
+                Class = idx,
+                Offset = (int)((byte*)payload - (byte*)basePtr)
+            };
+            try
+            {
+                lock (entry.gate) entry.items.Add((payload, safety));
+            }
+            catch
+            {
+                FreeImpl(payload);
+                throw;
+            }
             return payload;
         }
 
         /// <summary>释放临时内存（用户手动调用 Dispose 时调用），同时移除映射。</summary>
-        public static void Free(IntPtr ptr)
+        public static void Free(IntPtr ptr) => Free(ptr, safety: null);
+
+        internal static void Free(IntPtr ptr, AtomicSafetyHandle? safety)
         {
             if (ptr == IntPtr.Zero) return;
 
             // 快路径：本线程登记表（通常即分配线程；表很小，从尾扫热区）。
             var entry = tls;
-            if (entry != null)
-            {
-                if (TryReleaseIn(entry, ptr, out bool found))
-                {
-                    if (found) return;
-                }
-            }
+            if (entry != null && TryReleaseIn(entry, ptr, safety)) return;
 
             // 慢路径：跨线程释放（罕见）或本线程表为空——持 Reset 锁遍历全部登记表，
             // 与 Reset 互斥保证"恰一次"释放（未在任一表找到 → 已释放过/未知，幂等忽略）。
             lock (_resetLock)
             {
                 foreach (var e in s_entries)
-                {
-                    if (TryReleaseIn(e, ptr, out bool found2))
-                    {
-                        if (found2) return;
-                    }
-                }
+                    if (TryReleaseIn(e, ptr, safety)) return;
             }
         }
 
-        /// <summary>在单张登记表中查找并释放；返回是否命中（found）。</summary>
-        private static bool TryReleaseIn(ThreadEntry e, IntPtr ptr, out bool found)
+        private static bool TryReleaseIn(ThreadEntry e, IntPtr ptr, AtomicSafetyHandle? safety)
         {
-            found = false;
             lock (e.gate)
             {
                 var items = e.items;
                 for (int i = items.Count - 1; i >= 0; i--)
                 {
-                    var p = items[i];
-                    if (p.Payload == ptr)
-                    {
-                        found = true;
-                        if (p.Released == 0)
-                        {
-                            items[i] = new Pending(p.Payload, p.SafetyHandleIndex, 1);
-                            FreeImpl(ptr);
-                        }
-                        return true;
-                    }
+                    if (items[i].Payload != ptr || (safety.HasValue && items[i].Safety != safety.Value)) continue;
+                    int last = items.Count - 1;
+                    items[i] = items[last];
+                    items.RemoveAt(last);
+                    FreeImpl(ptr);
+                    return true;
                 }
             }
             return false;
@@ -196,84 +176,126 @@ namespace EntJoy.Collections
 
         private static void FreeImpl(IntPtr ptr)
         {
-            Interlocked.Increment(ref s_frees);
-            if (ptr == IntPtr.Zero) return;
-            // 所有块都带 header（class idx 或 kOsMarker=直通 OS）
-            IntPtr basePtr = ptr - HeaderSize;
-            int idx = ReadHeader(basePtr);
-            if (idx < 0 || idx > MaxClassIndex)
+            var header = *((AllocationHeader*)ptr - 1);
+            IntPtr basePtr = ptr - header.Offset;
+            if (header.Class == kOsMarker)
             {
-                // OS 直通块（含旧的无 header 块：idx 读成超界垃圾 → 按 OS 释放）
-                Marshal.FreeHGlobal(basePtr);
+                UnsafeUtility.FreeBufferBacking(basePtr);
                 return;
             }
-            var cls = GetOrCreateClass(idx);
+            var cls = SizeClassPool.GetOrCreate(_classes, header.Class);
             if (cls.Count < MaxPerClass)
                 cls.Push(basePtr);
             else
             {
-                Marshal.FreeHGlobal(basePtr);
+                UnsafeUtility.FreeBufferBacking(basePtr);
                 Interlocked.Increment(ref s_toOS);
             }
         }
 
-        private static unsafe void WriteHeader(IntPtr basePtr, int idx)
+        internal static void EnterFrame()
         {
-            *(int*)basePtr = idx;
+            if (JobExecutionContext.Depth != 0)
+                throw new InvalidOperationException("A scheduled job cannot update a World.");
+            while (true)
+            {
+                int count = Volatile.Read(ref s_frameCount);
+                if (count != Resetting)
+                {
+                    if (Interlocked.CompareExchange(ref s_frameCount, count + 1, count) == count) return;
+                    continue;
+                }
+
+                if (s_insideReset)
+                    throw new InvalidOperationException("A World cannot update inside a Temp reset callback.");
+                lock (s_frameGate)
+                    while (Volatile.Read(ref s_frameCount) == Resetting)
+                        Monitor.Wait(s_frameGate);
+            }
         }
 
-        private static unsafe int ReadHeader(IntPtr basePtr)
+        internal static void ExitFrame()
         {
-            return *(int*)basePtr;
+            while (true)
+            {
+                int count = Volatile.Read(ref s_frameCount);
+                if (count <= 0)
+                    throw new InvalidOperationException("TempAllocator.ExitFrame called without a matching EnterFrame.");
+                if (Interlocked.CompareExchange(ref s_frameCount, count == 1 ? Resetting : count - 1, count) != count)
+                    continue;
+                if (count == 1) ResetAndOpenFrameGate();
+                return;
+            }
         }
 
-        /// <summary>在帧末调用，释放所有未被手动释放的 Temp 内存，并标记对应的安全句柄为已释放。</summary>
+        /// <summary>在所有帧和 Temp 使用者退出后手动回收。最后一帧退出时自动等候已登记的作业并回收。</summary>
         public static void Reset()
         {
-            // ① 先完成所有活跃异步 Job，确保没有 C++ Worker 线程还在读写 Temp 内存。
-            //    若 job 抛异常也须继续——下面的内存释放不能跳过。
-            //
-            //    ⚠ F-04：这一步必须在拿 `_resetLock` 之前做。
-            //    跨线程 Free 的慢路径会拿同一把 `_resetLock`；若持锁等待 job，
-            //    而某个 job 恰好正在做跨线程 Temp 释放，就形成「Reset 等 job、job 等锁」的死锁。
-            Exception? pending = null;
+            if (JobExecutionContext.Depth != 0)
+                throw new InvalidOperationException("A scheduled job cannot reset Temp memory.");
+            if (Interlocked.CompareExchange(ref s_frameCount, Resetting, 0) != 0)
+                throw new InvalidOperationException("Temp memory can only be reset between World frames and outside reset callbacks.");
+            ResetAndOpenFrameGate();
+        }
+
+        private static void ResetAndOpenFrameGate()
+        {
+            s_insideReset = true;
+            try { ResetCore(); }
+            finally
+            {
+                lock (s_frameGate)
+                {
+                    s_insideReset = false;
+                    Volatile.Write(ref s_frameCount, 0);
+                    Monitor.PulseAll(s_frameGate);
+                }
+            }
+        }
+
+        private static void ResetCore()
+        {
+            // 等待在锁外执行，允许作业通过跨线程 Free 的慢路径。
+            ExceptionDispatchInfo? beforeReset = null;
             try
             {
                 OnBeforeReset?.Invoke();
             }
             catch (Exception ex)
             {
-                pending = ex;
+                beforeReset = ExceptionDispatchInfo.Capture(ex);
             }
+            var jobFailure = DrainJobsBeforeReset?.Invoke();
 
             lock (_resetLock)
             {
-                // ② 逐线程释放（锁内执行，无并发干扰）。
-                //    即使 job 异常也必须执行，否则 Temp 内存 + 安全句柄泄漏，
-                //    且活跃 job 跨帧运行会让主线程读未完成输出（数据竞态）。
                 foreach (var e in s_entries)
                 {
-                    List<Pending> taken;
                     lock (e.gate)
                     {
-                        // List 是引用类型：直接 taken = e.items 会让 Clear 清空同一实例，遍历空转。
-                        // 必须快照拷贝，否则帧末回收永不执行 → 每帧泄漏 Temp 内存 + 安全句柄。
-                        taken = new List<Pending>(e.items);
+                        foreach (var p in e.items)
+                        {
+                            SafetyHandleManager.ReleaseTemp(p.Safety);
+                            FreeImpl(p.Payload);
+                        }
                         e.items.Clear();
                     }
-                    foreach (var p in taken)
-                    {
-                        if (p.Released != 0) continue; // 用户已手动 Free
-                        SafetyHandleManager.MarkReleased(p.SafetyHandleIndex);
-                        FreeImpl(p.Payload);
-                    }
                 }
-
-                // ③ 最后抛异常（job 异常 + 帧内未归属异常）。
-                //    FlushRecordedExceptions 由 ECS 层通过 OnAfterReset 注册。
-                OnAfterReset?.Invoke();
-                if (pending != null) throw pending;
+                s_entries.RemoveAll(static entry => !entry.Owner.IsAlive);
             }
+
+            ExceptionDispatchInfo? afterReset = null;
+            try { OnAfterReset?.Invoke(); }
+            catch (Exception ex) { afterReset = ExceptionDispatchInfo.Capture(ex); }
+
+            var first = beforeReset ?? jobFailure ?? afterReset;
+            if (first == null) return;
+            var second = beforeReset != null ? jobFailure ?? afterReset : jobFailure != null ? afterReset : null;
+            if (second == null) first.Throw();
+            if (beforeReset != null && jobFailure != null && afterReset != null)
+                throw new AggregateException("Temp reset reported multiple failures.",
+                    beforeReset.SourceException, jobFailure.SourceException, afterReset.SourceException);
+            throw new AggregateException("Temp reset reported multiple failures.", first.SourceException, second!.SourceException);
         }
 
         public static (int allocs, int hits, int misses, int toOS) GetStats()

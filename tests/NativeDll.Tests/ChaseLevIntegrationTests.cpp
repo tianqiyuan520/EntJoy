@@ -1,7 +1,7 @@
-#include "../NativeDll/JobSystem.h"
-#include "../NativeDll/JobSystemInternal.h"
-#include "../NativeDll/ChaseLevScheduler.h"
-#include "../NativeDll/ChunkJobData.h"
+#include "../NativeDll/jobsystem/JobSystem.h"
+#include "../NativeDll/jobsystem/JobSystemInternal.h"
+#include "../NativeDll/scheduler/ChaseLevScheduler.h"
+#include "../NativeDll/ecs/ChunkJobData.h"
 
 #include <atomic>
 #include <chrono>
@@ -38,8 +38,8 @@ namespace
             std::cerr << "  pushed="
                       << JobSystem::g_totalTilesPublished.load(std::memory_order_relaxed)
                       << std::endl;
-            if (JobSystem::g_chaseLevScheduler)
-                JobSystem::g_chaseLevScheduler->DumpState(name);
+            if (auto* scheduler = JobSystem::LoadChaseLevScheduler())
+                scheduler->DumpState(name);
             std::abort();
         }
         future.get();

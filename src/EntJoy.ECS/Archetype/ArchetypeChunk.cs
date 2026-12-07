@@ -50,13 +50,15 @@ namespace EntJoy.ECS
         }
 
         // 安全句柄在应用域生命周期内持续有效，无需显式释放。
-        // 共享句柄（多 chunk view 复用同一句柄）豁免并行写冲突检测——chunk 并行 tile 写不同 chunk 同列是合法场景。
+        // chunk 视图共享句柄，组件依赖由调度器跟踪。
+        // 正确性由系统依赖图保证：同一组件的两个 [Write] 系统串行（SystemReadWriteOrderTests.TwoWriterSystems_Serialize）。
+        // 前置条件：chunk job 必须经由系统调度并串上依赖；手工 Schedule 时必须显式传 dependsOn。
         private static readonly AtomicSafetyHandle s_chunkViewSafety = CreateChunkViewSafety();
 
         private static AtomicSafetyHandle CreateChunkViewSafety()
         {
             var h = SafetyHandleManager.Allocate();
-            SafetyHandleManager.ExemptWriteTracking(h.Index);
+            SafetyHandleManager.ExemptWriteTracking(h);
             return h;
         }
 
@@ -71,12 +73,20 @@ namespace EntJoy.ECS
 
         // Span 访问（原有）
 
+        /// <summary>标记该列在本块被写过；粒度是块级（与原生 adapter 一致）。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void MarkColumnChanged<T>() where T : struct
+        {
+            if (_chunk.MemoryBlock == nint.Zero) return;
+            _chunk.MarkColumnChanged(_chunk.Archetype.GetComponentTypeIndex<T>());
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public unsafe Span<T> GetComponentDataSpan<T>() where T : struct
         {
             ThrowIfNull();
             ComponentTypeManager.CheckWritableAccess<T>();
-            int idx = _chunk.Archetype.GetComponentTypeIndex<T>();
+            int idx = GetPerEntityComponentIndex<T>();
             T* ptr = (T*)((byte*)_chunk.MemoryBlock + _chunk.GetComponentOffset(idx));
             return new Span<T>(ptr, _count);
         }
@@ -86,9 +96,9 @@ namespace EntJoy.ECS
         {
             ThrowIfNull();
             ComponentTypeManager.CheckWritableAccess<T>();
-            int idx = _chunk.Archetype.GetComponentTypeIndex<T>();
+            int idx = GetPerEntityComponentIndex<T>();
             void* ptr = (void*)_chunk.GetComponentArrayPointer(idx);
-            return NativeArray<T>.CreateView(ptr, _count, s_chunkViewSafety, Allocator.None);
+            return NativeArray<T>.CreateView(ptr, _count, s_chunkViewSafety, Allocator.None, tracked: false);
         }
 
         /// <summary>只读借用；Job 完成或结构/关系改变后不得继续持有该 Span。</summary>
@@ -96,7 +106,7 @@ namespace EntJoy.ECS
         public unsafe ReadOnlySpan<T> GetComponentReadOnlyDataSpan<T>() where T : struct
         {
             ThrowIfNull();
-            int index = _chunk.Archetype.GetComponentTypeIndex<T>();
+            int index = GetPerEntityComponentIndex<T>();
             return new ReadOnlySpan<T>((void*)_chunk.GetComponentArrayPointer(index), _count);
         }
 
@@ -104,9 +114,9 @@ namespace EntJoy.ECS
         public unsafe NativeArray<T>.ReadOnly GetComponentReadOnlyDataNativeArray<T>() where T : unmanaged
         {
             ThrowIfNull();
-            int index = _chunk.Archetype.GetComponentTypeIndex<T>();
+            int index = GetPerEntityComponentIndex<T>();
             return NativeArray<T>.CreateView((void*)_chunk.GetComponentArrayPointer(index), _count,
-                s_chunkViewSafety, Allocator.None).AsReadOnly();
+                s_chunkViewSafety, Allocator.None, tracked: false).AsReadOnly();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -114,11 +124,20 @@ namespace EntJoy.ECS
         {
             ThrowIfNull();
             ComponentTypeManager.CheckWritableAccess<T>();
-            int idx = _chunk.Archetype.GetComponentTypeIndex<T>();
+            int idx = GetPerEntityComponentIndex<T>();
             return (T*)((byte*)_chunk.MemoryBlock + _chunk.GetComponentOffset(idx));
         }
 
         // Entity 访问
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int GetPerEntityComponentIndex<T>() where T : struct
+        {
+            int index = _chunk.Archetype.GetComponentTypeIndex<T>();
+            if (_chunk.Archetype.Types[index].IsShared)
+                throw new NotSupportedException("Shared components have no per-entity column.");
+            return index;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public unsafe Span<Entity> GetEntitySpan()

@@ -37,8 +37,10 @@ namespace NativeTranspiler.Analyzer
 
         private readonly List<INamedTypeSymbol> _requiredComponentTypes;
         private readonly List<INamedTypeSymbol> _requiredSharedTypes;  // SharedComponent 类型（blittable，per-chunk 值指针）
+
+        /// <summary>被以可写方式访问的 required 下标：原生侧按这些下标置列级变更位。</summary>
+        public HashSet<int> WritableRequiredIndices { get; } = new();
         private readonly HashSet<string> _chunkArrayLocalNames = new();
-        private readonly bool _emitAlignmentHints;
         private bool _hasCountSnapshot;
         /// <summary>局部数组名 → 存储身份（见 <see cref="NativeArrayElementAlias.StorageKey"/>）。</summary>
         private readonly Dictionary<string, string> _chunkArrayStorageKeys = new();
@@ -49,17 +51,13 @@ namespace NativeTranspiler.Analyzer
 
         // SendEvent 支持
         /// <summary>Execute 中发现的 SendEvent 事件类型（有序，index 对应 eventBufferHeaders 数组）。</summary>
-        public List<INamedTypeSymbol> EventTypes { get; } = new();
+        private readonly List<INamedTypeSymbol> _eventTypes = new();
 
-        /// <summary>托管事件类型错误（编译时报错）。</summary>
-        public List<(INamedTypeSymbol eventType, InvocationExpressionSyntax invocation)> ManagedEventErrors { get; } = new();
-
-        public CppChunkStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct, List<INamedTypeSymbol> requiredComponentTypes, List<INamedTypeSymbol>? requiredSharedTypes = null, bool useFastMath = false, bool enableAutoSIMD = false, bool emitAlignmentHints = false)
-            : base(semanticModel, jobStruct, useFastMath, enableAutoSIMD)
+        public CppChunkStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct, List<INamedTypeSymbol> requiredComponentTypes, List<INamedTypeSymbol>? requiredSharedTypes = null, bool useFastMath = false)
+            : base(semanticModel, jobStruct, useFastMath)
         {
             _requiredComponentTypes = requiredComponentTypes;
             _requiredSharedTypes = requiredSharedTypes ?? new List<INamedTypeSymbol>();
-            _emitAlignmentHints = emitAlignmentHints;
         }
 
         protected override void TranslateBlock(BlockSyntax block, bool skipOuterBraces)
@@ -191,9 +189,9 @@ namespace NativeTranspiler.Analyzer
                 return false;
 
             var localType = _semanticModel.GetTypeInfo(localDecl.Declaration.Type).Type;
-            bool isSpan = (localType?.Name == Config.Span || localType?.Name == "ReadOnlySpan") && localType.ContainingNamespace?.ToDisplayString() == Config.NamespaceSystem;
+            bool isSpan = (localType?.Name == Config.Span || localType?.Name == Config.ReadOnlySpan) && localType.ContainingNamespace?.ToDisplayString() == Config.NamespaceSystem;
             bool isNativeArray = localType != null && (NativeTranspiler.IsEntJoyContainerNamed(localType, Config.NativeArray)
-                || localType.Name == "ReadOnly" && localType.ContainingType != null
+                || localType.Name == Config.ReadOnly && localType.ContainingType != null
                     && NativeTranspiler.IsEntJoyContainerNamed(localType.ContainingType, Config.NativeArray));
             if (!isSpan && !isNativeArray)
                 return false;
@@ -216,12 +214,6 @@ namespace NativeTranspiler.Analyzer
                 lines.Append("*>(");
                 lines.Append(expression);
                 lines.AppendLine(");");
-
-                if (_emitAlignmentHints)
-                {
-                    lines.Append(new string(' ', _indentLevel * 4));
-                    lines.Append("(void)((intptr_t)").Append(variable.Identifier.Text).AppendLine("_ptr % 64 == 0);");
-                }
 
                 lines.Append(new string(' ', _indentLevel * 4));
                 lines.Append("int ");
@@ -316,7 +308,9 @@ namespace NativeTranspiler.Analyzer
             }
 
             cppType = NativeTranspiler.MapCSharpTypeToCpp(componentType);
-            if (Config.IsReadOnlyChunkArrayAccess(methodSymbol.Name)) cppType = "const " + cppType;
+            bool readOnlyAccess = Config.IsReadOnlyChunkArrayAccess(methodSymbol.Name);
+            if (readOnlyAccess) cppType = "const " + cppType;
+            else WritableRequiredIndices.Add(componentIndex);
             expression = $"__chunkData->requiredComponentArrays[{componentIndex}]";
             storageKey = $"component:{componentIndex}";
             return true;
@@ -327,18 +321,20 @@ namespace NativeTranspiler.Analyzer
             if (SymbolHelper.GetBoundSymbol(_semanticModel, memberAccess) is IPropertySymbol maskProperty
                 && maskProperty.ContainingType.ToDisplayString() == Config.TypeChunkEnabledMask)
             {
+                // 掩码属性在原生侧是成员变量，只有 HasFilter 是方法（与 C# 属性一一对应）。
                 _builder.Append("__queryMask.").Append(maskProperty.Name);
+                if (maskProperty.Name == Config.HasFilter) _builder.Append("()");
                 return;
             }
             if (memberAccess.Name.Identifier.Text == "Length" && memberAccess.Expression is MemberAccessExpressionSyntax bits
                 && _semanticModel.GetSymbolInfo(bits).Symbol is IPropertySymbol bitsProperty
-                && bitsProperty.ContainingType.ToDisplayString() == Config.TypeChunkEnabledMask && bitsProperty.Name == "Bits")
+                && bitsProperty.ContainingType.ToDisplayString() == Config.TypeChunkEnabledMask && bitsProperty.Name == Config.Bits)
             {
                 _builder.Append("__queryMask.UlongCount");
                 return;
             }
             if (SymbolHelper.GetBoundSymbol(_semanticModel, memberAccess) is IPropertySymbol property
-                && property.Name == "Count" && property.ContainingType.ToDisplayString() == Config.TypeArchetypeChunk)
+                && property.Name == Config.Count && property.ContainingType.ToDisplayString() == Config.TypeArchetypeChunk)
             {
                 _builder.Append(_hasCountSnapshot ? "__chunk_entity_count" : "__chunkData->entityCount");
                 return;
@@ -541,30 +537,6 @@ namespace NativeTranspiler.Analyzer
             return false;
         }
 
-        /// <summary>索引表达式是否含副作用（赋值 / ++ / -- / 调用 / 对象创建 / await）。</summary>
-        private static bool HasSideEffects(ExpressionSyntax expression)
-        {
-            foreach (var node in expression.DescendantNodesAndSelf())
-            {
-                switch (node)
-                {
-                    case AssignmentExpressionSyntax:
-                    case InvocationExpressionSyntax:
-                    case ObjectCreationExpressionSyntax:
-                    case Microsoft.CodeAnalysis.CSharp.Syntax.AwaitExpressionSyntax:
-                        return true;
-                    case PrefixUnaryExpressionSyntax prefix
-                        when prefix.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.PreIncrementExpression)
-                          || prefix.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.PreDecrementExpression):
-                        return true;
-                    case PostfixUnaryExpressionSyntax postfix
-                        when postfix.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.PostIncrementExpression)
-                          || postfix.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.PostDecrementExpression):
-                        return true;
-                }
-            }
-            return false;
-        }
 
         private bool BlockContainsAliasWriteBack(BlockSyntax block, string aliasName, NativeArrayElementAlias alias)
         {
@@ -855,90 +827,24 @@ namespace NativeTranspiler.Analyzer
 
         // SendEvent 翻译
 
-        /// <summary>
-        /// 检测 world.SendEvent&lt;T&gt;(new T { ... }) 调用，生成 C++ EventBuffer 写入代码。
-        /// 返回 true 表示已翻译（调用方应 return）。
-        /// </summary>
         private bool TryTranslateSendEvent(InvocationExpressionSyntax invocation)
         {
-            // 情况 1：裸调用 SendEvent<T>(...) — Expression 直接是 IdentifierName
-            if (invocation.Expression is IdentifierNameSyntax bareName
-                && bareName.Identifier.Text == Config.SendEvent)
-            {
-                // 通过泛型实参推断事件类型（裸调用必须用显式类型参数 SendEvent<T>）
-                if (invocation.ArgumentList?.Arguments.Count == 1)
-                {
-                    var typeInfo = _semanticModel.GetTypeInfo(bareName);
-                    // 用 NativeTranspileValidator.IsUnmanagedType（递归实现）：Roslyn 原生
-                    // IsUnmanagedType 对嵌套 struct 可能返回 false（VS/MSBuild 下尤其不稳）
-                    if (typeInfo.Type is INamedTypeSymbol evtType && NativeTranspileValidator.IsUnmanagedType(evtType))
-                        return GenerateSendEventCpp(invocation, evtType, typeInfo.Type.ToDisplayString());
-                }
-            }
-
-            // 情况 2：xxx.SendEvent<T>(...) — MemberAccess 链（ECS.SendEvent / World.SendEvent）
-            if (invocation.Expression is MemberAccessExpressionSyntax mac
-                && mac.Name is GenericNameSyntax genericName
-                && genericName.Identifier.Text == Config.SendEvent
-                && genericName.TypeArgumentList?.Arguments.Count == 1)
-            {
-                var typeArg = genericName.TypeArgumentList.Arguments[0];
-                var typeInfo = _semanticModel.GetTypeInfo(typeArg);
-                if (typeInfo.Type is INamedTypeSymbol evtType && NativeTranspileValidator.IsUnmanagedType(evtType))
-                    return GenerateSendEventCpp(invocation, evtType, typeInfo.Type.ToDisplayString());
-                if (typeInfo.Type is INamedTypeSymbol managedEvtType && !NativeTranspileValidator.IsUnmanagedType(managedEvtType))
-                {
-                    ManagedEventErrors.Add((managedEvtType, invocation));
-                    return false;
-                }
-            }
-
-            // 情况 3：GetSymbolInfo 回退
-            var symbolInfo = _semanticModel.GetSymbolInfo(invocation);
-            if (symbolInfo.Symbol is IMethodSymbol method
-                && method.Name == Config.SendEvent && method.IsGenericMethod)
-            {
-                var eventType = method.TypeArguments[0] as INamedTypeSymbol;
-                if (eventType != null && NativeTranspileValidator.IsUnmanagedType(eventType))
-                    return GenerateSendEventCpp(invocation, eventType, eventType.ToDisplayString());
-                if (eventType != null && !NativeTranspileValidator.IsUnmanagedType(eventType))
-                {
-                    ManagedEventErrors.Add((eventType, invocation));
-                    return false;
-                }
-            }
-
-            return false;
-        }
-
-        /// <summary>生成 SendEvent 的 C++ EventBuffer 写入代码。</summary>
-        private bool GenerateSendEventCpp(InvocationExpressionSyntax invocation, INamedTypeSymbol eventType, string cppTypeName)
-        {
-            // 记录事件类型（去重）
-            int typeIndex = -1;
-            for (int i = 0; i < EventTypes.Count; i++)
-            {
-                if (SymbolEqualityComparer.Default.Equals(EventTypes[i], eventType))
-                {
-                    typeIndex = i;
-                    break;
-                }
-            }
-            if (typeIndex < 0)
-            {
-                typeIndex = EventTypes.Count;
-                EventTypes.Add(eventType);
-            }
+            var eventType = CppJobGenerator.GetSendEventType(_semanticModel, invocation);
+            if (eventType == null || !NativeTranspileValidator.IsUnmanagedType(eventType)) return false;
+            if (_eventTypes.Count == 0)
+                _eventTypes.AddRange(CppJobGenerator.CollectSendEventTypes(_semanticModel, invocation.FirstAncestorOrSelf<MethodDeclarationSyntax>()?.Body));
+            int typeIndex = _eventTypes.FindIndex(type => SymbolEqualityComparer.Default.Equals(type, eventType));
+            if (typeIndex < 0) return false;
 
             string cppEventType = NativeTranspiler.MapCSharpTypeToCpp(eventType);
             string tempVar = $"__evt_{eventType.Name}_{typeIndex}";
 
             _builder.AppendLine("{");
-            _builder.AppendLine($"    if (__header != nullptr && __header->eventBufferHeaders != nullptr) {{");
+            _builder.AppendLine($"    if (__header != nullptr && __header->eventBufferHeaders != nullptr && {typeIndex} < __header->eventBufferCount) {{");
             _builder.AppendLine($"    auto* {tempVar}_buf = ((__EntJoyEventBuffer**)__header->eventBufferHeaders)[{typeIndex}];");
-            _builder.AppendLine($"    if ({tempVar}_buf != nullptr) {{");
-            _builder.AppendLine($"    int {tempVar}_idx = INTERLOCKED_ADD_AND_FETCH32({tempVar}_buf->count, 1) - 1;");
-            _builder.AppendLine($"    if ({tempVar}_idx < {tempVar}_buf->capacity) {{");
+            _builder.AppendLine($"    if ({tempVar}_buf != nullptr && sizeof({cppEventType}) == {tempVar}_buf->elementSize) {{");
+            _builder.AppendLine($"    auto {tempVar}_idx = static_cast<unsigned int>(INTERLOCKED_FETCH_ADD32({tempVar}_buf->count, 1));");
+            _builder.AppendLine($"    if ({tempVar}_idx < static_cast<unsigned int>({tempVar}_buf->capacity)) {{");
 
             // 翻译事件对象初始化
             if (invocation.ArgumentList.Arguments.Count > 0)
@@ -946,16 +852,19 @@ namespace NativeTranspiler.Analyzer
                 var argExpr = invocation.ArgumentList.Arguments[0].Expression;
                 if (argExpr is ObjectCreationExpressionSyntax objCreate)
                 {
-                    _builder.Append($"       (({cppEventType}*){tempVar}_buf->data)[{tempVar}_idx] = {{ ");
-                    bool first = true;
+                    _builder.Append($"        auto {tempVar}_evt = ");
+                    TranslateExpression(objCreate);
+                    _builder.AppendLine(";");
                     foreach (var init in objCreate.Initializer?.Expressions ?? Enumerable.Empty<ExpressionSyntax>())
                     {
-                        if (!first) _builder.Append(", ");
-                        first = false;
-                        if (init is AssignmentExpressionSyntax assign)
+                        if (init is AssignmentExpressionSyntax assign && assign.Left is IdentifierNameSyntax field)
+                        {
+                            _builder.Append($"        {tempVar}_evt.{field.Identifier.ValueText} = ");
                             TranslateExpression(assign.Right);
+                            _builder.AppendLine(";");
+                        }
                     }
-                    _builder.AppendLine(" };");
+                    _builder.AppendLine($"        (({cppEventType}*){tempVar}_buf->data)[{tempVar}_idx] = {tempVar}_evt;");
                 }
                 else
                 {

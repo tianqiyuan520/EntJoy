@@ -81,23 +81,6 @@ namespace EntJoy.ECS
         // relTypeId → 完整 source 身份 → targets（追加式 List，保持插入顺序）
         private readonly Dictionary<int, Dictionary<Entity, RelationTargets>> _forward = new();
 
-        internal bool HasRelationships
-        {
-            get
-            {
-                foreach (var sources in _forward.Values)
-                    foreach (var targets in sources.Values) if (targets.Count > 0) return true;
-                return false;
-            }
-        }
-
-        internal bool HasRelationshipsForSource(Entity source)
-        {
-            foreach (var sources in _forward.Values)
-                if (sources.TryGetValue(source, out var targets) && targets.Count > 0) return true;
-            return false;
-        }
-
         /// <summary>ClearAllForSource 的复用缓冲，避免每次销毁实体都分配列表。</summary>
         private readonly List<int> _emptyKeysBuffer = new();
 

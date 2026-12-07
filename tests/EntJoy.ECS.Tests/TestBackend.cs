@@ -6,17 +6,9 @@ using EntJoy.JobSystem.Managed;
 namespace EntJoy.ECS.Tests
 {
     /// <summary>
-    /// 测试用后端选择器：把「本次测试运行跑在哪条后端」变成**显式且可断言**的事实。
-    ///
-    /// 背景：`EntJoy.ECS.Tests` 的输出目录里默认没有 `NativeDll.dll`，而 `NativeJobCore` 的
-    /// ModuleInitializer 会沿 `AppContext.BaseDirectory → 入口目录 → 程序集目录 → CWD 上溯` 探测，
-    /// 于是「同一套测试」会随本地 `bin/` 是否恰好存在 NativeDll.dll 而**静默切换后端** ——
-    /// 本地跑 Native、CI 跑 Managed，覆盖范围不一致却都显示绿。
-    ///
-    /// 用法：环境变量 `ENTJOY_TEST_BACKEND`：
-    /// - `native`：要求 NativeDll.dll 真的被加载（否则**响亮失败**，不静默降级）；
-    /// - `managed`：显式走纯 C# Managed 回退后端（用于覆盖回退路径）；
-    /// - 未设置：保持历史行为（能加载 Native 就用 Native，否则 Managed），不做断言。
+    /// 使用 ENTJOY_TEST_BACKEND 选择并校验本次测试的调度后端。
+    /// native 要求成功加载原生库，managed 强制托管回退。
+    /// 未设置时由统一调度器选择后端。
     /// </summary>
     internal static class TestBackend
     {
@@ -26,6 +18,9 @@ namespace EntJoy.ECS.Tests
 
         public static string Requested { get; } =
             (Environment.GetEnvironmentVariable("ENTJOY_TEST_BACKEND") ?? string.Empty).Trim().ToLowerInvariant();
+
+        private static readonly bool NativeMainThreadAssist =
+            (Environment.GetEnvironmentVariable("ENTJOY_TEST_MAIN_ASSIST") ?? "1").Trim() != "0";
 
         /// <summary>本次运行是否被显式要求走 Managed 回退。</summary>
         public static bool IsForcedManaged => _forcedManaged;
@@ -48,11 +43,11 @@ namespace EntJoy.ECS.Tests
                 switch (Requested)
                 {
                     case "":
-                        JobScheduler.Initialize(count);
+                        InitializeNative(count);
                         break;
 
                     case "native":
-                        JobScheduler.Initialize(count);
+                        InitializeNative(count);
                         if (!JobScheduler.IsNative)
                             throw new InvalidOperationException(
                                 "ENTJOY_TEST_BACKEND=native 已设置，但 NativeDll.dll 未被加载（后端回退到了 Managed）。" +
@@ -71,10 +66,23 @@ namespace EntJoy.ECS.Tests
             }
         }
 
+        private static void InitializeNative(int workers)
+            => JobScheduler.Initialize(new JobConfig
+            {
+                Workers = workers,
+                MainThreadAssist = NativeMainThreadAssist,
+            });
+
         private static void ForceManaged(int workers)
         {
-            // 与 tools/JobSystemBugTests/Stage1_CSharpBridge 相同的强制手段：
-            // 先把 UseNative 置回 false，再初始化 Managed 调度器，避免 Schedule 分派到未初始化的 native 路径。
+            if (!NativeJobScheduler.IsNativeAvailable)
+            {
+                JobScheduler.Initialize(workers);
+                _forcedManaged = true;
+                return;
+            }
+
+            // 强制后端时同步统一入口的生命周期和线程数，保持首次提交的后端选择。
             var prop = typeof(JobScheduler).GetProperty("UseNative", BindingFlags.Static | BindingFlags.NonPublic);
             if (prop == null)
                 throw new InvalidOperationException(
@@ -92,11 +100,19 @@ namespace EntJoy.ECS.Tests
             fallbackProp.SetValue(null, true);
 
             int count = workers > 0 ? workers : Math.Max(2, Environment.ProcessorCount - 1);
+            var lifecycle = typeof(JobScheduler).GetField("s_lifecycle", BindingFlags.Static | BindingFlags.NonPublic);
+            var workerCount = typeof(JobScheduler).GetField("s_workerCount", BindingFlags.Static | BindingFlags.NonPublic);
+            if (lifecycle == null || workerCount == null)
+                throw new InvalidOperationException("无法同步 JobScheduler 生命周期或线程数，请更新 TestBackend。");
             ManagedJobScheduler.Initialize(count);
+            workerCount.SetValue(null, count);
+            lifecycle.SetValue(null, Enum.Parse(lifecycle.FieldType, "Running"));
             _forcedManaged = true;
 
-            if (JobScheduler.IsNative)
-                throw new InvalidOperationException("强制 Managed 失败：JobScheduler 仍报告 Native 后端。");
+            JobScheduler.EnsureInitialized();
+            if (!JobScheduler.IsInitialized || JobScheduler.IsNative || !NativeJobScheduler.UseFallback
+                || JobScheduler.WorkerCount != count)
+                throw new InvalidOperationException("强制 Managed 失败：调度器状态与请求的后端或线程数不一致。");
         }
     }
 }

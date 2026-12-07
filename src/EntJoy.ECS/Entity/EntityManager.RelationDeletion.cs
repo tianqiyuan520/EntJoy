@@ -15,7 +15,9 @@ namespace EntJoy.ECS
                 return count;
             }
 
-            var visited = new HashSet<int>();
+            var scratch = _deletionScratch;
+            scratch.Begin();
+            var visited = scratch.Visited;
             var order = CollectDeletionClosure(roots, forceCascade, visited);
             var toUnlink = CollectIncomingEdges(order, visited);
             CheckRelationshipPreparation("delete-closure-prepared");
@@ -25,8 +27,8 @@ namespace EntJoy.ECS
         // 后序收集待删集合：先推 Exit 标记，再推它的入边 source，出栈顺序即"子先父后"。
         private List<Entity> CollectDeletionClosure(ReadOnlySpan<Entity> roots, bool forceCascade, HashSet<int> visited)
         {
-            var order = new List<Entity>();
-            var stack = new Stack<(Entity Entity, bool Exit)>();
+            var order = _deletionScratch.Order;
+            var stack = _deletionScratch.Pending;
             foreach (var root in roots)
             {
                 stack.Push((root, false));
@@ -51,11 +53,7 @@ namespace EntJoy.ECS
         // 待删集合之外的、仍指向它们的入边要在删之前收集：撤边过程会让 source 在块间迁移。
         private List<(Entity Source, Entity Target, int TypeId)> CollectIncomingEdges(List<Entity> order, HashSet<int> visited)
         {
-            int capacity = 0;
-            if (order.Count == 1 && _relationIndex.TryGetSources(order[0], out var incomingTypes))
-                foreach (var sources in incomingTypes.Values) capacity = checked(capacity + sources.Count);
-
-            var toUnlink = new List<(Entity Source, Entity Target, int TypeId)>(capacity);
+            var toUnlink = _deletionScratch.Incoming;
             foreach (var target in order)
             {
                 if (!_relationIndex.TryGetSources(target, out var byType)) continue;

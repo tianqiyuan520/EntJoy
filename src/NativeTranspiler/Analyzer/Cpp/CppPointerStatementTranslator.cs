@@ -9,6 +9,14 @@ using NativeTranspiler.Analyzer.Common;
 
 namespace NativeTranspiler.Analyzer
 {
+    /// <summary>
+    /// 指针语义层：把 C# 的数组/字段访问翻成 `_ptr` / `_length` 形态。
+    /// </summary>
+    /// <remarks>
+    /// ISPC 后端**继承**本类（`IspcStatementTranslator : CppPointerStatementTranslator`），
+    /// 复用的是 11 个覆写方法背后的指针语义，不是偶然耦合：ISPC 语法本就属 C 家族。
+    /// 因此这里改行为会同时影响 C++ 与 ISPC 两个后端 —— 改动必须两个后端的产物一起看。
+    /// </remarks>
     public class CppPointerStatementTranslator : StatementTranslator
     {
         protected readonly HashSet<string> _valueParameterNames;
@@ -20,7 +28,7 @@ namespace NativeTranspiler.Analyzer
 
         protected override void TranslateForStatement(ForStatementSyntax forStmt)
         {
-            if (EmitLoopUnrollHints && !_enableAutoSIMD && IsSmallFixedLoop(forStmt))
+            if (EmitLoopUnrollHints && IsSmallFixedLoop(forStmt))
             {
                 _builder.AppendLine("#if defined(__clang__)");
                 _builder.AppendLine("#pragma clang loop unroll(full)");
@@ -40,8 +48,9 @@ namespace NativeTranspiler.Analyzer
                 || n is PrefixUnaryExpressionSyntax p && p.IsKind(SyntaxKind.AddressOfExpression))) return false;
             return count * nodes.OfType<StatementSyntax>().Count() <= 96;
         }
-        public CppPointerStatementTranslator(SemanticModel semanticModel, IMethodSymbol method, bool useFastMath = false, bool enableAutoSIMD = false)
-            : base(semanticModel, useFastMath, enableAutoSIMD)
+        public CppPointerStatementTranslator(SemanticModel semanticModel, IMethodSymbol method, bool useFastMath = false)
+            : base(semanticModel, useFastMath, AttributeHelper.GetExplicitMathPrecision(method,
+                AttributeHelper.GetAttributeSymbol(semanticModel.Compilation)))
         {
             _valueParameterNames = new HashSet<string>();
             _pointerParameterNames = new HashSet<string>();
@@ -65,8 +74,9 @@ namespace NativeTranspiler.Analyzer
             }
         }
 
-        public CppPointerStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct, bool useFastMath = false, bool enableAutoSIMD = false)
-            : base(semanticModel, useFastMath, enableAutoSIMD)
+        public CppPointerStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct, bool useFastMath = false)
+            : base(semanticModel, useFastMath, AttributeHelper.GetExplicitMathPrecision(jobStruct,
+                AttributeHelper.GetAttributeSymbol(semanticModel.Compilation)))
         {
             _valueParameterNames = new HashSet<string>();
             _pointerParameterNames = new HashSet<string>();
@@ -122,7 +132,7 @@ namespace NativeTranspiler.Analyzer
         private static bool MentionsSameStorage(ExpressionSyntax target, string rhsText)
         {
             var root = target.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().FirstOrDefault();
-            return root != null && rhsText.Contains(root.Identifier.Text, StringComparison.Ordinal);
+            return root != null && rhsText.IndexOf(root.Identifier.Text, StringComparison.Ordinal) >= 0;
         }
 
         /// <summary>

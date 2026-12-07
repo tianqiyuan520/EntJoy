@@ -52,10 +52,10 @@ namespace {AttributeNamespace}
     {{
         public BackendTarget Target {{ get; set; }} = BackendTarget.Cpp;
         public bool UseISPC_MT {{ get; set; }} = false;
-        public IspcMathLib MathLib {{ get; set; }} = IspcMathLib.fast;
+        public IspcMathLib MathLib {{ get; set; }} = IspcMathLib.system;
         public CppMathLib CppMathLib {{ get; set; }} = CppMathLib.@default;
         public AutoSIMD AutoSIMD {{ get; set; }} = AutoSIMD.Disabled;
-        public SimdMathPrecision MathPrecision {{ get; set; }} = SimdMathPrecision.Fastest;
+        public SimdMathPrecision MathPrecision {{ get; set; }} = SimdMathPrecision.IEEE;
     }}
 }}
 ";

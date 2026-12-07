@@ -124,8 +124,7 @@ public static unsafe class DifferentialTranslationFixture
                             ResetOutput();
                             if (path == 0)
                             {
-                                var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)NativeLibrary.GetExport(
-                                    library, $"SharpNative_Job_NativeTranspilerFixture_{typeof(T).Name}_Execute_Adapter");
+                                var kernel = (delegate* unmanaged[Cdecl]<void*, int, int, void>)GeneratedExports.RangeKernel<T>(library);
                                 for (int start = 0; start < length; start += batch)
                                     kernel(&job, start, Math.Min(batch, length - start));
                             }

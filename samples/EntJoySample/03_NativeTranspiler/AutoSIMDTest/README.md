@@ -6,18 +6,16 @@
 
 ## 运行
 
-入口 `EntJoySample.AutoSIMDTest.Program` 当前以注释形式保存。启用对应源码和入口后，在仓库根目录执行：
+本目录保留基准源码。执行当前标量 C++、AutoSIMD 和 ISPC 的数值与实体写回对照时，从仓库根目录运行：
 
 ```powershell
-dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-incremental -p:ENTJOY_STARTUP=EntJoySample.AutoSIMDTest.Program
-.\bin\EntJoySample.exe
+dotnet run --project tools/NativeTranspilerFixture/NativeTranspilerFixture.csproj -c Release -p:FixtureIspc=true
 ```
 
-需要 .NET 8、CMake、Visual Studio C++ 工具链与 ISPC；当前 ISPC 目标要求 AVX2。默认入口调用 Entity / Chunk 验证；各 Case 的测量由 `BenchmarkSuite` 组织，内容以对应源码为准。
+ISPC 验收需要 PATH 上的 `ispc` 和相应目标 CPU 指令集。仓库构建要求见 [EntJoySample](../../README.md#构建与运行)。
 
 ## 注意事项
 
-- `ENTJOY_SAMPLE_SET=movecompare` 会排除此目录；使用默认样例集构建。
 - AutoSIMD 的属性组合与 Job 形态受生成器校验，向量化请求不保证生成 SIMD；以诊断和机器码为准。
 - [gen_llvm_ir.bat](gen_llvm_ir.bat) 用于生成前五组 ISPC 的文本 IR，运行前将脚本内 ISPC 路径改为本机位置。
 

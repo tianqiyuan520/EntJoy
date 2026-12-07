@@ -113,7 +113,11 @@ public static class Comparison
 
     private static void Measure(int components, bool burst, bool matched = false)
     {
-        const int count = 100000, warmup = 50, samples = 12;
+        // 实体数可由环境变量覆盖：同一份工程既能跑 10 万，也能跑百万实体对照。
+        int count = int.TryParse(Environment.GetEnvironmentVariable("UNITY_BENCH_COUNT"), out int envCount) && envCount > 0
+            ? envCount
+            : 100000;
+        const int warmup = 50, samples = 12;
         int repetitions = burst ? 8192 : 200;
         using (var world = new World("comparison"))
         {
@@ -151,7 +155,7 @@ public static class Comparison
             using (var values = query.ToComponentDataArray<BenchA>(Allocator.Temp))
             {
                 if (values.Length != count) throw new InvalidOperationException("Entity count mismatch");
-                int expected = (warmup + samples * repetitions) * (components == 2 ? 1 : 3);
+                int expected = (matched ? ComparisonTiming.LastTotalRuns : warmup + samples * repetitions) * (components == 2 ? 1 : 3);
                 foreach (var value in values)
                     if (value.Value != expected) throw new InvalidOperationException("Result mismatch");
             }

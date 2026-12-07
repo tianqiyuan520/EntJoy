@@ -33,7 +33,7 @@ namespace EntJoy.ECS.Tests
         }
 
         [Fact]
-        public void QueryKey_SnapshotsRulesAndDistinguishesDuplicateCounts()
+        public void QueryKey_SnapshotsRulesAndNormalizesDuplicateComponentTypes()
         {
             var position = ComponentTypeManager.GetComponentType(typeof(Position));
             var velocity = ComponentTypeManager.GetComponentType(typeof(Velocity));
@@ -44,7 +44,25 @@ namespace EntJoy.ECS.Tests
             Assert.Equal(key, new QueryKey(new QueryBuilder { All = new[] { velocity, position } }));
             Assert.NotEqual(key, new QueryKey(new QueryBuilder { All = types }));
             var duplicate = new QueryKey(new QueryBuilder { All = new[] { position, position, velocity } });
-            Assert.NotEqual(duplicate, new QueryKey(new QueryBuilder { All = new[] { position, velocity, velocity } }));
+            Assert.Equal(key, duplicate);
+            Assert.Equal(duplicate, new QueryKey(new QueryBuilder { All = new[] { position, velocity, velocity } }));
+        }
+
+        [Fact]
+        public void CachedQuery_UsesItsCapturedRulesOnFirstScanAndRefresh()
+        {
+            using var world = new World("CapturedQueryRules");
+            var em = world.EntityManager;
+            var types = new ComponentType[] { typeof(Position) };
+            var query = em.GetOrCreateEntityQuery(new QueryBuilder { All = types });
+            types[0] = typeof(Velocity);
+            em.NewEntity(typeof(Position));
+            Assert.Equal(1, query.CalculateEntityCount());
+
+            em.NewEntity(typeof(Position), typeof(Health));
+            em.NewEntity(typeof(Velocity));
+            query.Refresh();
+            Assert.Equal(2, query.CalculateEntityCount());
         }
 
         [Fact]

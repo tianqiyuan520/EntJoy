@@ -31,6 +31,8 @@ namespace EntJoy.ECS
             }
 
             byte* relationBaseBytes = (byte*)relationshipBase + wordStart * type.Size;
+            // 四路比较的前提：单槽关系且槽宽恰为 RelationSlot（槽连续排列、可整段读），
+            // 且未被子句收窄（candidates == validMask，保证扫全字与扫候选位等价）。
             if (Math.Max(1, type.MultiRelationMaxSlots) == 1 && type.Size == sizeof(RelationSlot)
                 && Avx2.IsSupported && candidates == validMask)
             {
@@ -42,16 +44,13 @@ namespace EntJoy.ECS
                 {
                     var values = Unsafe.ReadUnaligned<Vector256<long>>(
                         ref Unsafe.AsRef<byte>(relationBaseBytes + bit * sizeof(RelationSlot)));
-                    uint byteMask = (uint)Avx2.MoveMask(Avx2.CompareEqual(values, targets).AsByte());
-                    uint laneMask = (byteMask & 1)
-                        | ((byteMask >> 7) & 2)
-                        | ((byteMask >> 14) & 4)
-                        | ((byteMask >> 21) & 8);
+                    // 每 lane 一位：CompareEqual 命中时整 lane 全 1，取符号位即得 4 位掩码。
+                    uint laneMask = Vector256.ExtractMostSignificantBits(Avx2.CompareEqual(values, targets)) & 0xF;
                     matches |= (ulong)laneMask << bit;
                 }
                 for (; bit < validBits; bit++)
                 {
-                    if (((RelationSlot*)(relationBaseBytes + bit * sizeof(RelationSlot)))->Matches(target))
+                    if (Unsafe.ReadUnaligned<RelationSlot>(relationBaseBytes + bit * sizeof(RelationSlot)).Matches(target))
                         matches |= 1UL << bit;
                 }
                 return matches;
@@ -66,7 +65,7 @@ namespace EntJoy.ECS
                 bool found = false;
                 for (int slot = 0; slot < slotCount; slot++)
                 {
-                    if (!slots[slot].Matches(target)) continue;
+                    if (!Unsafe.ReadUnaligned<RelationSlot>(slots + slot).Matches(target)) continue;
                     found = true;
                     break;
                 }

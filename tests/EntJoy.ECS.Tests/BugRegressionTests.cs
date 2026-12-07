@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using EntJoy.ECS;
+using EntJoy.ECS.JobSystem;
 using Xunit;
 
 namespace EntJoy.ECS.Tests
@@ -37,6 +38,39 @@ namespace EntJoy.ECS.Tests
 
     public class BugRegressionTests
     {
+        private struct EmitChunkEvent : IJobChunk
+        {
+            public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask)
+                => SystemAPI.SendEvent(37);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ChunkJobEvents_UseTheExplicitWorld(bool runImmediately)
+        {
+            TestBackend.EnsureInitialized();
+            var previous = World.DefaultWorld;
+            using var other = new World("OtherWorld");
+            using var target = new World("JobWorld");
+            World.DefaultWorld = other;
+            try
+            {
+                target.EntityManager.NewEntity(typeof(Position));
+                var job = new EmitChunkEvent();
+                var query = new QueryBuilder().WithAll<Position>();
+                if (runImmediately) job.Run(query, world: target);
+                else job.Schedule(query, world: target).Complete();
+
+                target.NextFrameEvents();
+                other.NextFrameEvents();
+                Assert.Equal(new[] { 37 }, target.GetEventStream<int>().ReadBuffer().ToArray());
+                Assert.Equal(0, other.GetEventStream<int>().ReadCount);
+                Assert.Same(other, World.DefaultWorld);
+            }
+            finally { World.DefaultWorld = previous; }
+        }
+
         // #11：SendEvent 后 RunWhen 系统应被触发（一帧事件延迟，DOTS 事件语义）
         [Fact]
         public void RunWhen_SystemRunsAfterEventSent()
@@ -76,6 +110,53 @@ namespace EntJoy.ECS.Tests
             Assert.Equal(100, stream.OverflowCount);
 
             world.Dispose();
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(2)]
+        public unsafe void EventStream_DisposedWithWorldRejectsFurtherAccess(int capacity)
+        {
+            using var standalone = new EventStream<int>(capacity);
+            using var world = new World("DisposedEvents");
+            var owned = world.GetEventStream<int>();
+            Assert.True(owned.SendEvent(10));
+            world.NextFrameEvents();
+            Assert.Equal(10, owned.ReadBuffer()[0]);
+            standalone.Dispose();
+            world.Dispose();
+            foreach (var stream in new[] { standalone, owned })
+            {
+                Assert.Throws<ObjectDisposedException>(() => stream.SendEvent(11));
+                Assert.Throws<ObjectDisposedException>(() => { _ = stream.ReadBuffer(); });
+                Assert.Throws<ObjectDisposedException>(stream.NextFrame);
+                Assert.Throws<ObjectDisposedException>(() => stream.DrainFromBuffer(null, 0, sizeof(int)));
+                Assert.Equal(0, stream.ReadCount);
+            }
+        }
+
+        [Fact]
+        public unsafe void NativeEventDrain_DiscardsWritesToAClosedStream()
+        {
+            using var world = new World("ClosedNativeEventStream");
+            world.RegisterEvent<int>();
+            world.GetEventStream<int>().Dispose();
+            int evt = 37;
+
+            Assert.Equal(0, world.GetEventStream(typeof(int)).DrainFromBuffer(&evt, 1, sizeof(int)));
+        }
+
+        [Fact]
+        public unsafe void NativeEventDrain_ReportsDropsFromBothBuffers()
+        {
+            using var stream = new EventStream<int>(1);
+            int[] values = { 37, 42 };
+            fixed (int* data = values)
+                Assert.Equal(1, ((IEventStream)stream).DrainFromBuffer(data, values.Length, sizeof(int), droppedBeforeDrain: 2));
+
+            Assert.Equal(3, stream.OverflowCount);
+            stream.NextFrame();
+            Assert.Equal(37, stream.ReadBuffer()[0]);
         }
 
         // #4：ECB 多线程并发写不丢失

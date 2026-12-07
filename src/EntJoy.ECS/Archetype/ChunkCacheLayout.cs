@@ -9,6 +9,8 @@ namespace EntJoy.ECS
     {
         internal const int DefaultLineSize = 64;
         internal const int DefaultConflictPeriod = 4096;
+        // ConflictPeriod 是列起始的错开周期（避免各列起始落在同一 cache set）；探测失败时回退到
+        // DefaultConflictPeriod。
         // slab 按 64 KiB 对齐，支持的缓存行必须落在 16..65536 且为 2 的幂。
         private const int MinLineSize = 16;
         private const int MaxLineSize = 65536;

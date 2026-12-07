@@ -15,8 +15,6 @@ namespace EntJoy.ECS.Tests
         {
             var arr = new NativeArray<int>(8);
             arr.Dispose();
-            // 正常 Dispose 将句柄 index 置 -1，命中"Invalid handle index"分支（InvalidOperationException）；
-            // MarkReleased/TempAllocator 清理路径（state=Released 且 index 有效）才走 ObjectDisposedException。
             Assert.Throws<InvalidOperationException>(() => { var _ = arr[0]; });
         }
 

@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System.Collections.Generic;
 using System.Linq;
+using NativeTranspiler.Analyzer.Common;
 
 namespace NativeTranspiler.Analyzer
 {
@@ -469,6 +470,9 @@ namespace NativeTranspiler.Analyzer
                 case PrefixUnaryExpressionSyntax prefix:
                     return ClassifyExpressionInternal(prefix.Operand);
 
+                case PostfixUnaryExpressionSyntax postfix:
+                    return ClassifyExpressionInternal(postfix.Operand);
+
                 case ParenthesizedExpressionSyntax paren:
                     return ClassifyExpressionInternal(paren.Expression);
 
@@ -584,9 +588,8 @@ private VarKind ClassifyMemberAccess(MemberAccessExpressionSyntax memberAccess)
         private VarKind ClassifyInvocation(InvocationExpressionSyntax invocation)
         {
             var symbol = SymbolHelper.GetBoundSymbol(_semanticModel, invocation) as IMethodSymbol;
-            bool isMathCall = symbol?.ContainingType?.ToDisplayString() is "EntJoy.Mathematics.math" or "System.MathF";
-            if (!isMathCall && !(invocation.Expression is MemberAccessExpressionSyntax member
-                && IsKnownMathFunction(member.Name.Identifier.Text)))
+            if (symbol == null || (symbol.ContainingType.ToDisplayString() != "EntJoy.Mathematics.math"
+                && !SystemMathCall.IsMapped(symbol)))
                 return VarKind.Uniform;
 
             VarKind kind = VarKind.Uniform;
@@ -594,33 +597,6 @@ private VarKind ClassifyMemberAccess(MemberAccessExpressionSyntax memberAccess)
                 kind = Max(kind, ClassifyExpressionInternal(argument.Expression));
             return kind;
         }
-
-        private static bool IsKnownMathFunction(string name)
-        {
-            switch (name)
-            {
-                case "Sin": case "Cos": case "Tan":
-                case "Asin": case "Acos": case "Atan":
-                case "Sinh": case "Cosh": case "Tanh":
-                case "Exp": case "Log": case "Log10":
-                case "Sqrt": case "Abs":
-                case "Min": case "Max":
-                case "Ceiling": case "Floor": case "Round": case "Truncate":
-                case "Atan2": case "Pow":
-                case "sin": case "cos": case "tan":
-                case "asin": case "acos": case "atan":
-                case "sinh": case "cosh": case "tanh":
-                case "exp": case "log": case "log10":
-                case "sqrt": case "abs":
-                case "min": case "max":
-                case "ceil": case "floor": case "round": case "trunc":
-                case "atan2": case "pow":
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
 
         private static string? GetLHSVariableName(ExpressionSyntax expr)
         {

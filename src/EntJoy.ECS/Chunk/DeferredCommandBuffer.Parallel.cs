@@ -11,11 +11,15 @@ namespace EntJoy.ECS
         /// <summary>
         /// 预分配 <paramref name="count"/> 个并行 writer（幂等）。必须在任何 <see cref="CreateParallelWriter"/>
         /// 之前、且在任何 job 开始记录之前由主线程调用。
+        /// 一旦发放过 writer，writer 表就冻结：已发放的值里存的是表内地址，扩容会让它们悬垂。
         /// </summary>
         public void EnsureParallelWriters(int count)
         {
             if (count <= 0 || count <= _writerCount) return;
             if (_playingBack) throw new InvalidOperationException("Cannot move ParallelWriter storage during playback.");
+            if (_writersHandedOut)
+                throw new InvalidOperationException(
+                    "并行 writer 表已发放，不能再扩容；请在创建 writer 之前一次性给足容量，或换一个新的 DeferredCommandBuffer。");
             int old = _writerCount;
             var next = (EcbWriterState*)Marshal.AllocHGlobal(CheckedSize((long)count * sizeof(EcbWriterState)));
             if (_writers != null)
@@ -34,7 +38,12 @@ namespace EntJoy.ECS
             if (_writers == null || index < 0 || index >= _writerCount)
                 throw new ArgumentOutOfRangeException(nameof(index),
                     $"并行 writer 索引 {index} 超出范围（已分配 {_writerCount} 个；先调用 EnsureParallelWriters）。");
-            return new ParallelWriter { State = _writers + index };
+            _writersHandedOut = true;
+            return new ParallelWriter
+            {
+                State = _writers + index,
+                LifetimeToken = ParallelWriterLifetime.Register(_writers + index),
+            };
         }
 
         /// <summary>
@@ -65,7 +74,12 @@ namespace EntJoy.ECS
             st.DestroyCapacity = destroyCapacity;
             st.DestroyCount = 0;
             st.Shared = 1;
-            return new ParallelWriter { State = _writers + index };
+            _writersHandedOut = true;
+            return new ParallelWriter
+            {
+                State = _writers + index,
+                LifetimeToken = ParallelWriterLifetime.Register(_writers + index),
+            };
         }
 
         /// <summary>回放并消费当前 writer 批次。关系命令按 sortKey 排序，普通命令的 key 为 0。
@@ -86,7 +100,7 @@ namespace EntJoy.ECS
             int runStart = 0, runCount = 0, pendingCommands = 0;
             while (offset + sizeof(int) <= st.Offset)
             {
-                int opCode = *(int*)(st.Staging + offset);
+                int opCode = Unsafe.ReadUnaligned<int>(st.Staging + offset);
                 offset += sizeof(int);
 
                 if (opCode == OP_DESTROY_RANGE)
@@ -109,9 +123,9 @@ namespace EntJoy.ECS
         private static void AbsorbDestroyRange(in EcbWriterState st, ref int offset, ref int runStart, ref int runCount,
             ref int pendingCommands, EntityManager entityManager, ref int completed)
         {
-            int startIndex = *(int*)(st.Staging + offset);
+            int startIndex = Unsafe.ReadUnaligned<int>(st.Staging + offset);
             offset += sizeof(int);
-            int count = *(int*)(st.Staging + offset);
+            int count = Unsafe.ReadUnaligned<int>(st.Staging + offset);
             offset += sizeof(int);
             if (count <= 0)
             {
@@ -131,20 +145,16 @@ namespace EntJoy.ECS
             pendingCommands++;
         }
 
-        // 关系列必须走关系 API；普通列直接写目标指针。
+        // 关系列必须走关系 API；普通列与排序回放共用同一写入出口（含变更位置位）。
         private static void ReplaySetComponentSingle(EntityManager entityManager, in EcbWriterState st, ref int offset, ref int completed)
         {
-            Entity entity = *(Entity*)(st.Staging + offset);
+            Entity entity = Unsafe.ReadUnaligned<Entity>(st.Staging + offset);
             offset += sizeof(Entity);
-            int typeId = *(int*)(st.Staging + offset);
+            int typeId = Unsafe.ReadUnaligned<int>(st.Staging + offset);
             offset += sizeof(int);
-            int elemSize = *(int*)(st.Staging + offset);
+            int elemSize = Unsafe.ReadUnaligned<int>(st.Staging + offset);
             offset += sizeof(int);
-            byte* payload = st.Staging + offset;
-            if (new ComponentType(typeId).IsRelation)
-                entityManager.WriteComponentRange(typeId, elemSize, &entity, payload, 1);
-            else if (entityManager.TryGetComponentPointer(entity, typeId, elemSize, out void* dst))
-                Buffer.MemoryCopy(payload, dst, elemSize, elemSize);
+            WriteComponentCommand(entityManager, entity, typeId, elemSize, st.Staging + offset);
             offset += elemSize;
             completed++;
         }
@@ -163,6 +173,8 @@ namespace EntJoy.ECS
         private void DisposeParallelWriters()
         {
             if (_writers == null) return;
+            for (int i = 0; i < _writerCount; i++)
+                ParallelWriterLifetime.Dispose(_writers + i);
             for (int i = 0; i < _writerCount; i++)
             {
                 ref var st = ref _writers[i];

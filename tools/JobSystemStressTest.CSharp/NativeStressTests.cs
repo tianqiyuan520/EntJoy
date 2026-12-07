@@ -67,10 +67,10 @@ static class NativeStressTests
     }
     static void Require(bool c, string m) { if (!c) throw new Exception($"[FAIL] {m}"); }
 
-    public static void RunAll(int timeoutSec, bool longMode, int workers, bool contractsOnly)
+    public static void RunAll(int timeoutSec, bool longMode, int workers, bool contractsOnly, bool mainThreadAssist = true)
     {
         _timeoutSec = timeoutSec;
-        JobScheduler.Initialize(workers);
+        JobScheduler.Initialize(new JobConfig { Workers = workers, MainThreadAssist = mainThreadAssist });
         Require(JobScheduler.IsNative, "Native stress tests must not fall back to Managed");
         if (workers > 0) Require(NativeJobScheduler.JobWorkerCount == workers, "Native worker count differs from the requested configuration");
         if (!contractsOnly) RunWithTimeout("N1. MassiveScheduleComplete (50K)", Test_MassiveScheduleComplete);
@@ -190,8 +190,10 @@ static class NativeStressTests
             var jb = new NativeIncJob { Counter = c }; var b = NativeJobScheduler.Schedule(ref jb, a);
             var jc = new NativeIncJob { Counter = c }; var cc = NativeJobScheduler.Schedule(ref jc, a);
             var jd = new NativeIncJob { Counter = c };
-            var d = NativeJobScheduler.Schedule(ref jd, NativeJobScheduler.CombineDependencies(new[] { b, cc }));
+            var combined = NativeJobScheduler.CombineDependencies(new[] { b, cc });
+            var d = NativeJobScheduler.Schedule(ref jd, combined);
             NativeJobScheduler.Complete(ref d);
+            NativeJobScheduler.Release(combined);
             NativeJobScheduler.Release(d); NativeJobScheduler.Release(b);
             NativeJobScheduler.Release(cc); NativeJobScheduler.Release(a);
             Require(c[0] == 4, $"N7: {c[0]}");
@@ -208,13 +210,13 @@ static class NativeStressTests
             for (int d = 0; d < 8; d++)
             {
                 var curr = new NativeJobHandle[8];
+                var dep = NativeJobScheduler.CombineDependencies(prev);
                 for (int w = 0; w < 8; w++)
                 {
-                    var dep = NativeJobScheduler.CombineDependencies(prev);
                     var j = new NativeIncJob { Counter = c };
                     curr[w] = NativeJobScheduler.Schedule(ref j, dep);
-                    NativeJobScheduler.Release(dep);
                 }
+                NativeJobScheduler.Release(dep);
                 foreach (var h in prev) NativeJobScheduler.Release(h);
                 prev = curr;
             }

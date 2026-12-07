@@ -56,12 +56,15 @@ namespace EntJoy.ECS
         private int _destroyCountFieldOffset;
 
         /// <summary>关闭当前 destroy 连续段（任何非 destroy 命令都要调用）。</summary>
+        // 关闭当前 destroy 连续段：任何非 destroy 命令都必须经此关闭（并行 writer 用 EcbWriterState 上的同名扩展）。
         private void CloseDestroyRun() => _destroyRunOpen = false;
 
         // 普通 writer 独占缓冲；共享 writer 统一预留空间后独立写入。
         // 状态类型 EcbWriterState / 句柄类型 ParallelWriter 定义在 DeferredCommandBuffer.ParallelWriter.cs
         private EcbWriterState* _writers;
         private int _writerCount;
+        // writer 值里存的是表内地址：发放之后表不能再搬家，否则已发放的 writer 悬垂。
+        private bool _writersHandedOut;
 
         /// <summary>已分配的并行 writer 数量（见 <see cref="EnsureParallelWriters"/>）。</summary>
         public int ParallelWriterCount => _writerCount;
@@ -70,21 +73,27 @@ namespace EntJoy.ECS
         private unsafe void EnsureDestroyCapacity(int needed)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (needed <= _destroyEntityCapacity) return;
-            int newCapacity = _destroyEntityCapacity > 0 ? _destroyEntityCapacity : 4096;
+            GrowEntityTable(ref _destroyEntities, ref _destroyEntityCapacity, _destroyEntityCount, needed, 4096);
+        }
+
+        // 非托管 Entity 表的倍增扩容：初值由调用方给，其余步骤（溢出检查、拷贝、释放旧块）共用。
+        internal static unsafe void GrowEntityTable(ref Entity* ptr, ref int capacity, int count, int needed, int initialCapacity)
+        {
+            if (needed <= capacity) return;
+            int newCapacity = capacity > 0 ? capacity : initialCapacity;
             while (newCapacity < needed)
             {
                 if (newCapacity > int.MaxValue / 2) throw new OverflowException("ECB entity capacity exceeds Int32.MaxValue.");
                 newCapacity *= 2;
             }
             var next = (Entity*)Marshal.AllocHGlobal(CheckedSize((long)newCapacity * sizeof(Entity)));
-            if (_destroyEntities != null)
+            if (ptr != null)
             {
-                Buffer.MemoryCopy(_destroyEntities, next, (long)newCapacity * sizeof(Entity), (long)_destroyEntityCount * sizeof(Entity));
-                Marshal.FreeHGlobal((IntPtr)_destroyEntities);
+                Buffer.MemoryCopy(ptr, next, (long)newCapacity * sizeof(Entity), (long)count * sizeof(Entity));
+                Marshal.FreeHGlobal((IntPtr)ptr);
             }
-            _destroyEntities = next;
-            _destroyEntityCapacity = newCapacity;
+            ptr = next;
+            capacity = newCapacity;
         }
 
         public int CommandCount { get; private set; }
@@ -175,6 +184,30 @@ namespace EntJoy.ECS
             }
         }
 
+        // 作废当前批次：摘下缓冲直接丢弃，不回放。
+        // 作用域回放被拒（例如仍在遍历中）时必须走这里，否则命令会留到下一个作用域跨帧重放。
+        internal unsafe void DiscardPending()
+        {
+            lock (_sync)
+            {
+                if (_disposed) return;
+                // 回放途中作废是无意义的：命令已摘下（DetachBatch），这里能做的只有等回放结束。
+                // 静默返回会让调用方以为"已作废"，实际命令已生效或仍在队列里。
+                if (_playingBack)
+                    throw new InvalidOperationException("Cannot discard ECB commands while playback is in progress.");
+                PlaybackBatch batch = DetachBatch();
+                _batchStarts.Clear();
+                _batchCounts.Clear();
+                _createdEntityCount = 0;
+                if (batch.Staging != null) Marshal.FreeHGlobal((IntPtr)batch.Staging);
+                if (batch.Destroys != null) Marshal.FreeHGlobal((IntPtr)batch.Destroys);
+                // 丢弃也要把 type-set 列表还回备用池：DetachBatch 已把它摘走，
+                // 不还回来下次记录会拿到 null 列表直接 NRE。
+                batch.TypeSets.Clear();
+                _spareTypeSets = batch.TypeSets;
+            }
+        }
+
         // 本批要回放的原始字节与随附数据；取走时缓冲从实例上摘下，避免回放期间被复用。
         private readonly struct PlaybackBatch
         {
@@ -204,13 +237,13 @@ namespace EntJoy.ECS
             var batch = new PlaybackBatch(_staging, _stagingOffset, _stagingCapacity,
                 _destroyEntities, _destroyEntityCapacity, _typeSets, CommandCount);
 
-            _typeSets = _spareTypeSets;
+            _typeSets = _spareTypeSets ?? new List<ComponentType[]>();
             _spareTypeSets = null;
             _staging = null;
             _stagingOffset = _stagingCapacity = 0;
             _destroyEntities = null;
             _destroyEntityCount = _destroyEntityCapacity = 0;
-            _destroyRunOpen = false;
+            CloseDestroyRun();
             _recordedBatchCount = 0;
             CommandCount = 0;
             return batch;
@@ -249,8 +282,20 @@ namespace EntJoy.ECS
             {
                 while (offset < batch.Length)
                 {
-                    int opCode = *(int*)(staging + offset);
+                    int opCode = Unsafe.ReadUnaligned<int>(staging + offset);
                     offset += sizeof(int);
+                    // 连续的同类 AddComponent 合并成一次批量搬移：一次结构作用域、一次元数据解析。
+                    // 这一条命令覆盖了整段同类命令，`completed` 要按段内命令数推进，异常里的下标才对。
+                    if (opCode == OP_ADD_COMPONENT)
+                    {
+                        offset = ReplayAddComponentRun(entityManager, staging, offset, batch.Length, ref completed);
+                        continue;
+                    }
+                    if (opCode == OP_REMOVE_COMPONENT)
+                    {
+                        offset = ReplayRemoveComponentRun(entityManager, staging, offset, batch.Length, ref completed);
+                        continue;
+                    }
                     offset = opCode switch
                     {
                         OP_SET_RELATIONSHIP_TARGET or OP_REMOVE_RELATIONSHIP or OP_ADD_MULTI_RELATIONSHIP
@@ -259,8 +304,6 @@ namespace EntJoy.ECS
                         OP_CREATE_ENTITIES_RANGE => ReplayCreateEntities(entityManager, batch, staging, offset),
                         OP_SET_COMPONENT_RANGE => ReplaySetComponentRange(entityManager, batch, staging, offset),
                         OP_DESTROY_RANGE => ReplayDestroyRange(entityManager, batch, staging, offset),
-                        OP_ADD_COMPONENT => ReplayAddComponent(entityManager, staging, offset),
-                        OP_REMOVE_COMPONENT => ReplayRemoveComponent(entityManager, staging, offset),
                         _ => throw new InvalidOperationException("Invalid ECB command opcode.")
                     };
                     completed++;
@@ -273,6 +316,109 @@ namespace EntJoy.ECS
         }
 
         // 各分支都接收 opcode 之后的偏移，返回下一条命令的偏移。
+        // 连续同类 RemoveComponent 合并成一次批量搬移；只有一条时走原路径。
+        // completed 逐条推进：批量中途失败时，异常里的 CommandIndex 仍然是失败的那一条。
+        private static unsafe int ReplayRemoveComponentRun(EntityManager entityManager, byte* staging, int offset, int limit,
+            ref int completed)
+        {
+            int commandSize = sizeof(int) + sizeof(Entity) + sizeof(int);
+            int firstOpcode = offset - sizeof(int);
+            int typeId = Unsafe.ReadUnaligned<int>(staging + offset + sizeof(Entity));
+            offset += sizeof(Entity) + sizeof(int);
+
+            int count = 1;
+            int scan = offset;
+            while (scan + commandSize <= limit && Unsafe.ReadUnaligned<int>(staging + scan) == OP_REMOVE_COMPONENT
+                && Unsafe.ReadUnaligned<int>(staging + scan + sizeof(int) + sizeof(Entity)) == typeId)
+            {
+                count++;
+                scan += commandSize;
+            }
+
+            if (count == 1)
+            {
+                entityManager.RemoveComponentRaw(Unsafe.ReadUnaligned<Entity>(staging + firstOpcode + sizeof(int)),
+                    ComponentTypeManager.GetComponentType(typeId));
+                completed++;
+                return offset;
+            }
+
+            var entities = System.Buffers.ArrayPool<Entity>.Shared.Rent(count);
+            try
+            {
+                int command = firstOpcode;
+                for (int i = 0; i < count; i++)
+                {
+                    entities[i] = Unsafe.ReadUnaligned<Entity>(staging + command + sizeof(int));
+                    command += commandSize;
+                }
+                fixed (Entity* entityPtr = entities)
+                    entityManager.RemoveComponentRawBatch(entityPtr, typeId, count, ref completed);
+                return scan;
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<Entity>.Shared.Return(entities);
+            }
+        }
+
+        // 连续同类 AddComponent 合并成一次批量搬移；只有一条时走原路径。
+        private static unsafe int ReplayAddComponentRun(EntityManager entityManager, byte* staging, int offset, int limit,
+            ref int completed)
+        {
+            int firstBody = offset;
+            Entity entity = Unsafe.ReadUnaligned<Entity>(staging + offset);
+            offset += sizeof(Entity);
+            int typeId = Unsafe.ReadUnaligned<int>(staging + offset);
+            offset += sizeof(int);
+            int compSize = Unsafe.ReadUnaligned<int>(staging + offset);
+            offset += sizeof(int);
+            int firstValue = offset;
+            offset += compSize;
+
+            int commandSize = sizeof(int) + sizeof(Entity) + sizeof(int) * 2 + compSize;
+            int command = firstBody - sizeof(int);
+            int scan = offset;
+            int count = 1;
+            while (scan + commandSize <= limit && Unsafe.ReadUnaligned<int>(staging + scan) == OP_ADD_COMPONENT
+                && Unsafe.ReadUnaligned<int>(staging + scan + sizeof(int) + sizeof(Entity)) == typeId
+                && Unsafe.ReadUnaligned<int>(staging + scan + sizeof(int) + sizeof(Entity) + sizeof(int)) == compSize)
+            {
+                count++;
+                scan += commandSize;
+            }
+
+            if (count == 1)
+            {
+                entityManager.AddComponentRaw(entity, typeId, staging + firstValue, compSize);
+                completed++;
+                return offset;
+            }
+
+            var entities = System.Buffers.ArrayPool<Entity>.Shared.Rent(count);
+            var values = System.Buffers.ArrayPool<byte>.Shared.Rent(count * compSize);
+            try
+            {
+                int cursor = command;
+                for (int i = 0; i < count; i++)
+                {
+                    entities[i] = Unsafe.ReadUnaligned<Entity>(staging + cursor + sizeof(int));
+                    int valueOffset = cursor + sizeof(int) + sizeof(Entity) + sizeof(int) * 2;
+                    new ReadOnlySpan<byte>(staging + valueOffset, compSize).CopyTo(values.AsSpan(i * compSize, compSize));
+                    cursor += commandSize;
+                }
+                fixed (Entity* entityPtr = entities)
+                fixed (byte* valuePtr = values)
+                    entityManager.AddComponentRawBatch(entityPtr, valuePtr, typeId, count, compSize, ref completed);
+                return scan;
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<Entity>.Shared.Return(entities);
+                System.Buffers.ArrayPool<byte>.Shared.Return(values);
+            }
+        }
+
         private static unsafe int ReplayRelationshipCommand(EntityManager entityManager, byte* staging, int offset)
         {
             ReplayRelationship(entityManager, staging + offset - sizeof(int));
@@ -281,9 +427,9 @@ namespace EntJoy.ECS
 
         private unsafe int ReplayCreateEntities(EntityManager entityManager, in PlaybackBatch batch, byte* staging, int offset)
         {
-            int typeSetIndex = *(int*)(staging + offset);
+            int typeSetIndex = Unsafe.ReadUnaligned<int>(staging + offset);
             offset += sizeof(int);
-            int count = *(int*)(staging + offset);
+            int count = Unsafe.ReadUnaligned<int>(staging + offset);
             offset += sizeof(int);
             offset += sizeof(int);   // batchId：批次下标由推入顺序决定，此处不用
             EnsureCreatedEntityCapacity(checked(_createdEntityCount + count));
@@ -297,13 +443,13 @@ namespace EntJoy.ECS
 
         private unsafe int ReplaySetComponentRange(EntityManager entityManager, in PlaybackBatch batch, byte* staging, int offset)
         {
-            int batchId = *(int*)(staging + offset);
+            int batchId = Unsafe.ReadUnaligned<int>(staging + offset);
             offset += sizeof(int);
-            int typeId = *(int*)(staging + offset);
+            int typeId = Unsafe.ReadUnaligned<int>(staging + offset);
             offset += sizeof(int);
-            int elemSize = *(int*)(staging + offset);
+            int elemSize = Unsafe.ReadUnaligned<int>(staging + offset);
             offset += sizeof(int);
-            int elemCount = *(int*)(staging + offset);
+            int elemCount = Unsafe.ReadUnaligned<int>(staging + offset);
             offset += sizeof(int);
             byte* payload = staging + offset;
             if (elemSize > 0 && elemCount > 0
@@ -320,35 +466,12 @@ namespace EntJoy.ECS
 
         private static unsafe int ReplayDestroyRange(EntityManager entityManager, in PlaybackBatch batch, byte* staging, int offset)
         {
-            int startIndex = *(int*)(staging + offset);
+            int startIndex = Unsafe.ReadUnaligned<int>(staging + offset);
             offset += sizeof(int);
-            int count = *(int*)(staging + offset);
+            int count = Unsafe.ReadUnaligned<int>(staging + offset);
             offset += sizeof(int);
             if (count > 0)
                 entityManager.DestroyEntities(batch.Destroys + startIndex, count);
-            return offset;
-        }
-
-        // 按原始字节直接落列：不装箱、不解析 Type。
-        private static unsafe int ReplayAddComponent(EntityManager entityManager, byte* staging, int offset)
-        {
-            var entity = *(Entity*)(staging + offset);
-            offset += sizeof(Entity);
-            int typeId = *(int*)(staging + offset);
-            offset += sizeof(int);
-            int compSize = *(int*)(staging + offset);
-            offset += sizeof(int);
-            entityManager.AddComponentRaw(entity, typeId, staging + offset, compSize);
-            return offset + compSize;
-        }
-
-        private static unsafe int ReplayRemoveComponent(EntityManager entityManager, byte* staging, int offset)
-        {
-            var entity = *(Entity*)(staging + offset);
-            offset += sizeof(Entity);
-            int typeId = *(int*)(staging + offset);
-            offset += sizeof(int);
-            entityManager.RemoveComponentRaw(entity, ComponentTypeManager.GetComponentType(typeId));
             return offset;
         }
 

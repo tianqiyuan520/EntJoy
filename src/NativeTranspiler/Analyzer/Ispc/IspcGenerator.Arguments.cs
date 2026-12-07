@@ -30,42 +30,44 @@ namespace NativeTranspiler.Analyzer.Common
             if (includeStartCount)
                 pars.Append("uniform int __startIndex, uniform int __count");
 
-            foreach (var (type, name) in fields)
-            {
-                if (pars.Length > 0) pars.Append(",\n    ");
-                if (NativeTranspiler.IsEntJoyNativeContainerType(type))
-                {
-                    if (NativeTranspiler.IsEntJoyContainerNamed(type, Config.NativeList))
-                    {
-                        var elemType = NativeTranspiler.GetContainerElementType(type);
-                        var ispcElem = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(elemType));
-                        pars.Append($"uniform UnsafeList_Context_{ispcElem}* uniform {name}");
-                    }
-                    else
-                    {
-                        var elemType = NativeTranspiler.GetContainerElementType(type);
-                        var ispcElem = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(elemType));
-                        string qualifier = NativeTranspiler.IsReadOnlyNativeArray(type) ? "const " : "";
-                        pars.Append($"uniform {qualifier}{ispcElem} {name}_ptr[], uniform int {name}_length");
-                    }
-                }
-                else if (type is IPointerTypeSymbol ptrType)
-                {
-                    var baseCpp = NativeTranspiler.MapCSharpTypeToCpp(ptrType.PointedAtType);
-                    pars.Append($"{IspcTypeMapper.PointerTo(baseCpp, true)} {name}_ptr");
-                }
-                else
-                {
-                    var cppType = NativeTranspiler.MapCSharpTypeToCpp(type);
-                    pars.Append($"uniform {IspcTypeMapper.FromCpp(cppType)} * uniform {name}_ptr");
-                }
-            }
+            AppendIspcFieldParameters(pars, fields, ",\n    ");
             if (resultType != null)
             {
                 if (pars.Length > 0) pars.Append(",\n    ");
                 pars.Append($"uniform {resultType} * uniform __result_ptr");
             }
             return pars.ToString();
+        }
+
+        private static void AppendIspcFieldParameters(StringBuilder parameters,
+            IEnumerable<(ITypeSymbol type, string name)> fields, string separator)
+        {
+            foreach (var (type, name) in fields)
+            {
+                if (parameters.Length > 0) parameters.Append(separator);
+                if (NativeTranspiler.IsEntJoyNativeContainerType(type))
+                {
+                    if (NativeTranspiler.IsEntJoyContainerNamed(type, Config.NativeList))
+                        parameters.Append($"uniform __EntJoyListView* uniform {name}");
+                    else
+                    {
+                        var element = NativeTranspiler.GetContainerElementType(type);
+                        var ispcElement = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(element));
+                        string qualifier = NativeTranspiler.IsReadOnlyNativeArray(type) ? "const " : "";
+                        parameters.Append($"uniform {qualifier}{ispcElement} {name}_ptr[], uniform int {name}_length");
+                    }
+                }
+                else if (type is IPointerTypeSymbol pointer)
+                {
+                    var element = NativeTranspiler.MapCSharpTypeToCpp(pointer.PointedAtType);
+                    parameters.Append($"{IspcTypeMapper.PointerTo(element, uniformAddress: true)} {name}_ptr");
+                }
+                else
+                {
+                    var cppType = NativeTranspiler.MapCSharpTypeToCpp(type);
+                    parameters.Append($"uniform {IspcTypeMapper.FromCpp(cppType)} * uniform {name}_ptr");
+                }
+            }
         }
 
         private static string BuildIspcCallArgs(IEnumerable<(ITypeSymbol type, string name)> fields, bool includeStartCount)
@@ -185,72 +187,17 @@ namespace NativeTranspiler.Analyzer.Common
             return args.ToString();
         }
 
-        // 共享 C++ Resize 回调生成
-
-        private static void GenerateResizeCallbacks(StringBuilder sb,
-            IEnumerable<(ITypeSymbol type, string name)> fields)
-        {
-            var types = fields
-                .Where(f => NativeTranspiler.IsEntJoyContainerNamed(f.type, Config.NativeList))
-                .Select(f => ((INamedTypeSymbol)f.type).TypeArguments[0])
-                .Distinct(new TypeSymbolComparer());
-
-            foreach (var elemType in types)
-            {
-                var cppElem = NativeTranspiler.MapCSharpTypeToCpp(elemType);
-                var ispcElem = IspcTypeMapper.FromCpp(cppElem);
-                sb.AppendLine($"static void UnsafeList_Resize_{ispcElem}_callback(void** data, int* length, int* capacity, int* allocator, int newSize, bool clear) {{");
-                sb.AppendLine($"    using Alloc = EntJoy::Collections::Allocator;");
-                sb.AppendLine($"    EntJoy::Collections::UnsafeList<{cppElem}> tmp;");
-                sb.AppendLine($"    tmp.Ptr = static_cast<{cppElem}*>(*data);");
-                sb.AppendLine($"    tmp.Length = *length;");
-                sb.AppendLine($"    tmp.Capacity = *capacity;");
-                sb.AppendLine($"    tmp.Allocator = static_cast<Alloc>(*allocator);");
-                sb.AppendLine($"    EntJoy::Collections::NativeArrayOptions opts = clear ? EntJoy::Collections::NativeArrayOptions::ClearMemory : EntJoy::Collections::NativeArrayOptions::UninitializedMemory;");
-                sb.AppendLine($"    tmp.Resize(newSize, opts);");
-                sb.AppendLine($"    *data = tmp.Ptr;");
-                sb.AppendLine($"    *length = tmp.Length;");
-                sb.AppendLine($"    *capacity = tmp.Capacity;");
-                sb.AppendLine($"    *allocator = static_cast<int>(tmp.Allocator);");
-                sb.AppendLine("}");
-            }
-        }
-
-        /// <summary>
-        /// 生成 C++ wrapper 中 NativeList 上下文的填充/更新代码。
-        /// </summary>
-        private static string GenerateContextFillCode(
-            IEnumerable<(ITypeSymbol type, string name)> fields,
-            bool isFill) // true = fill, false = update
+        private static string BuildCppListViews(IEnumerable<(ITypeSymbol type, string name)> fields)
         {
             var sb = new StringBuilder();
-            foreach (var (fieldType, name) in fields)
-            {
-                if (!NativeTranspiler.IsEntJoyNativeContainerType(fieldType) || fieldType.Name != Config.NativeList)
-                    continue;
-                var elemType = ((INamedTypeSymbol)fieldType).TypeArguments[0];
-                var cppElem = NativeTranspiler.MapCSharpTypeToCpp(elemType);
-                var ispcElem = IspcTypeMapper.FromCpp(cppElem);
-
-                if (isFill)
-                {
-                    sb.AppendLine($"    ispc::UnsafeList_Context_{ispcElem} {name}_ctx;");
-                    sb.AppendLine($"    {name}_ctx._data = {name}_listData->Ptr;");
-                    sb.AppendLine($"    {name}_ctx._length = {name}_listData->Length;");
-                    sb.AppendLine($"    {name}_ctx._capacity = {name}_listData->Capacity;");
-                    sb.AppendLine($"    {name}_ctx._allocator = static_cast<int>({name}_listData->Allocator);");
-                    sb.AppendLine($"    {name}_ctx.ResizeFunc = UnsafeList_Resize_{ispcElem}_callback;");
-                }
-                else
-                {
-                    sb.AppendLine($"    {name}_listData->Length = {name}_ctx._length;");
-                    sb.AppendLine($"    {name}_listData->Capacity = {name}_ctx._capacity;");
-                    sb.AppendLine($"    {name}_listData->Ptr = static_cast<{cppElem}*>({name}_ctx._data);");
-                    sb.AppendLine($"    {name}_listData->Allocator = static_cast<EntJoy::Collections::Allocator>({name}_ctx._allocator);");
-                }
-            }
+            foreach (var (type, name) in fields)
+                if (NativeTranspiler.IsEntJoyContainerNamed(type, Config.NativeList))
+                    AppendCppListView(sb, name, name + "_listData");
             return sb.ToString();
         }
+
+        private static void AppendCppListView(StringBuilder sb, string name, string listData) =>
+            sb.AppendLine($"    auto {name}_ctx = EntJoy::Collections::MakeIspcListView<ispc::__EntJoyListView>({listData});");
 
     }
 }

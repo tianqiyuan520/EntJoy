@@ -34,7 +34,7 @@ public struct SmokeJob : IJobParallelFor
             var result = GeneratorHarness.EmitFor(ParallelForJob);
             _out.WriteLine(result.DiagnosticSummary);
 
-            Assert.Contains("SharpNative_Job__global_namespace__SmokeJob_Execute_Batch", result.Cpp);
+            Assert.Contains("SharpNative_Job_g_SmokeJob_Execute_Batch", result.Cpp);
             Assert.Contains("Out_ptr[index] = Value;", result.Cpp);
             Assert.Contains("SmokeJob", result.Bindings);
             Assert.False(result.HasDiagnostic("NT026"), GeneratorHarness.Fail(result, "生成器崩溃（NT026）"));

@@ -8,59 +8,56 @@ namespace EntJoy.ECS
     /// </summary>
     public partial struct QueryBuilder
     {
-        public int LimitCount; //限制选择的数量
-        public ComponentType[] All;
-        public ComponentType[] Any;
-        public ComponentType[] None;
-        public ComponentType[] AllEnabled;   // 必须存在且启用的组件
+        private QueryRuleSet _rules;
+
+        public ComponentType[] All { get => _rules.All; set => _rules.All = value; }
+        public ComponentType[] Any { get => _rules.Any; set => _rules.Any = value; }
+        public ComponentType[] None { get => _rules.None; set => _rules.None = value; }
+        public ComponentType[] AllEnabled { get => _rules.AllEnabled; set => _rules.AllEnabled = value; }   // 必须存在且启用的组件
 
         // 变更追踪过滤
-        public ComponentType[] ChangedComponents;  // 需要检查变更的组件类型
-        public int MinChangedVersion;              // 最小版本号（用于帧级过滤）
+
+        /// <summary>chunk 内任一实体本帧被写过就匹配；变更位按实体记，不区分是哪个组件写的。</summary>
+        public bool RequiresChanged { get => _rules.RequiresChanged; set => _rules.RequiresChanged = value; }
+        /// <summary>按列过滤：列出的组件中任一列本帧被写过就匹配（与 <see cref="RequiresChanged"/> 取或）。</summary>
+        public ComponentType[] ChangedColumns { get => _rules.ChangedColumns; set => _rules.ChangedColumns = value; }
+
+        /// <summary>按世代过滤：只返回在 <see cref="ChangedSinceVersion"/> 或之后有变更的 chunk。</summary>
+        public bool HasChangedSince { get => _rules.HasChangedSince; set => _rules.HasChangedSince = value; }
+        public ulong ChangedSinceVersion { get => _rules.ChangedSinceVersion; set => _rules.ChangedSinceVersion = value; }
 
         // Shared Component 过滤
-        public ComponentType SharedFilterType;     // 要过滤的 shared 组件类型（default = 无过滤）
-        public object SharedFilterValue;           // 目标 shared 值（boxed）
-        public bool HasSharedFilter;
+        public ComponentType SharedFilterType { get => _rules.SharedFilterType; set => _rules.SharedFilterType = value; }     // 要过滤的 shared 组件类型（default = 无过滤）
+        public object SharedFilterValue { get => _rules.SharedFilterValue; set => _rules.SharedFilterValue = value; }           // 目标 shared 值（boxed）
+        public bool HasSharedFilter { get => _rules.HasSharedFilter; set => _rules.HasSharedFilter = value; }
+        public bool HasSharedFilterValue { get => _rules.HasSharedFilterValue; set => _rules.HasSharedFilterValue = value; }
 
         // Relation 过滤（WithRelationship<T>(target)）
-        public ComponentType RelationshipFilterType;   // 关系组件类型（default = 无过滤）
-        public RelationSlot RelationshipFilterTarget;  // 目标 RelationSlot（含 target.Id + target.Version）
-        public bool HasRelationshipFilter;
+        public ComponentType RelationshipFilterType { get => _rules.RelationshipFilterType; set => _rules.RelationshipFilterType = value; }   // 关系组件类型（default = 无过滤）
+        public RelationSlot RelationshipFilterTarget { get => _rules.RelationshipFilterTarget; set => _rules.RelationshipFilterTarget = value; }  // 目标 RelationSlot（含 target.Id + target.Version）
+        public bool HasRelationshipFilter { get => _rules.HasRelationshipFilter; set => _rules.HasRelationshipFilter = value; }
+
+        internal readonly bool HasChangeFilter
+            => _rules.RequiresChanged || _rules.HasChangedSince || _rules.ChangedColumns is { Length: > 0 };
 
         public QueryBuilder()
         {
-            LimitCount = -1;
-            AllEnabled = [];
-            ChangedComponents = null;
-            MinChangedVersion = -1;
-            HasSharedFilter = false;
-            HasRelationshipFilter = false;
+            _rules = default;
+            _rules.AllEnabled = [];
         }
 
-        public QueryBuilder SetLimit(int count)
-        {
-            LimitCount = count;
-            return this;
-        }
+        internal QueryBuilder(QueryRuleSet rules) => _rules = rules;
 
         public QueryBuilder WithEnabled<T>() where T : struct, IEnableableComponent
         {
-            // AllEnabled 默认初始化为 []（空数组）；单组件首次调用直接引用静态 Share（零分配）。
-            // 约定：All/AllEnabled 数组对外只读（调度/匹配仅读取，不得原地修改元素）。
-            if (AllEnabled == null || AllEnabled.Length == 0)
-            {
-                AllEnabled = ComponentTypes<T>.Share;
-                return this;
-            }
-            AllEnabled = Merge(AllEnabled, ComponentTypes<T>.Share);
+            AllEnabled = Append(AllEnabled, ComponentTypes<T>.Share);
             return this;
         }
 
         public QueryBuilder WithAll<T>()
             where T : struct
         {
-            Append(ref All, ComponentTypes<T>.Share);
+            All = Append(All, ComponentTypes<T>.Share);
             return this;
         }
 
@@ -68,36 +65,66 @@ namespace EntJoy.ECS
             where T : struct
             where T2 : struct
         {
-            Append(ref All, ComponentTypes<T, T2>.Share);
+            All = Append(All, ComponentTypes<T, T2>.Share);
             return this;
         }
 
         public QueryBuilder WithAny<T>()
             where T : struct
         {
-            Append(ref Any, ComponentTypes<T>.Share);
+            Any = Append(Any, ComponentTypes<T>.Share);
             return this;
         }
 
         public QueryBuilder WithNone<T>() where T : struct
         {
-            Append(ref None, ComponentTypes<T>.Share);
+            None = Append(None, ComponentTypes<T>.Share);
             return this;
         }
 
         // 变更追踪过滤
 
-        /// <summary>只返回指定组件被修改过的实体。</summary>
-        public QueryBuilder WithChanged<T>() where T : struct
+        /// <summary>只返回本帧有实体被改过的 chunk。要按实体判断用 <c>EntityManager.HasChanged&lt;T&gt;(entity)</c>。</summary>
+        public QueryBuilder WithChanged()
         {
-            Append(ref ChangedComponents, new[] { ComponentTypeManager.GetComponentType(typeof(T)) });
+            RequiresChanged = true;
             return this;
         }
 
-        /// <summary>当前追踪使用帧级实体变更位，版本阈值过滤不受支持。</summary>
+        /// <summary>
+        /// 把作业体要求的列并入 All：生成的适配器按类型 id 直接解引用这些列，
+        /// 让 Archetype.IsMatch 先排除不含该列的原型，比在提交时逐个校验更早。
+        /// </summary>
+        internal QueryBuilder WithRequiredColumns(int[] requiredComponentTypeIds)
+        {
+            if (requiredComponentTypeIds == null || requiredComponentTypeIds.Length == 0) return this;
+            var result = this;
+            for (int i = 0; i < requiredComponentTypeIds.Length; i++)
+            {
+                var type = ComponentTypeManager.GetComponentType(requiredComponentTypeIds[i]);
+                bool present = false;
+                if (result.All != null)
+                    for (int c = 0; c < result.All.Length; c++)
+                        if (result.All[c].Id == type.Id) { present = true; break; }
+                if (!present) result.All = Append(result.All, new[] { type });
+            }
+            return result;
+        }
+
+        /// <summary>只返回 T 这一列本帧被写过的 chunk；叠加多个时任一列命中即匹配。</summary>
+        public QueryBuilder WithChanged<T>() where T : struct
+        {
+            ChangedColumns = Append(ChangedColumns, new[] { ComponentTypeManager.GetComponentType(typeof(T)) });
+            return this;
+        }
+
+        /// <summary>只返回最后一次变更发生在本世代之后的 chunk（世代由 ClearAllChangedBitMasks 推进）。</summary>
         public QueryBuilder ChangedSince(int version)
         {
-            throw new NotSupportedException("ChangedSince requires version-based change tracking; current tracking uses per-frame entity change bits.");
+            if (version < 0) throw new ArgumentOutOfRangeException(nameof(version), "世代必须非负。");
+            HasChangedSince = true;
+            ChangedSinceVersion = (ulong)version;
+            return this;
         }
 
         // Shared Component 过滤
@@ -111,6 +138,7 @@ namespace EntJoy.ECS
             SharedFilterType = ComponentTypeManager.GetComponentType(typeof(T));
             SharedFilterValue = filterValue;
             HasSharedFilter = true;
+            HasSharedFilterValue = true;
             return this;
         }
 
@@ -129,17 +157,38 @@ namespace EntJoy.ECS
             return this;
         }
 
-        /// <summary>追加过滤类型：首次直接引用静态数组，之后合并出新数组。</summary>
-        private static void Append(ref ComponentType[] target, ComponentType[] types)
-            => target = target == null || target.Length == 0 ? types : Merge(target, types);
-
-        /// <summary>合并两个类型数组（单次分配）。</summary>
-        private static ComponentType[] Merge(ComponentType[] a, ComponentType[] b)
+        /// <summary>追加过滤类型：复制静态类型表并去重，避免调用方修改公开数组污染其他查询。</summary>
+        private static ComponentType[] Append(ComponentType[] target, ComponentType[] types)
         {
-            var merged = new ComponentType[a.Length + b.Length];
-            Array.Copy(a, 0, merged, 0, a.Length);
-            Array.Copy(b, 0, merged, a.Length, b.Length);
+            if (types == null || types.Length == 0) return target;
+            int existing = target?.Length ?? 0;
+            int unique = 0;
+            for (int i = 0; i < types.Length; i++)
+            {
+                if (ContainsId(target, existing, types[i])) continue;
+                bool seen = false;
+                for (int j = 0; j < i; j++)
+                    if (types[j].Id == types[i].Id) { seen = true; break; }
+                if (!seen) unique++;
+            }
+            if (unique == 0) return target;
+
+            var merged = new ComponentType[existing + unique];
+            if (existing > 0) Array.Copy(target, merged, existing);
+            int write = existing;
+            for (int i = 0; i < types.Length; i++)
+            {
+                if (ContainsId(target, existing, types[i]) || ContainsId(merged, write, types[i])) continue;
+                merged[write++] = types[i];
+            }
             return merged;
+        }
+
+        private static bool ContainsId(ComponentType[] types, int count, ComponentType value)
+        {
+            for (int i = 0; i < count; i++)
+                if (types[i].Id == value.Id) return true;
+            return false;
         }
     }
 }

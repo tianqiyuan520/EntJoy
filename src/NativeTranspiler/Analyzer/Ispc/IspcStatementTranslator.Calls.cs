@@ -46,15 +46,9 @@ namespace NativeTranspiler.Analyzer
                     {
                         var listExpr = memberAccess.Expression;
                         TranslateNativeListPointerPrefix(listExpr);
-                        _builder.Append("ResizeFunc(&");
+                        _builder.Append("Resize(");
                         TranslateNativeListPointerPrefix(listExpr);
-                        _builder.Append("_data, &");
-                        TranslateNativeListPointerPrefix(listExpr);
-                        _builder.Append("_length, &");
-                        TranslateNativeListPointerPrefix(listExpr);
-                        _builder.Append("_capacity, &");
-                        TranslateNativeListPointerPrefix(listExpr);
-                        _builder.Append("_allocator, ");
+                        _builder.Append("Header, ");
                         TranslateExpression(invocation.ArgumentList.Arguments[0].Expression);
                         _builder.Append(", ");
                         string clearFlag = "true";
@@ -89,15 +83,15 @@ namespace NativeTranspiler.Analyzer
                 }
                 if (fullTypeName == "System.Math" || fullTypeName == "System.MathF")
                 {
-                    TranslateSystemMathCall(methodSymbol, invocation);
+                    TranslateMathFunctionCall(methodSymbol, invocation);
                     return;
                 }
                 // float.IsNaN / double.IsInfinity（ContainingType 是 Single/Double，不是 Math）
-                if ((methodSymbol.Name == "IsNaN" || methodSymbol.Name == "IsInfinity") &&
+                if ((methodSymbol.Name == Config.IsNaN || methodSymbol.Name == Config.IsInfinity) &&
                     (methodSymbol.ContainingType?.SpecialType == SpecialType.System_Single ||
                      methodSymbol.ContainingType?.SpecialType == SpecialType.System_Double))
                 {
-                    TranslateSystemMathCall(methodSymbol, invocation);
+                    TranslateMathFunctionCall(methodSymbol, invocation);
                     return;
                 }
                 if (fullTypeName == "System.Threading.Interlocked")
@@ -351,20 +345,38 @@ namespace NativeTranspiler.Analyzer
             return fields.Count > 0 ? fields : null;
         }
 
-        private void TranslateEntJoyMathCall(IMethodSymbol method, InvocationExpressionSyntax invocation)
+        protected override void TranslateEntJoyMathCall(IMethodSymbol method, InvocationExpressionSyntax invocation)
         {
-            string ispcFunc = method.Name;
-            _builder.Append(ispcFunc).Append('(');
-            var args = invocation.ArgumentList.Arguments;
-            for (int i = 0; i < args.Count; i++)
+            string ispcFunc = method.Name switch
             {
-                if (i > 0) _builder.Append(", ");
-                TranslateExpression(args[i].Expression);
+                "min" or "max" => "entjoy_" + method.Name,
+                "clamp" when method.Parameters[0].Type.SpecialType == SpecialType.System_Int32 => "entjoy_clamp",
+                _ => method.Name,
+            };
+            TranslateIspcMathCall(ispcFunc, method, invocation);
+        }
+
+        protected override void TranslateEntJoyMathArgument(ExpressionSyntax expression)
+        {
+            var type = _semanticModel.GetTypeInfo(expression);
+            if (type.ConvertedType == null || SymbolEqualityComparer.Default.Equals(type.Type, type.ConvertedType))
+            {
+                TranslateExpression(expression);
+                return;
             }
+            string target = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(type.ConvertedType));
+            if (target == Config.Float2 && type.Type?.Name == Config.Int2)
+                _builder.Append("float2_from_int2");
+            else if (IsVectorType(type.ConvertedType))
+                _builder.Append(_useUniformVars || IsUniformExpr(expression) ? "make_uniform_" : "make_").Append(target);
+            else
+                _builder.Append('(').Append(target).Append(')');
+            _builder.Append('(');
+            TranslateExpression(expression);
             _builder.Append(')');
         }
 
-        private void TranslateSystemMathCall(IMethodSymbol method, InvocationExpressionSyntax invocation)
+        protected override void TranslateMathFunctionCall(IMethodSymbol method, InvocationExpressionSyntax invocation)
         {
             string ispcFunc = method.Name switch
             {
@@ -372,162 +384,136 @@ namespace NativeTranspiler.Analyzer
                 "Cos" => "cos",
                 "Sqrt" => "sqrt",
                 "Exp" => "exp",
-                "Log" => "log",
+                "Log" when method.Parameters.Length == 2 => "entjoy_log_base",
+                "Round" when method.Parameters.Length > 1 => "entjoy_round_" + SystemMathCall.RoundVariant(method),
+                "Log10" or "Sinh" or "Cosh" or "Tanh" => "entjoy_" + method.Name.ToLowerInvariant(),
                 "Abs" => "abs",
-                "Clamp" => "clamp",
+                "Min" or "Max" when method.ReturnType.SpecialType == SpecialType.System_Single => method.Name.ToLowerInvariant() + "_ieee_f",
+                "Min" or "Max" when method.ReturnType.SpecialType == SpecialType.System_Double => method.Name.ToLowerInvariant() + "_ieee",
+                "Clamp" => "entjoy_clamp_ordered",
                 "Floor" => "floor",
                 "Ceiling" => "ceil",
+                "Truncate" => "trunc",
                 "IsNaN" => "isnan",
                 "IsInfinity" => "isinf",
-                _ => method.Name.ToLower()
+                _ => method.Name.ToLowerInvariant()
             };
-            _builder.Append(ispcFunc).Append('(');
-            var args = invocation.ArgumentList.Arguments;
-            for (int i = 0; i < args.Count; i++)
-            {
-                if (i > 0) _builder.Append(", ");
-                TranslateExpression(args[i].Expression);
-            }
-            _builder.Append(')');
+            TranslateIspcMathCall(ispcFunc, method, invocation);
         }
 
-        protected virtual void TranslateInterlockedCall(IMethodSymbol method, InvocationExpressionSyntax invocation)
+        private void TranslateIspcMathCall(string function, IMethodSymbol method, InvocationExpressionSyntax invocation)
         {
-            var args = invocation.ArgumentList.Arguments;
-            if (args.Count == 0) return;
-
-            // ISPC 原子是 fetch-add/sub（返回旧值），而 C# Interlocked.Add/Increment/Decrement 返回新值（add-fetch）。
-            // 翻译后需补回增量使返回值语义与 C# 一致：
-            //   CompareExchange → atomic_compare_exchange_global(ptr, comparand, value)（返回旧值，与 C# 一致）
-            string ispcFunc = method.Name switch
+            var source = invocation.ArgumentList.Arguments;
+            var args = SourceSyntax.ParameterOrder(method, invocation);
+            string?[]? slots = null;
+            if (!source.SequenceEqual(args) && source.Any(arg => HasSideEffects(arg.Expression)))
             {
-                "Increment" => "atomic_add_global",
-                "Decrement" => "atomic_subtract_global",
-                Config.Add => "atomic_add_global",
-                // C# Interlocked.Exchange(ref loc, val) → 返回旧值；ISPC atomic_swap_global(ptr, val) 语义一致
+                // Keep evaluation in source order while passing values in parameter order.
+                slots = new string?[args.Length];
+                _builder.Append('(');
+                foreach (var arg in source)
+                {
+                    if (_semanticModel.GetConstantValue(arg.Expression).HasValue) continue;
+                    int ordinal = Array.IndexOf(args, arg);
+                    var parameter = method.Parameters[ordinal];
+                    string rate = _useUniformVars || IsUniformExpr(arg.Expression) ? "uniform " : "varying ";
+                    string type = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(parameter.Type));
+                    string slot = "__ej_math_arg_" + _argumentSlot++;
+                    _argumentDeclarations.Add(rate + type + " " + slot + ";");
+                    slots[ordinal] = slot;
+                    _builder.Append(slot).Append(" = (");
+                    TranslateIspcMathArgument(arg, parameter.Type);
+                    _builder.Append("), ");
+                }
+            }
+            _builder.Append(function).Append('(');
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (i > 0) _builder.Append(", ");
+                if (slots?[i] is string slot) _builder.Append(slot);
+                else TranslateIspcMathArgument(args[i], method.Parameters[i].Type);
+            }
+            _builder.Append(')');
+            if (slots != null) _builder.Append(')');
+        }
+
+        private void TranslateIspcMathArgument(ArgumentSyntax arg, ITypeSymbol type)
+        {
+            if (type.TypeKind == TypeKind.Enum && _semanticModel.GetConstantValue(arg.Expression) is { HasValue: true } value)
+                _builder.Append(Convert.ToInt32(value.Value));
+            else
+                TranslateEntJoyMathArgument(arg.Expression);
+        }
+
+        protected override void TranslateInterlockedCall(IMethodSymbol method, InvocationExpressionSyntax invocation)
+        {
+            string? function = method.Name switch
+            {
+                "Increment" or "Decrement" or Config.Add => "entjoy_atomic_add",
                 Config.Exchange => "atomic_swap_global",
                 Config.CompareExchange => "atomic_compare_exchange_global",
+                "Read" => "atomic_add_global",
                 _ => null
             };
-
-            if (ispcFunc == null)
+            if (function == null)
             {
-                base.TranslateInvocation(invocation);
+                base.TranslateInterlockedCall(method, invocation);
                 return;
             }
 
-            // 是否需要补回增量（Add/Increment/Decrement 返回新值）
-            string? returnCompensation = method.Name switch
+            var args = SourceSyntax.ParameterOrder(method, invocation);
+            string cppType = NativeTranspiler.MapCSharpTypeToCpp(method.Parameters[0].Type);
+            string valueType = IspcTypeMapper.FromCpp(cppType);
+            if (args.Length == 1)
             {
-                "Increment" => " + 1",
-                "Decrement" => " - 1",
-                Config.Add => null,  // 动态值，见下方
-                _ => null
-            };
+                string step = method.Name == "Increment" ? "1" : method.Name == "Decrement" ? "-1" : "0";
+                _builder.Append(function).Append("((").Append(IspcTypeMapper.PointerTo(cppType, _useUniformVars)).Append(')');
+                TranslateAtomicAddress(args[0].Expression);
+                _builder.Append(", (uniform ").Append(valueType).Append(')').Append(step).Append(')');
+                return;
+            }
 
+            // Assign in source order, then pass the saved values in the native operation's order.
+            var slots = new string[args.Length];
             _builder.Append('(');
-            _builder.Append(ispcFunc).Append('(');
-
-            var targetExpr = args[0].Expression;
-            if (targetExpr is RefExpressionSyntax refExpr)
-                targetExpr = refExpr.Expression;
-
-            if (targetExpr is InvocationExpressionSyntax innerInvoke)
+            foreach (var arg in invocation.ArgumentList.Arguments)
             {
-                var innerSymbol = _semanticModel.GetSymbolInfo(innerInvoke).Symbol as IMethodSymbol;
-                if (innerSymbol != null &&
-                    innerSymbol.ContainingType?.ToDisplayString() == "EntJoy.Collections.UnsafeUtility" &&
-                    innerSymbol.Name == Config.ArrayElementAsRef)
-                {
-                    var innerArgs = innerInvoke.ArgumentList.Arguments;
-                    _builder.Append("&((");
-                    ITypeSymbol? elemType = null;
-                    if (innerSymbol.TypeArguments.Length > 0)
-                        elemType = innerSymbol.TypeArguments[0];
-                    else if (innerSymbol.ReturnType is INamedTypeSymbol namedRet && namedRet.TypeArguments.Length > 0)
-                        elemType = namedRet.TypeArguments[0];
-                    else
-                        elemType = _semanticModel.Compilation.GetSpecialType(SpecialType.System_Int32);
-                    string ispcElem = IspcTypeMapper.FromCpp(NativeTranspiler.MapCSharpTypeToCpp(elemType));
-                    _builder.Append(ispcElem).Append("*)");
-                    TranslateExpression(innerArgs[0].Expression);
-                    _builder.Append(")[");
-                    TranslateExpression(innerArgs[1].Expression);
-                    _builder.Append(']');
-                }
-                else
-                {
-                    TranslateExpression(targetExpr);
-                }
-            }
-            else if (targetExpr is PrefixUnaryExpressionSyntax prefix
-                     && prefix.OperatorToken.IsKind(SyntaxKind.AsteriskToken)
-                     && prefix.Operand is IdentifierNameSyntax id)
-            {
-                if (_valueParameterNames.Contains(id.Identifier.Text))
-                {
-                    _builder.Append(id.Identifier.Text + "_ptr");
-                }
-                else if (_pointerParameterNames.Contains(id.Identifier.Text))
-                {
-                    _builder.Append(id.Identifier.Text + "_ptr");
-                }
-                else
-                {
-                    _builder.Append("&");
-                    TranslateExpression(targetExpr);
-                }
-            }
-            else
-            {
-                _builder.Append("&");
-                TranslateExpression(targetExpr);
+                int ordinal = Array.IndexOf(args, arg);
+                string slot = "__ej_atomic_arg_" + _argumentSlot++;
+                slots[ordinal] = slot;
+                string type = ordinal == 0 ? IspcTypeMapper.PointerTo(cppType, _useUniformVars)
+                    : (_useUniformVars ? "uniform " : "varying ") + valueType;
+                _argumentDeclarations.Add(type + " " + slot + ";");
+                _builder.Append(slot).Append(" = (");
+                if (ordinal == 0) TranslateAtomicAddress(arg.Expression);
+                else TranslateExpression(arg.Expression);
+                _builder.Append("), ");
             }
 
-            string? addValueText = null;
+            _builder.Append(function).Append('(').Append(slots[0]).Append(", ");
             if (method.Name == Config.CompareExchange)
-            {
-                // C#: CompareExchange(ref loc, value, comparand) → 返回旧值
-                // ISPC: atomic_compare_exchange_global(ptr, oldval, newval) → 返回旧值（语义一致，无需补回）
-                // 参数序：comparand 在前（=ISPC oldval），value 在后（=ISPC newval）
-                if (args.Count >= 3)
-                {
-                    _builder.Append(", ");
-                    TranslateExpression(args[2].Expression); // comparand（期望旧值）
-                    _builder.Append(", ");
-                    TranslateExpression(args[1].Expression); // value（新值）
-                }
-                else
-                {
-                    _builder.Append(", 0, 0");
-                }
-            }
-            else if (method.Name == Config.Add && args.Count >= 2)
-            {
-                _builder.Append(", ");
-                addValueText = CaptureExpressionText(args[1].Expression);
-                _builder.Append(addValueText);
-            }
-            else if (method.Name == Config.Exchange && args.Count >= 2)
-            {
-                // atomic_exchange_global 返回旧值，与 C# 一致，无需补回
-                _builder.Append(", ");
-                TranslateExpression(args[1].Expression);
-            }
-            else
-            {
-                _builder.Append(", 1");
-            }
-            _builder.Append(')');
+                _builder.Append(slots[2]).Append(", ");
+            _builder.Append(slots[1]).Append("))");
+        }
 
-            // 补回增量使返回值语义与 C# 一致（ISPC fetch-add 返回旧值，C# 返回新值）
-            if (method.Name == "Increment")
-                _builder.Append(" + 1");
-            else if (method.Name == "Decrement")
-                _builder.Append(" - 1");
-            else if (method.Name == Config.Add && addValueText != null)
-                _builder.Append(" + ").Append(addValueText);
-
+        private void TranslateAtomicAddress(ExpressionSyntax target)
+        {
+            if (target is InvocationExpressionSyntax invocation &&
+                _semanticModel.GetSymbolInfo(invocation).Symbol is IMethodSymbol method)
+            {
+                if (!TranslateArrayElementAsRef(invocation, method, asLvalue: false))
+                    TranslateExpression(invocation);
+                return;
+            }
+            if (target is PrefixUnaryExpressionSyntax prefix && prefix.OperatorToken.IsKind(SyntaxKind.AsteriskToken)
+                && prefix.Operand is IdentifierNameSyntax id &&
+                (_valueParameterNames.Contains(id.Identifier.Text) || _pointerParameterNames.Contains(id.Identifier.Text)))
+            {
+                _builder.Append(id.Identifier.Text).Append("_ptr");
+                return;
+            }
+            _builder.Append("&(");
+            TranslateExpression(target);
             _builder.Append(')');
         }
 

@@ -27,14 +27,15 @@ namespace EntJoy.ECS.Tests
             using var stream = new MemoryStream(data, writable: true);
             using var reader = new BinaryReader(stream);
             reader.ReadChars(8); reader.ReadInt32();
-            var signatures = new (int Id, int Size)[reader.ReadInt32()][];
+            var signatures = new (int Id, int Size, bool UsesHook)[reader.ReadInt32()][];
             for (int a = 0; a < signatures.Length; a++)
             {
-                signatures[a] = new (int, int)[reader.ReadInt32()];
+                signatures[a] = new (int, int, bool)[reader.ReadInt32()];
                 for (int c = 0; c < signatures[a].Length; c++)
                 {
-                    signatures[a][c] = (reader.ReadInt32(), reader.ReadInt32());
+                    int id = reader.ReadInt32(), size = reader.ReadInt32();
                     reader.ReadString(); reader.ReadBytes(16);
+                    signatures[a][c] = (id, size, reader.ReadByte() == 1);
                 }
             }
             int count = reader.ReadInt32(), typeId = ComponentTypeManager.GetComponentType(typeof(TRel)).Id;
@@ -43,13 +44,15 @@ namespace EntJoy.ECS.Tests
                 int id = reader.ReadInt32(), version = reader.ReadInt32(), arch = reader.ReadInt32();
                 foreach (var type in signatures[arch])
                 {
+                    int length = type.UsesHook ? reader.ReadInt32() : type.Size;
                     if (id == source.Id && version == source.Version && type.Id == typeId)
                     {
+                        Assert.False(type.UsesHook);
                         using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
                         writer.Write(target.TargetId); writer.Write(target.TargetVersion);
                         return new WorldSnapshot(data);
                     }
-                    stream.Position += type.Size;
+                    stream.Position += length;
                 }
             }
             throw new Exception("Relationship payload was not found in the snapshot.");

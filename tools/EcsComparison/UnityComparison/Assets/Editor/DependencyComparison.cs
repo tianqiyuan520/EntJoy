@@ -87,7 +87,7 @@ public static class UnityDependencyComparison
     private static int ExpectedValue()
     {
         int value = 0;
-        int steps = 4 * (ComparisonTiming.Warmup + ComparisonTiming.Samples * ComparisonTiming.Repetitions);
+        int steps = 4 * ComparisonTiming.LastTotalRuns;
         for (int i = 0; i < steps; i++) value = ((value * 33) ^ 1) & 65535;
         return value;
     }

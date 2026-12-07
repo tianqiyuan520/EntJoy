@@ -1,7 +1,7 @@
 // MPMCInjector 单元测试：验证 Vyukov MPMC 环形队列的正确性。
 // 测试内容：单线程基本操作、多线程并发 push/pop、满/空边界、ABA 压力。
 
-#include "../NativeDll/MPMCInjector.h"
+#include "../NativeDll/scheduler/MPMCInjector.h"
 
 #include <algorithm>
 #include <atomic>

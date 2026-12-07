@@ -25,6 +25,31 @@ namespace HotReload.Tests
             try { Directory.Delete(_dir, recursive: true); } catch { }
         }
 
+        [Fact]
+        public void Start_AfterStoppedThreadDied_RestartsWatcher()
+        {
+            using var watcher = new NativeHotReloadWatcher(_dir, 50);
+            var threadField = typeof(NativeHotReloadWatcher).GetField("_thread",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            var stopField = typeof(NativeHotReloadWatcher).GetField("_stop",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(threadField);
+            Assert.NotNull(stopField);
+
+            var deadThread = new System.Threading.Thread(() => { }) { IsBackground = true };
+            deadThread.Start();
+            deadThread.Join();
+            threadField.SetValue(watcher, deadThread);
+            stopField.SetValue(watcher, true);
+
+            watcher.Start();
+
+            var current = (System.Threading.Thread)threadField.GetValue(watcher);
+            Assert.NotSame(deadThread, current);
+            Assert.True(current.IsAlive);
+            watcher.Stop();
+        }
+
         // ── 重载结果的契约（拒绝不抛异常）──
 
         [Fact]
@@ -78,6 +103,26 @@ namespace HotReload.Tests
                         "sidecar layout manifest was not carried over with the copy");
             // 自己 copy 出来的不能再次触发（不自激）⇒ 没有新的待处理项
             Assert.False(w.TryProcessPending(out _, out _));
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task Watcher_RetriesLoadFailureWithOneCopyAndStopsAtTheLimit()
+        {
+            using var watcher = new NativeHotReloadWatcher(_dir, 50);
+            watcher.Start();
+            File.WriteAllText(Path.Combine(_dir, "NativeTranspiled.dll"), "incomplete build");
+
+            var timeout = System.Diagnostics.Stopwatch.StartNew();
+            while (watcher.ProcessedCount < 4 && timeout.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                if (watcher.TryProcessPending(out var result, out _))
+                    Assert.Equal(NativeReloadOutcome.LoadFailed, result.Outcome);
+                await System.Threading.Tasks.Task.Delay(20);
+            }
+            Assert.Equal(4, watcher.ProcessedCount);
+            Assert.Single(Directory.GetFiles(_dir, "NativeTranspiled.auto*.dll"));
+            await System.Threading.Tasks.Task.Delay(120);
+            Assert.False(watcher.TryProcessPending(out _, out _));
         }
 
         [Fact]

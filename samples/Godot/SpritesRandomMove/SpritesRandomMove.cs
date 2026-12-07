@@ -627,6 +627,8 @@ public partial class SpritesRandomMove : Node2D
 
 	public void CreateWorld()
 	{
+		// 重新建世界先释放旧的：World 持有 EntityManager、chunk 池与原生缓冲，覆盖引用等于整棵泄漏。
+		myWorld?.Dispose();
 		myWorld = new World();
 		GD.Print("创建世界成功;");
 	}
@@ -635,6 +637,11 @@ public partial class SpritesRandomMove : Node2D
 	{
 		if (_useECS)
 		{
+			if (myWorld == null)
+			{
+				GD.PrintErr("请先点 CreateWorld 建世界。");
+				return;
+			}
 			for (int i = 0; i < EntityCount; i++)
 			{
 				var entity = myWorld.EntityManager.NewEntity(typeof(Position), typeof(Vel));
@@ -716,6 +723,9 @@ public partial class SpritesRandomMove : Node2D
 		base._ExitTree();
 		if (_naPositions.IsCreated) _naPositions.Dispose();
 		if (_naVelocities.IsCreated) _naVelocities.Dispose();
+		// 切场景必须一起释放世界，否则它的原生缓冲与 chunk 池跟着节点一起泄漏。
+		myWorld?.Dispose();
+		myWorld = null;
 	}
 }
 

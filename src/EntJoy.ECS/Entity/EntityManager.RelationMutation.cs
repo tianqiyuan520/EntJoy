@@ -12,22 +12,6 @@ namespace EntJoy.ECS
         private long _relationshipVersion;
         public long RelationshipVersion => _relationshipVersion;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void ValidateQueryReadState(int structuralVersion, long relationshipVersion)
-        {
-            if (_disposed || structuralVersion != StructuralVersion ||
-                (relationshipVersion >= 0 && relationshipVersion != _relationshipVersion))
-                throw InvalidatedQueryException(structuralVersion);
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private Exception InvalidatedQueryException(int structuralVersion)
-        {
-            if (_disposed) return new ObjectDisposedException(nameof(EntityManager));
-            return new InvalidOperationException(structuralVersion != StructuralVersion
-                ? "Structural change invalidated the query or read-only view."
-                : "Relationship change invalidated the query or read-only view.");
-        }
 
         private readonly struct RelationNotification
         {
@@ -36,14 +20,17 @@ namespace EntJoy.ECS
             public readonly ObserverEvents Event;
             public readonly byte[] Value;
             public readonly Entity[] Batch;
+            public readonly object[] ManagedValues;
 
-            public RelationNotification(Entity entity, int typeId, ObserverEvents kind, byte[] value, Entity[] batch = null)
+            public RelationNotification(Entity entity, int typeId, ObserverEvents kind, byte[] value,
+                Entity[] batch = null, object[] managedValues = null)
             {
                 Entity = entity;
                 TypeId = typeId;
                 Event = kind;
                 Value = value;
                 Batch = batch;
+                ManagedValues = managedValues;
             }
         }
 
@@ -96,7 +83,11 @@ namespace EntJoy.ECS
 
         private void CommitRelationNotification(in RelationNotification notification)
         {
-            if (notification.Value != null) _relationNotifications.Add(notification);
+            if (notification.Value != null || notification.ManagedValues != null)
+            {
+                _relationNotifications ??= new List<RelationNotification>();
+                _relationNotifications.Add(notification);
+            }
         }
 
         private void EndRelationChanges()
@@ -111,6 +102,20 @@ namespace EntJoy.ECS
                     if (_observers == null || !_observers.TryGetValue(notification.TypeId, out var registry)) continue;
                     var observers = SelectObservers(registry, notification.Event);
                     Entity entity = notification.Entity;
+                    if (notification.ManagedValues != null)
+                    {
+                        var managedObservers = SelectManagedObservers(registry, notification.Event);
+                        fixed (Entity* batch = notification.Batch)
+                        {
+                            Entity* items = batch != null ? batch : &entity;
+                            int count = notification.Batch?.Length ?? 1;
+                            if (notification.Event == ObserverEvents.Added || notification.Event == ObserverEvents.Set)
+                                DispatchManagedAdded(managedObservers, items, notification.ManagedValues, count);
+                            else
+                                DispatchManagedRemoved(managedObservers, items, notification.ManagedValues, count);
+                        }
+                        continue;
+                    }
                     fixed (Entity* batch = notification.Batch)
                     fixed (byte* value = notification.Value)
                     {
@@ -130,11 +135,21 @@ namespace EntJoy.ECS
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static List<IManagedSharedObserver> SelectManagedObservers(in ObserverRegistry registry, ObserverEvents kind)
+            => kind switch
+            {
+                ObserverEvents.Added => registry.ManagedAdded,
+                ObserverEvents.Set => registry.ManagedSet,
+                ObserverEvents.Removed => registry.ManagedRemoved,
+                _ => registry.ManagedDestroyed
+            };
+
         private byte* GetRelationValue(Entity source, ComponentType type)
         {
             ref var info = ref GetEntityInfoRef(source.Id);
             int index = info.Archetype.GetComponentTypeIndex(type);
-            return (byte*)info.Archetype.ChunkList[info.ChunkIndex].GetComponentArrayPointer(index)
+            return (byte*)info.Archetype.ChunkListInternal[info.ChunkIndex].GetComponentArrayPointer(index)
                 + info.SlotInChunk * type.Size;
         }
 
@@ -161,7 +176,7 @@ namespace EntJoy.ECS
                 if (current.Id == source.Id || !_relVisited.Add(current.Id))
                     throw new InvalidOperationException($"Relation '{type.Type}' from ({source.Id}, v{source.Version}) to {target} would form a cycle.");
                 if (!GetEntityInfoRef(current.Id).Archetype.Has(type.Type)) break;
-                var next = *(RelationSlot*)GetRelationValue(current, type);
+                var next = Unsafe.ReadUnaligned<RelationSlot>(GetRelationValue(current, type));
                 if (!next.IsValid) break;
                 current = next.ToEntity();
             }
@@ -179,7 +194,7 @@ namespace EntJoy.ECS
             var sourceArch = location.Archetype;
             if (HasSharedColumns(target))
             {
-                var sourceChunk = sourceArch.ChunkList[location.ChunkIndex];
+                var sourceChunk = sourceArch.ChunkListInternal[location.ChunkIndex];
                 var set = new bool[target.ComponentCount];
                 var indices = new int[target.ComponentCount];
                 var values = new object[target.ComponentCount];
@@ -196,7 +211,7 @@ namespace EntJoy.ECS
                 if (index < 0)
                 {
                     index = target.CreateChunk();
-                    var chunk = target.ChunkList[index];
+                    var chunk = target.ChunkListInternal[index];
                     for (int c = 0; c < target.ComponentCount; c++)
                         if (set[c])
                         {
@@ -204,13 +219,12 @@ namespace EntJoy.ECS
                             Buffer.MemoryCopy((void*)sourceChunk.GetSharedValuePointer(from), (void*)chunk.GetSharedValuePointer(c), target.Types[c].Size, target.Types[c].Size);
                         }
                 }
-                return new PreparedChunk(target.ChunkList[index].MemoryBlock, index);
+                return new PreparedChunk(target.ChunkListInternal[index].MemoryBlock, index);
             }
-            var chunks = target.ChunkList;
+            var chunks = target.ChunkListInternal;
             for (int i = chunks.Count - 1; i >= 0; i--)
                 if (chunks[i].MemoryBlock != excluded && chunks[i].EntityCount < chunks[i].Capacity)
                     return new PreparedChunk(chunks[i].MemoryBlock, i);
-            chunks.EnsureCapacity(chunks.Count + 1);
             int created = target.CreateChunk();
             return new PreparedChunk(chunks[created].MemoryBlock, created);
         }
@@ -220,7 +234,7 @@ namespace EntJoy.ECS
         {
             if (!prepared.IsValid && HasSharedColumns(target)) prepared = PrepareRelationSlot(target, entity);
             if (!prepared.IsValid) { target.AddEntity(entity, out chunkIndex, out slot); return; }
-            var chunks = target.ChunkList;
+            var chunks = target.ChunkListInternal;
             // 地址才是稳定身份（块会在列表里 swap-pop），所以先验证下标仍指向同一个块，对不上才回扫。
             if ((uint)prepared.Index < (uint)chunks.Count && chunks[prepared.Index].MemoryBlock == prepared.Pointer)
             {
@@ -248,13 +262,13 @@ namespace EntJoy.ECS
                 throw new InvalidOperationException($"Use the multi-relationship API for '{type.Type}'.");
             if (value == null || size != type.Size)
                 throw new ArgumentException($"Relation '{type.Type}' requires its complete {type.Size}-byte value.");
-            var target = *(RelationSlot*)value;
+            var target = Unsafe.ReadUnaligned<RelationSlot>(value);
             ValidateRelationTarget(source, type, target);
 
             ref var sourceInfo = ref GetEntityInfoRef(source.Id);
             var sourceArch = sourceInfo.Archetype;
             bool hadColumn = sourceArch.Has(type.Type);
-            var old = hadColumn ? *(RelationSlot*)GetRelationValue(source, type) : RelationSlot.Default;
+            var old = hadColumn ? Unsafe.ReadUnaligned<RelationSlot>(GetRelationValue(source, type)) : RelationSlot.Default;
             bool hadEdge = old.IsValid && IsAlive(old.ToEntity());
 
             Entity previousOwner = default;
@@ -268,12 +282,12 @@ namespace EntJoy.ECS
                 ? CaptureRelationNotification(previousOwner, type, ObserverEvents.Removed, GetRelationValue(previousOwner, type))
                 : default;
 
-            var (sourceSlot, ownerSlot) = PrepareRelationSlots(
+            var (sourceSlot, sourceTarget, ownerSlot, ownerTarget) = PrepareRelationSlots(
                 source, type, sourceArch, hadColumn, sourceInfo.ChunkIndex, previousOwner, hasPreviousOwner);
 
             HashSet<Entity> newSources = PrepareIndexEntry(type, target);
             ApplyRelationChange(source, type, value, size, target, old, previousOwner, hasPreviousOwner,
-                newSources, sourceSlot, ownerSlot, notification, ownerNotification);
+                newSources, sourceSlot, ownerSlot, notification, ownerNotification, sourceTarget, ownerTarget);
         }
 
         // 独占关系下找当前持有该 target 的 source；索引里出现多个时说明索引已损坏。
@@ -294,21 +308,24 @@ namespace EntJoy.ECS
         }
 
         // 预留写入槽位：source 若还没有关系列则建列；旧主需要从它自己的关系列里移除。
-        private (PreparedChunk SourceSlot, PreparedChunk OwnerSlot) PrepareRelationSlots(Entity source, ComponentType type,
+        private (PreparedChunk SourceSlot, Archetype SourceTarget, PreparedChunk OwnerSlot, Archetype OwnerTarget) PrepareRelationSlots(Entity source, ComponentType type,
             Archetype sourceArch, bool hadColumn, int sourceChunkIndex, Entity previousOwner, bool hasPreviousOwner)
         {
-            PreparedChunk sourceSlot = hadColumn ? PreparedChunk.None : PrepareRelationSlot(GetComponentDestination(sourceArch, type, true), source);
+            Archetype sourceTarget = hadColumn ? null : GetComponentDestination(sourceArch, type, true);
+            PreparedChunk sourceSlot = hadColumn ? PreparedChunk.None : PrepareRelationSlot(sourceTarget, source);
             if (!hadColumn) sourceArch.PrepareEntityRemoval();
-            if (!hasPreviousOwner) return (sourceSlot, PreparedChunk.None);
+            CheckRelationshipPreparation("relation-column-prepared");
+            if (!hasPreviousOwner) return (sourceSlot, sourceTarget, PreparedChunk.None, null);
 
             var ownerArch = GetEntityInfoRef(previousOwner.Id).Archetype;
             ownerArch.PrepareEntityRemoval();
             var ownerDestination = GetComponentDestination(ownerArch, type, false);
             // 旧主可能被搬进 source 刚腾出的那一块，避免把同一块既当来源又当目的。
             nint excluded = !hadColumn && ownerDestination == sourceArch
-                ? sourceArch.ChunkList[sourceChunkIndex].MemoryBlock : 0;
+                ? sourceArch.ChunkListInternal[sourceChunkIndex].MemoryBlock : 0;
             PreparedChunk ownerSlot = PrepareRelationSlot(ownerDestination, previousOwner, excluded);
-            return (sourceSlot, ownerSlot);
+            CheckRelationshipPreparation("relation-owner-prepared");
+            return (sourceSlot, sourceTarget, ownerSlot, ownerDestination);
         }
 
         // 预留反向索引条目；失败时把刚建的空桶丢掉，保持索引与实体状态一致。
@@ -331,11 +348,13 @@ namespace EntJoy.ECS
         // 落盘：写新关系列、摘掉旧主的列、维护反向索引，最后派发通知。
         private void ApplyRelationChange(Entity source, ComponentType type, byte* value, int size, RelationSlot target,
             RelationSlot old, Entity previousOwner, bool hasPreviousOwner, HashSet<Entity> newSources,
-            PreparedChunk sourceSlot, PreparedChunk ownerSlot, RelationNotification notification, RelationNotification ownerNotification)
+            PreparedChunk sourceSlot, PreparedChunk ownerSlot, RelationNotification notification, RelationNotification ownerNotification,
+            Archetype sourceTarget = null, Archetype ownerTarget = null)
         {
-            AddComponentRawCore(source, type.Type, null, value, size, relationStorageOnly: true, preparedChunk: sourceSlot);
+            // The new owner's reserved chunk may be the old owner's current chunk.
+            AddComponentRawCore(source, type, null, value, size, relationStorageOnly: true, preparedChunk: sourceSlot, knownTarget: sourceTarget);
             if (hasPreviousOwner)
-                RemoveComponentRawCore(previousOwner, type.Type, relationStorageOnly: true, preparedChunk: ownerSlot);
+                RemoveComponentRawCore(previousOwner, type, relationStorageOnly: true, preparedChunk: ownerSlot, knownTarget: ownerTarget);
             if (!old.Matches(target)) _relationIndex.RemoveRelTypeId(type.Id, source, old);
             newSources?.Add(source);
             if (hasPreviousOwner) _relationIndex.RemoveRelTypeId(type.Id, previousOwner, target);
@@ -353,12 +372,12 @@ namespace EntJoy.ECS
             var arch = GetEntityInfoRef(source.Id).Archetype;
             if (!arch.Has(type.Type)) return;
             byte* value = GetRelationValue(source, type);
-            var old = *(RelationSlot*)value;
+            var old = Unsafe.ReadUnaligned<RelationSlot>(value);
             var notification = !type.IsMultiRelation && old.IsValid && IsAlive(old.ToEntity())
                 ? CaptureRelationNotification(source, type, ObserverEvents.Removed, value) : default;
             int count = Math.Max(1, type.MultiRelationMaxSlots);
             Span<RelationSlot> slots = count <= 64 ? stackalloc RelationSlot[count] : new RelationSlot[count];
-            for (int i = 0; i < count; i++) slots[i] = ((RelationSlot*)value)[i];
+            for (int i = 0; i < count; i++) slots[i] = Unsafe.ReadUnaligned<RelationSlot>((RelationSlot*)value + i);
             PreparedChunk prepared = PrepareRelationSlot(GetComponentDestination(arch, type, false), source);
             arch.PrepareEntityRemoval();
             CheckRelationshipPreparation("unlink-prepared");

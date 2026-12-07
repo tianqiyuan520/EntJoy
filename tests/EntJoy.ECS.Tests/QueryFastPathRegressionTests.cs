@@ -12,6 +12,64 @@ namespace EntJoy.ECS.Tests
         private struct EnableGate : IEnableableComponent { public int Value; }
 
         [Fact]
+        public void SignatureCount_SeesNewArchetypesAndChangesWithinKnownArchetypes()
+        {
+            using var world = new World("SignatureCount");
+            var manager = world.EntityManager;
+            var builder = new QueryBuilder().WithAll<Position>();
+            var query = manager.GetArchetypeQuery(builder);
+            var first = manager.NewEntity(typeof(Position));
+            Assert.Equal(1, query.CalculateEntityCount());
+            var second = manager.NewEntity(typeof(Position), typeof(Velocity));
+            Assert.Equal(2, query.CalculateEntityCount());
+            manager.DestroyEntity(first);
+            Assert.Equal(1, query.CalculateEntityCount());
+            manager.DestroyEntity(second);
+            manager.NewEntity(typeof(Position));
+            manager.NewEntity(typeof(Position));
+            Assert.Equal(2, query.CalculateEntityCount());
+            Assert.Equal(2, Assert.Single(query.Chunks).EntityCount);
+        }
+
+        [Fact]
+        public void ChunkMaskJoinsAdjacentWordsAndClipsTheFinalRange()
+        {
+            Span<ulong> words = stackalloc ulong[] { ulong.MaxValue - 1, ulong.MaxValue, ulong.MaxValue - 2 };
+            var mask = new ChunkEnabledMask(words, 135);
+            int next = 0;
+            Assert.True(mask.TryGetNextRange(ref next, out int first, out int end));
+            Assert.Equal((1, 129), (first, end));
+            Assert.True(mask.TryGetNextRange(ref next, out first, out end));
+            Assert.Equal((130, 135), (first, end));
+            Assert.False(mask.TryGetNextRange(ref next, out _, out _));
+        }
+
+        [Theory]
+        [InlineData(0, 0)]
+        [InlineData(64, 1)]
+        [InlineData(65, 2)]
+        [InlineData(int.MaxValue, 33_554_432)]
+        public void ChunkMaskWordCountRoundsUpAcrossTheIntRange(int entityCount, int expected)
+            => Assert.Equal(expected, ChunkEnabledMask.GetWordCount(entityCount));
+
+        [Fact]
+        public void ChunkMaskIgnoresPaddingWhenNoEntityMatches()
+        {
+            Span<ulong> words = stackalloc ulong[] { 0, 0, ulong.MaxValue << 1 };
+            var mask = new ChunkEnabledMask(words, 129);
+            int next = 63;
+            Assert.False(mask.HasMatches);
+            Assert.False(mask.TryGetNextRange(ref next, out _, out _));
+            Assert.Equal(63, next);
+
+            words[2] |= 1;
+            next = 63;
+            Assert.True(mask.HasMatches);
+            Assert.True(mask.TryGetNextRange(ref next, out int first, out int end));
+            Assert.Equal((128, 129), (first, end));
+        }
+
+        [Fact]
         public void EnabledFilter_RunExtendsAcrossWordsAndSkipsEmptyWords()
         {
             TestBackend.EnsureInitialized();
@@ -84,7 +142,7 @@ namespace EntJoy.ECS.Tests
             foreach (var item in world.Query<Position, Velocity, Health, ExtraColumn>()) unfiltered += item.Count;
             Assert.Equal(2, unfiltered);
             var builder = new QueryBuilder().WithAll<Position, Velocity>().WithAll<Health>().WithAll<ExtraColumn>()
-                .WithChanged<Position>();
+                .WithChanged();
 
             void AssertCount(int expected)
             {
@@ -119,7 +177,7 @@ namespace EntJoy.ECS.Tests
             var entity = em.NewEntity(typeof(Position), typeof(Velocity));
             em.Set(entity, new Position { X = 42 });
             var builder = new QueryBuilder().WithAll<Position, Velocity>();
-            if (filtered) builder = builder.WithChanged<Position>();
+            if (filtered) builder = builder.WithChanged();
             var iterator = new QueryEnumerable<Position, Velocity>(em, builder).GetEnumerator();
 
             Exception error = null;

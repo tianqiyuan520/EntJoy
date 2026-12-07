@@ -111,6 +111,8 @@ foreach (var item in world.Query<Position, Velocity>())
 
 ## Sample 导航
 
+在仓库根目录构建后运行 `dotnet bin/EntJoySample.dll runtime`，可验证调度依赖、查询、快照、实体定位、容器和数学。托管与原生构建命令见 [EntJoySample](samples/EntJoySample/README.md#构建与运行)。
+
 | Sample | 内容 |
 | --- | --- |
 | [JobSystem](samples/EntJoySample/01_JobSystem) | 调度、依赖、并行读写检查与 Profiler |
@@ -119,7 +121,7 @@ foreach (var item in world.Query<Position, Velocity>())
 | [Collections](samples/EntJoySample/04_NativeCollections) | 原生容器与原子操作 |
 | [ECS](samples/EntJoySample/09_ECS) | 查询、System、事件、关系与快照 |
 | [Native Execution](samples/EntJoySample/16_NativeExecution/README.md) | 原生执行、依赖与列视图 |
-| [全部 Sample](samples/EntJoySample/README.md) | 算法、SIMD、热重载等，以及入口切换方式 |
+| [全部 Sample](samples/EntJoySample/README.md) | 可运行场景、专题源码与构建方式 |
 
 ## Tests 与 Tools
 

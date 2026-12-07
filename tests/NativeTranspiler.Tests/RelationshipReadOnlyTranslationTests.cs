@@ -119,5 +119,38 @@ public struct CopyLink : IJobEntity {
             Assert.Contains("Link link = ", emitted.Cpp);
             Assert.Contains(backend == "Cpp" ? "reinterpret_cast<const Link*>" : "uniform const Link link_ptr[]", emitted.Cpp);
         }
+
+        [Theory]
+        [InlineData("Cpp")]
+        [InlineData("Ispc")]
+        public void DuplicateEntityComponentParametersShareOneRequiredColumn(string backend)
+        {
+            var emitted = GeneratorHarness.EmitFor(@"
+using EntJoy.ECS; using NativeTranspiler;
+public struct Value { public int Number; }
+public struct Output { public int Number; }
+[NativeTranspile(Target = BackendTarget." + backend + @")]
+public struct Duplicate : IJobEntity {
+ public void Execute(in Value first, ref Value second, ref Output output) {
+  second.Number = first.Number + 1;
+  output.Number = second.Number;
+ }
+}");
+
+            Assert.DoesNotContain(emitted.Diagnostics, value => value.Severity == DiagnosticSeverity.Error);
+            if (backend == "Cpp")
+            {
+                Assert.Contains("__entity_param_0_ptr", emitted.Cpp);
+                Assert.Contains("__entity_param_0_ptr = reinterpret_cast<const Value*>(__chunkData->componentArrays[0])", emitted.Cpp);
+                Assert.Contains("__entity_param_1_ptr = reinterpret_cast<Value*>(__chunkData->componentArrays[0])", emitted.Cpp);
+                Assert.Contains("__entity_param_2_ptr = reinterpret_cast<Output*>(__chunkData->componentArrays[1])", emitted.Cpp);
+            }
+            else
+            {
+                Assert.Contains("first_ptr = reinterpret_cast<ispc::Value*>(__chunkDataLite.componentArrays[0])", emitted.Cpp);
+                Assert.Contains("second_ptr = reinterpret_cast<ispc::Value*>(__chunkDataLite.componentArrays[0])", emitted.Cpp);
+                Assert.Contains("output_ptr = reinterpret_cast<ispc::Output*>(__chunkDataLite.componentArrays[1])", emitted.Cpp);
+            }
+        }
     }
 }

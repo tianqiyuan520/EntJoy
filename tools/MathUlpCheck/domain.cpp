@@ -6,6 +6,14 @@
 #include <cstring>
 #include "NativeSIMD_math.h"
 
+#if SIMD_MATH_PRECISION == 1
+using Math = entjoy_simd_math::Fastest;
+#elif SIMD_MATH_PRECISION == 2
+using Math = entjoy_simd_math::High;
+#else
+using Math = entjoy_simd_math::IEEE;
+#endif
+
 namespace
 {
     bool g_failed = false;
@@ -75,37 +83,37 @@ int main()
                               1e-40f, 1.40129846e-45f, 1e38f, -1e38f, 0.5f, -0.5f, 1.0f };
     const int nSpecial = (int)(sizeof(special) / sizeof(special[0]));
 
-    Unary("sin",   [](n_float v) { return N_SIN(v); },   RefSin,   special, nSpecial);
-    Unary("cos",   [](n_float v) { return N_COS(v); },   RefCos,   special, nSpecial);
-    Unary("log",   [](n_float v) { return N_LOG(v); },   RefLog,   special, nSpecial);
-    Unary("log10", [](n_float v) { return N_LOG10(v); }, RefLog10, special, nSpecial);
-    Unary("exp",   [](n_float v) { return N_EXP(v); },   RefExp,   special, nSpecial);
-    Unary("tanh",  [](n_float v) { return N_TANH(v); },  RefTanh,  special, nSpecial);
-    Unary("sinh",  [](n_float v) { return N_SINH(v); },  RefSinh,  special, nSpecial);
-    Unary("cosh",  [](n_float v) { return N_COSH(v); },  RefCosh,  special, nSpecial);
-    Unary("tan",   [](n_float v) { return N_TAN(v); },   RefTan,   special, nSpecial);
-    Unary("atan",  [](n_float v) { return N_ATAN(v); },  RefAtan,  special, nSpecial);
+    Unary("sin",   [](n_float v) { return Math::sin(v); },   RefSin,   special, nSpecial);
+    Unary("cos",   [](n_float v) { return Math::cos(v); },   RefCos,   special, nSpecial);
+    Unary("log",   [](n_float v) { return Math::log(v); },   RefLog,   special, nSpecial);
+    Unary("log10", [](n_float v) { return Math::log10(v); }, RefLog10, special, nSpecial);
+    Unary("exp",   [](n_float v) { return Math::exp(v); },   RefExp,   special, nSpecial);
+    Unary("tanh",  [](n_float v) { return Math::tanh(v); },  RefTanh,  special, nSpecial);
+    Unary("sinh",  [](n_float v) { return Math::sinh(v); },  RefSinh,  special, nSpecial);
+    Unary("cosh",  [](n_float v) { return Math::cosh(v); },  RefCosh,  special, nSpecial);
+    Unary("tan",   [](n_float v) { return Math::tan(v); },   RefTan,   special, nSpecial);
+    Unary("atan",  [](n_float v) { return Math::atan(v); },  RefAtan,  special, nSpecial);
 
     const float unit[] = { -1.0f, -0.5f, 0.0f, -0.0f, 0.5f, 1.0f, 2.0f, -2.0f, INFINITY, -INFINITY, NAN };
-    Unary("asin", [](n_float v) { return N_ASIN(v); }, RefAsin, unit, 11);
-    Unary("acos", [](n_float v) { return N_ACOS(v); }, RefAcos, unit, 11);
+    Unary("asin", [](n_float v) { return Math::asin(v); }, RefAsin, unit, 11);
+    Unary("acos", [](n_float v) { return Math::acos(v); }, RefAcos, unit, 11);
 
     const float pb[] = { -2.0f, -2.0f, -2.0f, -2.0f, -1.0f, -1.0f, -0.0f, -0.0f, 0.0f, 0.0f, 2.0f, 0.0f, -3.0f, 3.0f };
     const float pe[] = { 3.0f, -3.0f, 2.0f, 2.5f, 1e30f, 2.0f, 3.0f, -3.0f, 2.0f, -2.0f, 0.5f, 0.0f, 7.0f, 0.0f };
-    Binary("pow", [](n_float a, n_float b) { return N_POW(a, b); }, RefPow, pb, pe, 14);
+    Binary("pow", [](n_float a, n_float b) { return Math::pow(a, b); }, RefPow, pb, pe, 14);
 
     const float ya[] = { 0.0f, -0.0f, 1.0f, -1.0f, INFINITY, -INFINITY, 0.0f,
                           0.0f, -0.0f, 0.0f, -0.0f, INFINITY, INFINITY, -INFINITY };
     const float xa[] = { 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, INFINITY,
                          0.0f, 0.0f, -0.0f, -0.0f, INFINITY, -INFINITY, INFINITY };
-    Binary("atan2", [](n_float a, n_float b) { return N_ATAN2(a, b); }, RefAtan2, ya, xa, 14);
+    Binary("atan2", [](n_float a, n_float b) { return Math::atan2(a, b); }, RefAtan2, ya, xa, 14);
 
     // exp 的 2^128 尾段：内核把指数拆成两段因子，这一段是溢出边界
     const float expBand[] = { 88.0f, 88.3f, 88.5f, 88.72f, 88.73f };
-    Unary("exp", [](n_float v) { return N_EXP(v); }, RefExp, expBand, 5);
+    Unary("exp", [](n_float v) { return Math::exp(v); }, RefExp, expBand, 5);
     const float hypBand[] = { 88.0f, 88.3f, 88.5f };
-    Unary("sinh", [](n_float v) { return N_SINH(v); }, RefSinh, hypBand, 3);
-    Unary("cosh", [](n_float v) { return N_COSH(v); }, RefCosh, hypBand, 3);
+    Unary("sinh", [](n_float v) { return Math::sinh(v); }, RefSinh, hypBand, 3);
+    Unary("cosh", [](n_float v) { return Math::cosh(v); }, RefCosh, hypBand, 3);
 
     // N_SINCOS 一次算两路，必须与单独调用一致
     {
@@ -116,7 +124,7 @@ int main()
         {
             for (int k = 0; k < NSIMD_WIDTH; k++) in[k] = x;
             n_float xv = n_load_ps(in), sv, cv;
-            N_SINCOS(xv, &sv, &cv);
+            Math::sincos(xv, &sv, &cv);
             n_store_ps(sOut, sv);
             n_store_ps(cOut, cv);
             Check("sincos.sin", x, sOut[0], RefSin(x), false);
@@ -131,11 +139,11 @@ int main()
         alignas(64) float one[NSIMD_WIDTH];
         for (int k = 0; k < NSIMD_WIDTH; k++) one[k] = 2.0f;
         n_float v = n_load_ps(one);
-        calls = 0; (void)N_LOG(bump(v));
+        calls = 0; (void)Math::log(bump(v));
         if (calls != 1) { std::printf("  [FAIL] N_LOG 求值 %d 次\n", calls); g_failed = true; }
-        calls = 0; (void)N_TAN(bump(v));
+        calls = 0; (void)Math::tan(bump(v));
         if (calls != 1) { std::printf("  [FAIL] N_TAN 求值 %d 次\n", calls); g_failed = true; }
-        calls = 0; (void)N_POW(bump(v), bump(v));
+        calls = 0; (void)Math::pow(bump(v), bump(v));
         if (calls != 2) { std::printf("  [FAIL] N_POW 求值 %d 次\n", calls); g_failed = true; }
     }
     std::printf("%d 项检查，%s\n", g_checks, g_failed ? "FAIL" : "PASS");

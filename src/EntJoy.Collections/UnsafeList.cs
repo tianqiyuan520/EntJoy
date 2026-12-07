@@ -13,6 +13,7 @@ namespace EntJoy.Collections
         public int Length;       // 当前元素个数
         public int Capacity;     // 容量
         public Allocator Allocator; // 分配器类型
+        internal uint BufferVersion;
 
         public UnsafeList(int initialCapacity, Allocator allocator)
         {
@@ -23,10 +24,11 @@ namespace EntJoy.Collections
             if (sizeL > int.MaxValue)
                 throw new OverflowException($"UnsafeList<{typeof(T).Name}> total byte size {sizeL} exceeds int.MaxValue.");
             int size = (int)sizeL;
-            Ptr = (T*)UnsafeUtility.Malloc(size, allocator, -1); // 底层内存不需要安全句柄索引（-1）
+            Ptr = UnsafeUtility.Malloc<T>(size, allocator);
             Length = 0;
             Capacity = initialCapacity;
             Allocator = allocator;
+            BufferVersion = 1;
         }
 
         public void Dispose()
@@ -37,23 +39,33 @@ namespace EntJoy.Collections
                 Ptr = null;
                 Length = 0;
                 Capacity = 0;
+                ++BufferVersion;
             }
         }
 
         public void EnsureCapacity(int min)
         {
-            if (Capacity >= min) return;
-
             if (min < 0) throw new ArgumentOutOfRangeException(nameof(min));
-            int doubled = Capacity > int.MaxValue / 2 ? int.MaxValue : Capacity * 2;
-            int newCapacity = Math.Max(min, doubled);
-            if (newCapacity < 4) newCapacity = 4;
+            if (Capacity >= min) return;
+            int maxCapacity = int.MaxValue / sizeof(T);
+            if (min > maxCapacity)
+                throw new OverflowException($"UnsafeList<{typeof(T).Name}> cannot hold {min} elements.");
+            int newCapacity = (int)Math.Min(maxCapacity, Math.Max(4L, Math.Max((long)min, 2L * Capacity)));
+            SetCapacity(newCapacity);
+        }
 
+        internal void SetCapacity(int newCapacity)
+        {
+            if (newCapacity < 0)
+                throw new ArgumentOutOfRangeException(nameof(newCapacity));
+            if (newCapacity < Length)
+                throw new ArgumentOutOfRangeException(nameof(newCapacity), "Capacity cannot be smaller than Length.");
+            if (newCapacity == 0) { Dispose(); return; }
             long newSizeL = (long)newCapacity * sizeof(T);
             if (newSizeL > int.MaxValue)
                 throw new OverflowException($"UnsafeList<{typeof(T).Name}> total byte size {newSizeL} exceeds int.MaxValue.");
             int newSize = (int)newSizeL;
-            T* newPtr = (T*)UnsafeUtility.Malloc(newSize, Allocator, -1);
+            T* newPtr = UnsafeUtility.Malloc<T>(newSize, Allocator);
             if (Ptr != null)
             {
                 UnsafeUtility.MemCpy(newPtr, Ptr, Length * sizeof(T));
@@ -61,6 +73,7 @@ namespace EntJoy.Collections
             }
             Ptr = newPtr;
             Capacity = newCapacity;
+            ++BufferVersion;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -79,15 +92,9 @@ namespace EntJoy.Collections
 
             if (Length == int.MaxValue) throw new OverflowException("UnsafeList length exceeds Int32.MaxValue.");
             EnsureCapacity(Length + 1);
-            if (index < Length)
-            {
-                // 将 index 开始的元素向后移动一位
-                // 注意：不能用 Buffer.MemoryCopy (MemCpy) — 源和目的区域重叠时行为未定义。
-                // 改用反向逐元素复制确保正确性。
-                int elementsToMove = Length - index;
-                for (int i = elementsToMove - 1; i >= 0; i--)
-                    Ptr[index + i + 1] = Ptr[index + i];
-            }
+            int elementsToMove = Length - index;
+            if (elementsToMove > 0)
+                new Span<T>(Ptr + index, elementsToMove).CopyTo(new Span<T>(Ptr + index + 1, elementsToMove));
             Ptr[index] = value;
             Length++;
         }
@@ -99,14 +106,9 @@ namespace EntJoy.Collections
                 throw new ArgumentOutOfRangeException(nameof(index));
 
             Length--;
-            if (index < Length)
-            {
-                // 不能用 Buffer.MemoryCopy (MemCpy) — 源和目的区域重叠时行为未定义。
-                // 改用正向逐元素复制确保正确性。
-                int elementsToMove = Length - index;
-                for (int i = 0; i < elementsToMove; i++)
-                    Ptr[index + i] = Ptr[index + i + 1];
-            }
+            int elementsToMove = Length - index;
+            if (elementsToMove > 0)
+                new Span<T>(Ptr + index + 1, elementsToMove).CopyTo(new Span<T>(Ptr + index, elementsToMove));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

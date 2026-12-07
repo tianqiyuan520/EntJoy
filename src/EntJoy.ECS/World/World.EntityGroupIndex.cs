@@ -23,12 +23,8 @@ namespace EntJoy.ECS
         public IReadOnlyList<EntityQuery> GetGroupsOf(Entity entity)
         {
             var em = _entityManager;
-            if ((uint)entity.Id >= (uint)em.EntityCount)
-                return EmptyGroups;
-
+            if (!em.IsAlive(entity)) return EmptyGroups;
             ref var info = ref em.GetEntityInfoRef(entity.Id);
-            if (info.Archetype == null)
-                return EmptyGroups;
 
             RebuildGroupIndexIfDirty();
             if (_archetypeToQueries == null || !_archetypeToQueries.TryGetValue(info.Archetype, out var queries))

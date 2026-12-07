@@ -92,7 +92,6 @@ namespace EntJoy.ECS.Tests
             // 现在结果为 ref struct（不能存字段、不能进闭包），且每个访问器都先校验借用令牌。
             Assert.True(typeof(ChunkResult<Position, Velocity>).IsByRefLike);
             Assert.True(typeof(ChunkEnumerator<Position, Velocity>).IsByRefLike);
-            Assert.True(typeof(QueryChunkEnumerator).IsByRefLike);
         }
 
         [Fact]

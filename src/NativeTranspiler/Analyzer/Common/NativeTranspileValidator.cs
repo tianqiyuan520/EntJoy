@@ -1,8 +1,10 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using EntJoy.Analyzer;
 using NativeTranspiler.Analyzer.Common;
 
 namespace NativeTranspiler.Analyzer
@@ -19,6 +21,8 @@ namespace NativeTranspiler.Analyzer
         public static readonly DiagnosticDescriptor MissingJobInterfaceError = new("NT008", "Missing Job interface", "[NativeTranspile] struct '{0}' must implement IJob, IJobParallelFor, IJobParallelForBatch, IJobFor, IJobChunk, or IJobEntity.", "NativeTranspiler", DiagnosticSeverity.Error, true);
         public static readonly DiagnosticDescriptor InvalidJobFieldError = new("NT009", "Invalid Job field", "[NativeTranspile] struct '{0}' field '{1}' type '{2}' must be unmanaged.", "NativeTranspiler", DiagnosticSeverity.Error, true);
         public static readonly DiagnosticDescriptor MissingExecuteMethodError = new("NT010", "Missing Execute method", "[NativeTranspile] struct '{0}' must contain an Execute method.", "NativeTranspiler", DiagnosticSeverity.Error, true);
+        public static readonly DiagnosticDescriptor AmbiguousExecuteError = new("NT039", "Ambiguous Execute overload", "[NativeTranspile] struct '{0}' has multiple Execute overloads with component parameters; keep one component Execute signature or implement an explicit Execute contract.", "NativeTranspiler", DiagnosticSeverity.Error, true);
+        public static readonly DiagnosticDescriptor InstancePropertyNotSupportedError = new("NT040", "Job instance properties are not supported", "[NativeTranspile] struct '{0}' declares instance property '{1}'; use a field so the value has an explicit native layout.", "NativeTranspiler", DiagnosticSeverity.Error, true);
         public static readonly DiagnosticDescriptor ExpressionBodiedJobError = new("NT034", "Execute requires a block body",
             "[NativeTranspile] struct '{0}' uses an expression-bodied Execute. Use a block body for native job translation.",
             "NativeTranspiler", DiagnosticSeverity.Error, true);
@@ -29,11 +33,13 @@ namespace NativeTranspiler.Analyzer
         public static readonly DiagnosticDescriptor InvalidJobEntityError = new("NT013", "Invalid IJobEntity", "[NativeTranspile] IJobEntity struct '{0}' requires C++/ISPC and unmanaged ref/in components, by-value relationships, or Entity parameters.", "NativeTranspiler", DiagnosticSeverity.Error, true);
         public static readonly DiagnosticDescriptor ManagedSharedComponentError = new("NT014", "Managed shared component access", "[NativeTranspile] GetSharedComponent<{0}>() cannot access managed shared component type. Only blittable shared components can be accessed in [NativeTranspile] jobs. Use C# main thread or job struct field capture instead.", "NativeTranspiler", DiagnosticSeverity.Error, true);
         public static readonly DiagnosticDescriptor ManagedEventTypeError = new("NT015", "Managed event type", "[NativeTranspile] SendEvent<{0}>(): event type must be unmanaged (blittable). Managed types are not supported in native jobs. Use a blittable signal struct instead.", "NativeTranspiler", DiagnosticSeverity.Error, true);
-        public static readonly DiagnosticDescriptor UnsupportedStructLayoutError = new("NT016", "Unsupported struct layout for ISPC", "[NativeTranspile] struct '{0}' uses {1} which ISPC cannot represent (ISPC does not support #pragma pack); NativeArray<{0}> layout would misalign. Use Sequential default layout (no Pack < 8, no Explicit).", "NativeTranspiler", DiagnosticSeverity.Error, true);
+        public static readonly DiagnosticDescriptor UnsupportedNativeLayoutError = new("NT016", "Unsupported native layout",
+            "[NativeTranspile] '{0}' cannot be translated: type '{1}' uses {2}, which the native backend does not support.",
+            "NativeTranspiler", DiagnosticSeverity.Error, true, customTags: WellKnownDiagnosticTags.NotConfigurable);
         public static readonly DiagnosticDescriptor MultiRelationAccessError = new("NT017", "Multi-relation access in native job", "[NativeTranspile] '{0}' cannot access [RelationshipComponent(Multiple = true)] relation type '{1}'. Multi-relation data is stored in managed lists on the main thread and is not readable from native jobs. Use main-thread APIs, an owned target copy, or a fixed-capacity relationship column.", "NativeTranspiler", DiagnosticSeverity.Error, true);
 
         public static readonly DiagnosticDescriptor AutoSimdRequiresCppBackendError = new("NT019", "AutoSIMD requires Cpp backend", "[NativeTranspile] struct '{0}' sets AutoSIMD = Enabled together with Target = Ispc; the ISPC backend never reads AutoSIMD (it vectorizes via foreach/gang), so the flag is silently dropped. Drop AutoSIMD, or switch Target to Cpp.", "NativeTranspiler", DiagnosticSeverity.Error, true);
-        public static readonly DiagnosticDescriptor MathPrecisionRequiresCppBackendError = new("NT020", "MathPrecision requires Cpp backend", "[NativeTranspile] struct '{0}' sets MathPrecision but Target is not Cpp; per-job precision is emitted as a '#define SIMD_MATH_PRECISION' only into the C++ translation unit. ISPC precision is controlled by IspcMathLib instead.", "NativeTranspiler", DiagnosticSeverity.Error, true);
+        public static readonly DiagnosticDescriptor MathPrecisionRequiresCppBackendError = new("NT020", "MathPrecision requires Cpp backend", "[NativeTranspile] struct '{0}' sets MathPrecision for the ISPC backend. Use MathLib to select ISPC math kernels", "NativeTranspiler", DiagnosticSeverity.Error, true);
 
         /// <summary>
         /// 生成器不变量：编译中出现了 chunk/entity（ECS）job，却检测不到 EntJoy.ECS 引用。
@@ -55,11 +61,8 @@ namespace NativeTranspiler.Analyzer
         /// <summary>chunk 级作业已弃用 UseISPC_MT。</summary>
         public static readonly DiagnosticDescriptor IspcMtChunkUnsupportedError = new("NT038", "IJobChunk does not support UseISPC_MT", "[NativeTranspile] struct '{0}' is an IJobChunk with UseISPC_MT, which is deprecated: chunk-level parallelism already comes from the scheduler across chunks, and a single chunk (16 KiB, hundreds of entities) is far below a sensible ISPC task grain — nesting a second thread pool inside each chunk both risks deadlock and measured 70-80x slower. Drop UseISPC_MT; for more parallelism use ScheduleWithWorkerCapAndRangeSize and let the scheduler split ranges.", "NativeTranspiler", DiagnosticSeverity.Error, true);
 
-        /// <summary>F-2 / B3：AutoSIMD.Enabled 在 IJobParallelFor/IJobFor/IJob 上实测无收益（更慢）⇒
-        /// 默认 error，要开必须显式声明"我已量过"（MSBuild 属性 <c>EntJoyAutoSimdMeasured=true</c>，
         /// 由 EntJoy.Jobs.props 的 CompilerVisibleProperty 传入）。原来只是 warning ⇒ 用户照样能开一个
         /// 实测慢 ~10% 的模式，且"没有 SIMD 收益"这件事只以警告出现、容易被忽略。</summary>
-        public static readonly DiagnosticDescriptor AutoSimdNoMeasuredGainError = new("NT024", "AutoSIMD has no measured gain on IJobParallelFor", "[NativeTranspile] struct '{0}' sets AutoSIMD = Enabled on an IJobParallelFor/IJobFor/IJob: measured end-to-end it is ~10% slower than the scalar baseline. Keep AutoSIMD = Disabled, or — if your own measurement says otherwise — set the MSBuild property <EntJoyAutoSimdMeasured>true</EntJoyAutoSimdMeasured> to state that you measured it.", "NativeTranspiler", DiagnosticSeverity.Error, true);
 
         /// <summary>B3：body 命中"不可向量化"判据 ⇒ 整段退回 per-lane 标量循环（产物正确但完全没有
         /// SIMD）。原先这条退化是静默的 ⇒ 现在报 error，让"以为开了向量化、实际跑标量"在构建期暴露。
@@ -141,12 +144,13 @@ namespace NativeTranspiler.Analyzer
                     diagnostics.Add(Diagnostic.Create(InvalidParameterTypeError, p.Locations.FirstOrDefault(), method.Name, p.Name, p.Type.ToDisplayString()));
 
             var methodSyntax = SymbolHelper.GetMethodSyntax(method);
-            if (methodSyntax?.Body == null)
+            SyntaxNode? body = (SyntaxNode?)methodSyntax?.Body ?? methodSyntax?.ExpressionBody?.Expression;
+            if (body == null || methodSyntax == null)
                 return diagnostics.Count == 0;
 
             var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
 
-            foreach (var node in methodSyntax.Body.DescendantNodes())
+            foreach (var node in body.DescendantNodesAndSelf())
             {
                 switch (node)
                 {
@@ -171,8 +175,9 @@ namespace NativeTranspiler.Analyzer
                         var symbolInfo = semanticModel.GetSymbolInfo(invocation);
                         if (symbolInfo.Symbol is IMethodSymbol calledMethod)
                         {
-                            if (!IsAllowedMethodCall(calledMethod, compilation))
-                                diagnostics.Add(Diagnostic.Create(DisallowedMethodCallError, invocation.GetLocation(), method.Name, calledMethod.ToDisplayString()));
+                            var disallowed = GetDisallowedCall(calledMethod, invocation, semanticModel);
+                            if (disallowed != null)
+                                diagnostics.Add(Diagnostic.Create(DisallowedMethodCallError, invocation.GetLocation(), method.Name, disallowed));
                         }
                         break;
 
@@ -208,8 +213,7 @@ namespace NativeTranspiler.Analyzer
             return !diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error);
         }
 
-        public static bool ValidateJobStruct(INamedTypeSymbol structSymbol, Compilation compilation, out List<Diagnostic> diagnostics,
-            bool autoSimdMeasured = false)
+        public static bool ValidateJobStruct(INamedTypeSymbol structSymbol, Compilation compilation, out List<Diagnostic> diagnostics)
         {
             diagnostics = new List<Diagnostic>();
 
@@ -227,17 +231,27 @@ namespace NativeTranspiler.Analyzer
             if (!implementsJob)
                 diagnostics.Add(Diagnostic.Create(MissingJobInterfaceError, structSymbol.Locations.FirstOrDefault(), structSymbol.Name));
 
-            foreach (var field in structSymbol.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
+            foreach (var property in structSymbol.GetMembers().OfType<IPropertySymbol>().Where(p => !p.IsStatic))
+                diagnostics.Add(Diagnostic.Create(InstancePropertyNotSupportedError,
+                    property.Locations.FirstOrDefault(), structSymbol.Name, property.Name));
+
+            foreach (var field in structSymbol.GetMembers().OfType<IFieldSymbol>()
+                .Where(f => !f.IsStatic && f.CanBeReferencedByName && !f.IsImplicitlyDeclared))
             {
                 if (!IsUnmanagedType(field.Type))
                     diagnostics.Add(Diagnostic.Create(InvalidJobFieldError, field.Locations.FirstOrDefault(), structSymbol.Name, field.Name, field.Type.ToDisplayString()));
             }
 
-            var executeMethod = structSymbol.GetMembers().OfType<IMethodSymbol>().FirstOrDefault(m => m.Name == Config.Execute);
+            var executeSelection = ExecuteMethodSelector.Select(structSymbol, Config.Execute);
+            var executeMethod = executeSelection.Method;
             if (executeMethod == null)
             {
                 diagnostics.Add(Diagnostic.Create(MissingExecuteMethodError, structSymbol.Locations.FirstOrDefault(), structSymbol.Name));
                 return diagnostics.Count == 0;
+            }
+            if (executeSelection.Ambiguous)
+            {
+                diagnostics.Add(Diagnostic.Create(AmbiguousExecuteError, executeMethod.Locations.FirstOrDefault(), structSymbol.Name));
             }
 
             var executeSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
@@ -289,9 +303,8 @@ namespace NativeTranspiler.Analyzer
                     diagnostics.Add(Diagnostic.Create(AutoSimdRequiresCppBackendError,
                         structSymbol.Locations.FirstOrDefault(), structSymbol.Name));
                 }
-                // 逐 job 精度覆盖只写进 C++ 单元（#define SIMD_MATH_PRECISION），ISPC 侧不读。
-                if (AttributeHelper.GetMathPrecision(structSymbol, attrSymbol) != NativeTranspiler.SimdMathPrecision.Fastest
-                    && target != NativeTranspiler.BackendTarget.Cpp)
+                if (target == NativeTranspiler.BackendTarget.Ispc
+                    && AttributeHelper.GetExplicitMathPrecision(structSymbol, attrSymbol).HasValue)
                 {
                     diagnostics.Add(Diagnostic.Create(MathPrecisionRequiresCppBackendError,
                         structSymbol.Locations.FirstOrDefault(), structSymbol.Name));
@@ -315,16 +328,6 @@ namespace NativeTranspiler.Analyzer
                     && isChunkJob && target == NativeTranspiler.BackendTarget.Ispc)
                 {
                     diagnostics.Add(Diagnostic.Create(IspcMtChunkUnsupportedError,
-                        structSymbol.Locations.FirstOrDefault(), structSymbol.Name));
-                }
-                // 精度档对向量段与标量段同时生效：标量段经 EJ_* 在 Fastest/High 走内联内核，
-                // IEEE 才调 libm（NativeSIMD_math.h 的 SIMD_MATH_PRECISION 分派）。因此不存在
-                // “设了 MathPrecision 但没生效”的形态，无需诊断。
-                // F-2 / B3：AutoSIMD.Enabled 在本 job 形态上实测无收益（详见描述）⇒ 默认 error；
-                // 显式声明"我已量过"（EntJoyAutoSimdMeasured=true）才放行。
-                if (autoSimd == NativeTranspiler.AutoSIMD.Enabled && !isChunkJob && !isEntityJob && !autoSimdMeasured)
-                {
-                    diagnostics.Add(Diagnostic.Create(AutoSimdNoMeasuredGainError,
                         structSymbol.Locations.FirstOrDefault(), structSymbol.Name));
                 }
                 // F-5：IJobParallelForBatch 的代码生成只有 Cpp 标量一条路径。
@@ -387,8 +390,8 @@ namespace NativeTranspiler.Analyzer
                                     && Config.IsChunkArrayAccess(calledMethod.Name) && calledMethod.TypeArguments.Length == 1
                                     && IsRelationComponentType(calledMethod.TypeArguments[0]) && !Config.IsReadOnlyChunkArrayAccess(calledMethod.Name))
                                     diagnostics.Add(Diagnostic.Create(RelationshipWriteError, invocation.GetLocation(), executeMethod.Name, calledMethod.TypeArguments[0].ToDisplayString()));
-                                else if (!IsAllowedMethodCall(calledMethod, compilation, isChunkJob))
-                                    diagnostics.Add(Diagnostic.Create(DisallowedMethodCallError, invocation.GetLocation(), executeMethod.Name, calledMethod.ToDisplayString()));
+                                else if (GetDisallowedCall(calledMethod, invocation, semanticModel, isChunkJob) is string disallowed)
+                                    diagnostics.Add(Diagnostic.Create(DisallowedMethodCallError, invocation.GetLocation(), executeMethod.Name, disallowed));
                             }
                             break;
 
@@ -406,7 +409,11 @@ namespace NativeTranspiler.Analyzer
                             if (idSymbolInfo.Symbol is ITypeSymbol || idSymbolInfo.Symbol is IMethodSymbol)
                                 break;
                             if (typeInfo.Type != null && typeInfo.Type.IsReferenceType && typeInfo.Type.SpecialType != SpecialType.System_String)
+                            {
+                                if (IsInSendEventChain(identifier))
+                                    break;
                                 diagnostics.Add(Diagnostic.Create(ReferenceTypeUsageError, identifier.GetLocation(), executeMethod.Name, typeInfo.Type.ToDisplayString()));
+                            }
                             break;
                     }
                 }
@@ -503,6 +510,11 @@ namespace NativeTranspiler.Analyzer
 
                 if (type.TypeKind == TypeKind.Struct)
                 {
+                    // System 命名空间下的值类型（Guid/decimal/DateTime/Int128/Half/Vector3 等）没有 C++ 映射。
+                    if (type.ContainingNamespace is { } ns
+                        && ns.ToDisplayString() is var nsName
+                        && (nsName == "System" || nsName.StartsWith("System.", StringComparison.Ordinal)))
+                        return false;
                     var namedType = (INamedTypeSymbol)type;
                     foreach (var field in namedType.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
                     {
@@ -554,6 +566,16 @@ namespace NativeTranspiler.Analyzer
                 return true;   // MaxTargets 缺失或 < 2 → 托管模式
             }
             return true;
+        }
+
+        private static string? GetDisallowedCall(IMethodSymbol method, InvocationExpressionSyntax invocation,
+            SemanticModel model, bool allowChunkMethods = false)
+        {
+            if (!IsAllowedMethodCall(method, model.Compilation, allowChunkMethods))
+                return method.ToDisplayString();
+            if (SystemMathCall.IsMapped(method) && SystemMathCall.HasUnsupportedType(method))
+                return method.ToDisplayString() + " (this numeric type has no shared native math implementation)";
+            return null;
         }
 
         /// <summary>
@@ -633,9 +655,62 @@ namespace NativeTranspiler.Analyzer
             return true;
         }
 
-        public static List<IFieldSymbol> GetConditionalReadOnlyFields(INamedTypeSymbol jobStruct, SemanticModel semanticModel)
+        /// <summary>bool 变体只对"循环体内条件"的字段发射：循环外的分支去掉特化没有热收益。</summary>
+        public static List<IFieldSymbol> GetBoolVariantFields(INamedTypeSymbol jobStruct, SemanticModel semanticModel)
         {
-            var executeMethod = jobStruct.GetMembers().OfType<IMethodSymbol>().FirstOrDefault(m => m.Name == Config.Execute);
+            const int MaxVariantFields = 2;
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
+            if (executeMethod == null) return new List<IFieldSymbol>();
+            var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
+            if (methodSyntax?.Body == null) return new List<IFieldSymbol>();
+
+            var loopConditionFields = new HashSet<IFieldSymbol>();
+            foreach (var id in methodSyntax.Body.DescendantNodes().OfType<IdentifierNameSyntax>())
+            {
+                if (semanticModel.GetSymbolInfo(id).Symbol is not IFieldSymbol field) continue;
+                if (!IsInConditionContext(id)) continue;
+                if (!IsInsideLoopBody(id)) continue;
+                loopConditionFields.Add(field);
+            }
+
+            return GetConditionalReadOnlyFields(jobStruct, semanticModel)
+                .Where(f => f.Type.SpecialType == SpecialType.System_Boolean && loopConditionFields.Contains(f))
+                .Take(MaxVariantFields)
+                .ToList();
+        }
+
+        /// <summary>节点是否位于某个循环的循环体内部（对照 for 的声明/条件/增量部分排除）。</summary>
+        private static bool IsInsideLoopBody(SyntaxNode node)
+        {
+            for (var parent = node.Parent; parent != null; parent = parent.Parent)
+            {
+                switch (parent)
+                {
+                    case ForStatementSyntax forStmt:
+                        if (forStmt.Statement.Contains(node)) return true;
+                        if (forStmt.Condition != null && forStmt.Condition.Contains(node)) return false;
+                        if (forStmt.Declaration != null && forStmt.Declaration.Contains(node)) return false;
+                        if (forStmt.Incrementors.Any(incrementor => incrementor.Contains(node))) return false;
+                        break;
+                    case ForEachStatementSyntax forEachStmt:
+                        if (forEachStmt.Statement.Contains(node)) return true;
+                        if (forEachStmt.Expression.Contains(node)) return false;
+                        break;
+                    case WhileStatementSyntax whileStmt:
+                        if (whileStmt.Statement.Contains(node)) return true;
+                        if (whileStmt.Condition.Contains(node)) return false;
+                        break;
+                    case DoStatementSyntax doStmt:
+                        if (doStmt.Statement.Contains(node)) return true;
+                        if (doStmt.Condition.Contains(node)) return false;
+                        break;
+                }
+            }
+            return false;
+        }
+        private static List<IFieldSymbol> GetConditionalReadOnlyFields(INamedTypeSymbol jobStruct, SemanticModel semanticModel)
+        {
+            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             if (executeMethod == null)
                 return new List<IFieldSymbol>();
 

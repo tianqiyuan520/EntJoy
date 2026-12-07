@@ -44,36 +44,20 @@ public struct WarnOnlyJob : IJobParallelFor
 }
 ";
 
-        /// <summary>B3 ②：默认（未声明"我已量过"）⇒ AutoSIMD = Enabled 是 **error**，job 被排除。</summary>
+        /// <summary>AutoSIMD = Enabled 在 IJobParallelFor 上不再有编译期拦截：正常生成绑定。</summary>
         [Fact]
-        public void AutoSimdEnabled_Default_IsErrorAndExcluded()
+        public void AutoSimdEnabled_CompilesAndGetsScheduleBinding()
         {
-            var result = GeneratorHarness.EmitFor(Source, autoSimdMeasured: false);
-            _out.WriteLine(result.DiagnosticSummary);
-
-            Assert.True(result.HasDiagnostic("NT024"),
-                GeneratorHarness.Fail(result, "预期 NT024（默认 error）出现"));
-            Assert.All(result.Of("NT024"), d => Assert.Equal(Microsoft.CodeAnalysis.DiagnosticSeverity.Error, d.Severity));
-            // error 语义：该 job 从绑定/发射集中排除（调用点会明确报错，而不是静默拿到没向量化的产物）
-            Assert.DoesNotContain("Schedule_WarnOnlyJob", result.Bindings);
-            Assert.True(result.HasDiagnostic("NT028"),
-                GeneratorHarness.Fail(result, "被排除的 job 应有 NT028 告知"));
-        }
-
-        /// <summary>B3 ②：显式声明"我已量过" ⇒ 放行，且照常生成绑定（warning-only 语义回归）。</summary>
-        [Fact]
-        public void AutoSimdEnabled_WithMeasuredOptIn_StillGetsScheduleBinding()
-        {
-            var result = GeneratorHarness.EmitFor(Source, autoSimdMeasured: true);
+            var result = GeneratorHarness.EmitFor(Source);
             _out.WriteLine(result.DiagnosticSummary);
 
             Assert.False(result.HasDiagnostic("NT024"),
-                GeneratorHarness.Fail(result, "显式声明已量过后不应再报 NT024"));
+                GeneratorHarness.Fail(result, "NT024 已移除，不应再出现"));
             Assert.False(result.HasDiagnostic("NT028"),
-                GeneratorHarness.Fail(result, "放行的 job 不应被排除出绑定生成（NT028）"));
+                GeneratorHarness.Fail(result, "job 不应被排除出绑定生成（NT028）"));
 
             Assert.Contains("Schedule_WarnOnlyJob", result.Bindings);
-            Assert.Contains("SharpNative_Job__global_namespace__WarnOnlyJob_Execute_Batch", result.Cpp);
+            Assert.Contains("SharpNative_Job_g_WarnOnlyJob_Execute_Batch", result.Cpp);
         }
 
         /// <summary>NT-05 原守卫（改用仍是 warning 的 NT032）：warning 不阻断生成、不排除 job。</summary>

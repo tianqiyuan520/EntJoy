@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using EntJoy.ECS.JobSystem;
 
 namespace EntJoy.ECS
@@ -15,7 +16,7 @@ namespace EntJoy.ECS
             int count = Math.Max(1, type.MultiRelationMaxSlots);
             for (int i = 0; i < count; i++)
             {
-                var target = targets[i];
+                var target = Unsafe.ReadUnaligned<RelationSlot>(targets + i);
                 if (!target.IsValid)
                 {
                     if (!target.Matches(RelationSlot.Default))
@@ -25,7 +26,7 @@ namespace EntJoy.ECS
                 if (type.IsMultiRelation && type.MultiRelationMaxSlots == 0)
                     throw new InvalidDataException("A managed relationship column must remain empty; its edges belong to the side table.");
                 for (int prior = 0; prior < i; prior++)
-                    if (targets[prior].Matches(target))
+                    if (Unsafe.ReadUnaligned<RelationSlot>(targets + prior).Matches(target))
                         throw new InvalidDataException("Snapshot contains duplicate relationship targets.");
                 if (!IsAlive(target.ToEntity()))
                     throw new InvalidDataException("Snapshot relationship target is missing or stale.");
@@ -46,7 +47,8 @@ namespace EntJoy.ECS
             for (int a = 0; a < archetypeCount; a++)
             {
                 var arch = allArchetypes[a];
-                foreach (var chunk in arch.ChunkList)
+                if (!arch.HasRelationships) continue;
+                foreach (var chunk in arch.ChunkSpan)
                     for (int slot = 0; slot < chunk.EntityCount; slot++)
                     {
                         var source = chunk.GetEntity(slot);
@@ -54,7 +56,6 @@ namespace EntJoy.ECS
                         {
                             var type = arch.Types[c];
                             if (!type.IsRelation) continue;
-                            ValidateSnapshotComponent(type);
                             var targets = (RelationSlot*)((byte*)chunk.GetComponentArrayPointer(c) + slot * type.Size);
                             ValidateSnapshotRow(type, source, targets, index, acyclic);
                         }
@@ -103,16 +104,21 @@ namespace EntJoy.ECS
             CheckDisposed();
             ArgumentNullException.ThrowIfNull(snapshot);
             if (snapshot.Data == null) throw new InvalidDataException("Snapshot data is missing.");
-            using var stream = new MemoryStream(snapshot.Data, writable: false);
+            var data = snapshot.Data;
+            using var stream = new MemoryStream(data, writable: false);
             using var reader = new BinaryReader(stream);
-            var (signatures, entityData, managed) = ReadSnapshotHeader(stream, reader);
+            var (signatures, entityData, entityIdLimit, gaps, enableable, managed) = ReadSnapshotHeader(reader, data);
 
             using var mutation = BeginStructuralMutation();
             CompleteActiveJobs();
             // 先装进临时管理器并自检，通过后才把存储整体换过来；失败时旧数据仍在。
-            using var prepared = new EntityManager();
-            stream.Position = entityData;
-            LoadSnapshotRows(stream, reader, prepared, signatures);
+            using var prepared = new EntityManager(threadSafe: _threadSafe)
+            {
+                _idCursor = new EntityIdCursor(entityIdLimit),
+                _snapshotIdGaps = gaps,
+                _priorEntityVersions = CapturePriorEntityVersions()
+            };
+            LoadSnapshotRows(data, entityData, prepared, signatures, enableable);
             prepared.LoadManagedRelations(managed);
             prepared._relationIndex = prepared.ValidateSnapshotRelationships();
             CheckRelationshipPreparation("restore-prepared");
@@ -128,16 +134,20 @@ namespace EntJoy.ECS
             DisposeReplacedStorage(prepared);
         }
 
-        // 签名表、实体数据起点、托管关系边都要在动存储之前读完并校验。
-        private (ComponentType[][] Signatures, long EntityData, List<ManagedSnapshotEdges> Managed) ReadSnapshotHeader(
-            Stream stream, BinaryReader reader)
+        // 签名表、实体数据起点、可启用状态、托管关系边都要在动存储之前读完并校验。
+        private static (SnapshotColumn[][] Signatures, int EntityData, int EntityIdLimit, EntityIdGap[] Gaps,
+            SnapshotEnableableState[][] Enableable, List<ManagedSnapshotEdges> Managed) ReadSnapshotHeader(
+            BinaryReader reader, byte[] data)
         {
             try
             {
                 var signatures = ReadSnapshotSignatures(reader);
-                long entityData = stream.Position;
-                ValidateSnapshotPayload(reader, signatures);
-                return (signatures, entityData, ReadManagedRelations(reader));
+                int entityData = (int)reader.BaseStream.Position;
+                var rows = new SnapshotRowReader(data, entityData);
+                var rowsByArchetype = ValidateSnapshotPayload(ref rows, signatures, out int entityIdLimit, out var gaps);
+                reader.BaseStream.Position = rows.Position;
+                var enableable = ReadSnapshotEnableable(reader, signatures, rowsByArchetype);
+                return (signatures, entityData, entityIdLimit, gaps, enableable, ReadManagedRelations(reader));
             }
             catch (Exception error) when (error is EndOfStreamException || error is FormatException)
             {
@@ -145,29 +155,150 @@ namespace EntJoy.ECS
             }
         }
 
-        private void LoadSnapshotRows(Stream stream, BinaryReader reader, EntityManager prepared, ComponentType[][] signatures)
+        private unsafe void LoadSnapshotRows(byte[] data, int entityData, EntityManager prepared,
+            SnapshotColumn[][] signatures, SnapshotEnableableState[][] enableable)
         {
+            var archetypes = new SnapshotRestoreArchetype[signatures.Length];
+            var payloads = Array.Empty<(int Offset, int Length)>();
+            var sharedScratch = Array.Empty<byte>();
+            Dictionary<SnapshotSharedKey, int> sharedChunks = null;
+            var reader = new SnapshotRowReader(data, entityData);
             int count = reader.ReadInt32();
             for (int i = 0; i < count; i++)
             {
                 var entity = new Entity { Id = reader.ReadInt32(), Version = reader.ReadInt32() };
-                var types = signatures[reader.ReadInt32()];
-                var arch = prepared.GetOrCreateArchetype(types);
-                if (entity.Id >= prepared.entities.Length)
-                    prepared.ResizeEntityTable(Math.Max(checked(prepared.entities.Length * 2), checked(entity.Id + 1)));
-                arch.AddEntity(entity, out int chunk, out int slot);
-                prepared.UpdateEntityLocation(entity.Id, arch, chunk, slot);
-                prepared.GetEntityInfoRef(entity.Id).Version = entity.Version;
-                prepared.SetLocateBVersion(entity.Id, entity.Version);
-                prepared.entityCount = Math.Max(prepared.entityCount, entity.Id + 1);
-                foreach (var type in types)
+                prepared._entityLocations.Ensure(entity.Id);
+                int archIndex = reader.ReadInt32();
+                var signature = signatures[archIndex];
+                var restore = archetypes[archIndex] ??= new SnapshotRestoreArchetype(prepared, signature);
+                var arch = restore.Archetype;
+                if (payloads.Length < signature.Length) Array.Resize(ref payloads, signature.Length);
+                for (int c = 0; c < signature.Length; c++)
+                    payloads[c] = reader.ReadComponent(signature[c]);
+
+                int chunk, slotInChunk;
+                if (restore.SharedValues == null)
+                    arch.AddEntity(entity, out chunk, out slotInChunk);
+                else
                 {
-                    int column = arch.GetComponentTypeIndex(type);
-                    byte* value = (byte*)arch.ChunkList[chunk].GetComponentArrayPointer(column) + slot * type.Size;
-                    stream.ReadExactly(new Span<byte>(value, type.Size));
+                    for (int c = 0; c < signature.Length; c++)
+                    {
+                        var column = signature[c];
+                        if (!column.Type.IsShared) continue;
+                        var (offset, length) = payloads[c];
+                        object value;
+                        if (column.UsesHook)
+                        {
+                            if (sharedScratch.Length < column.Type.Size) Array.Resize(ref sharedScratch, column.Type.Size);
+                            fixed (byte* bytes = sharedScratch)
+                            {
+                                ReadSnapshotValue(column, data, offset, length, bytes);
+                                value = ManagedValueLayout.ReadBoxed(column.Type.Type, (IntPtr)bytes);
+                            }
+                        }
+                        else
+                        {
+                            fixed (byte* bytes = data.AsSpan(offset, length))
+                                value = ManagedValueLayout.ReadBoxed(column.Type.Type, (IntPtr)bytes);
+                        }
+                        restore.SharedValues[restore.ChunkColumns[c]] = value;
+                    }
+                    var groups = sharedChunks ??= new();
+                    var values = restore.SharedValues;
+                    var key = new SnapshotSharedKey(arch, values);
+                    bool found = groups.TryGetValue(key, out chunk);
+                    if (!found || IsFull(arch.ChunkListInternal[chunk]))
+                    {
+                        chunk = prepared.CreateSharedChunk(arch, restore.SharedSlots, values, managedIdx: null);
+                        // 查找使用本行缓冲。入表的键必须有独立的值数组。
+                        if (found) groups[key] = chunk;
+                        else groups.Add(new SnapshotSharedKey(arch, (object[])values.Clone()), chunk);
+                    }
+                    slotInChunk = arch.ChunkListInternal[chunk].EntityCount;
+                    arch.AddEntityToChunk(entity, chunk);
+                }
+
+                prepared.UpdateEntityLocation(entity.Id, arch, chunk, slotInChunk, entity.Version);
+
+                var target = arch.ChunkListInternal[chunk];
+                for (int c = 0; c < signature.Length; c++)
+                {
+                    var column = signature[c];
+                    var type = column.Type;
+                    if (type.IsShared) continue;
+                    int columnIndex = restore.ChunkColumns[c];
+                    byte* value = (byte*)target.GetComponentArrayPointer(columnIndex) + slotInChunk * type.Size;
+                    var (offset, length) = payloads[c];
+                    ReadSnapshotValue(column, data, offset, length, value);
+                }
+                var states = enableable[archIndex];
+                if (states != null)
+                {
+                    int ordinal = restore.RowOrdinal++;
+                    foreach (var state in states)
+                    {
+                        int columnIndex = restore.ChunkColumns[state.Column];
+                        bool enabled = (state.Bits[ordinal >> 3] & (1 << (ordinal & 7))) != 0;
+                        target.SetComponentEnabled(columnIndex, slotInChunk, enabled);
+                    }
                 }
                 CheckRelationshipPreparation("restore-row-loaded");
             }
+
+            static bool IsFull(Chunk chunk) => chunk.EntityCount >= chunk.Capacity;
+        }
+
+        private sealed class SnapshotRestoreArchetype
+        {
+            public readonly Archetype Archetype;
+            public readonly int[] ChunkColumns;
+            public readonly bool[] SharedSlots;
+            public readonly object[] SharedValues;
+            public int RowOrdinal;
+
+            public SnapshotRestoreArchetype(EntityManager prepared, SnapshotColumn[] signature)
+            {
+                var types = Array.ConvertAll(signature, column => column.Type);
+                Archetype = prepared.GetOrCreateArchetype(types);
+                ChunkColumns = new int[types.Length];
+                if (Archetype.HasSharedColumns)
+                {
+                    SharedSlots = new bool[types.Length];
+                    SharedValues = new object[types.Length];
+                }
+                for (int i = 0; i < types.Length; i++)
+                {
+                    ChunkColumns[i] = Archetype.GetComponentTypeIndex(types[i]);
+                    if (types[i].IsShared) SharedSlots[ChunkColumns[i]] = true;
+                }
+            }
+        }
+
+        private readonly record struct SnapshotSharedKey(Archetype Archetype, object[] Values)
+        {
+            public bool Equals(SnapshotSharedKey other)
+                => ReferenceEquals(Archetype, other.Archetype) && Values.AsSpan().SequenceEqual(other.Values);
+
+            public override int GetHashCode()
+            {
+                var hash = new HashCode();
+                hash.Add(Archetype);
+                foreach (var value in Values) hash.Add(value);
+                return hash.ToHashCode();
+            }
+        }
+
+        private static unsafe void ReadSnapshotValue(SnapshotColumn column, byte[] data, int offset, int length, byte* value)
+        {
+            if (!column.UsesHook)
+            {
+                data.AsSpan(offset, length).CopyTo(new Span<byte>(value, column.Type.Size));
+                return;
+            }
+            using var reader = new BinaryReader(new MemoryStream(data, offset, length, writable: false));
+            ComponentTypeManager.ReadComponentSnapshot(column.Type, reader, value);
+            if (reader.BaseStream.Position != reader.BaseStream.Length)
+                throw new InvalidDataException("Snapshot component hook left unread payload bytes.");
         }
 
         // 两边存储逐项互换，prepared 随后持有旧数据并负责释放。
@@ -177,10 +308,10 @@ namespace EntJoy.ECS
             (allArchetypes, prepared.allArchetypes) = (prepared.allArchetypes, allArchetypes);
             (archetypeCount, prepared.archetypeCount) = (prepared.archetypeCount, archetypeCount);
             (_nextArchetypeId, prepared._nextArchetypeId) = (prepared._nextArchetypeId, _nextArchetypeId);
-            (entities, prepared.entities) = (prepared.entities, entities);
-            (entityCount, prepared.entityCount) = (prepared.entityCount, entityCount);
-            var oldLocate = _locateB; _locateB = prepared._locateB; prepared._locateB = oldLocate;
-            (_locateBCapacity, prepared._locateBCapacity) = (prepared._locateBCapacity, _locateBCapacity);
+            (_entityLocations, prepared._entityLocations) = (prepared._entityLocations, _entityLocations);
+            (_idCursor, prepared._idCursor) = (prepared._idCursor, _idCursor);
+            (_snapshotIdGaps, prepared._snapshotIdGaps) = (prepared._snapshotIdGaps, _snapshotIdGaps);
+            (_priorEntityVersions, prepared._priorEntityVersions) = (prepared._priorEntityVersions, _priorEntityVersions);
             var oldRecycle = _recycleStack; _recycleStack = prepared._recycleStack; prepared._recycleStack = oldRecycle;
             (_recycleCount, prepared._recycleCount) = (prepared._recycleCount, _recycleCount);
             (_recycleCapacity, prepared._recycleCapacity) = (prepared._recycleCapacity, _recycleCapacity);

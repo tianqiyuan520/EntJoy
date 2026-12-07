@@ -1,5 +1,7 @@
 using System;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using EntJoy.Collections;
 using EntJoy.ECS;
@@ -122,6 +124,56 @@ namespace EntJoy.ECS.Tests
             var job = new SharedFilterProbeJob();
             Assert.Throws<ArgumentException>(() => ChunkJobScheduler.ScheduleChunkEntityBatchRawWithWorkerCapAndRangeSize(
                 ref job, world.EntityManager, query, new IntPtr(1), Array.Empty<int>(), 2, 1));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ImmediateNativeChunkJob_WaitsForTrackedWorkBeforeRunning(bool range)
+        {
+            TestBackend.EnsureInitialized();
+            if (!TestBackend.IsNative) return;
+
+            using var world = new World("ImmediateNativeChunkBarrier");
+            var manager = world.EntityManager;
+            manager.NewEntity(typeof(Position));
+            var write = new FailingPredecessor();
+            var pending = JobScheduler.Schedule(ref write);
+            manager.TrackEntityJob(pending, null);
+            int calls = 0;
+            var job = new NativeImmediateProbe { Calls = &calls };
+            var function = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int, int, void>)&CountNativeImmediateCalls;
+
+            void Run()
+            {
+                var query = new QueryBuilder().WithAll<Position>();
+                if (range) ChunkJobScheduler.RunChunkRangeImmediate(ref job, manager, query, function, Array.Empty<int>(), world);
+                else ChunkJobScheduler.RunChunkImmediate(ref job, manager, query, function, Array.Empty<int>(), world);
+            }
+
+            try
+            {
+                Assert.Equal("predecessor-failed", Assert.Throws<InvalidOperationException>(Run).Message);
+                Assert.Equal(0, calls);
+                Run();
+                Assert.Equal(1, calls);
+                Assert.True(manager.JobTrackingIsIdle);
+            }
+            finally { Record.Exception(() => pending.Complete()); }
+        }
+
+        private struct FailingPredecessor : IJob
+        {
+            public void Execute() => throw new InvalidOperationException("predecessor-failed");
+        }
+
+        private struct NativeImmediateProbe { public int* Calls; }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static void CountNativeImmediateCalls(IntPtr context, IntPtr batches, int start, int count)
+        {
+            var job = (NativeImmediateProbe*)(context + NativeChunkJobs.JobPayloadOffset(0, 0));
+            *job->Calls += count;
         }
 
         [Theory]

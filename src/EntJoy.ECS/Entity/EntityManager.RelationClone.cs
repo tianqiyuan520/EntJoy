@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace EntJoy.ECS
@@ -101,14 +102,14 @@ namespace EntJoy.ECS
                         Shared = new bool[types.Length], SharedIndices = new int[types.Length], SharedValues = new object[types.Length]
                     }
                 };
-                var chunk = arch.ChunkList[info.ChunkIndex];
+                var chunk = arch.ChunkListInternal[info.ChunkIndex];
                 for (int c = 0; c < types.Length; c++)
                 {
                     var type = types[c];
                     ComponentTypeManager.ValidateCopySupport(type);
                     if (template == null)
                     {
-                        int alignment = Math.Min(64, type.Size & -type.Size);
+                        int alignment = type.IsManagedShared ? sizeof(int) : ManagedValueLayout.AlignmentOf(type.Type);
                         layout.Layout.Alignment = Math.Max(layout.Alignment, alignment);
                         layout.Offsets[c] = AlignCloneOffset(layout.Width, alignment);
                         layout.Layout.Width = checked(layout.Offsets[c] + type.Size);
@@ -125,7 +126,7 @@ namespace EntJoy.ECS
                     var slots = (RelationSlot*)GetRelationValue(entity, type);
                     for (int s = 0; s < Math.Max(1, type.MultiRelationMaxSlots); s++)
                     {
-                        var target = slots[s];
+                        var target = Unsafe.ReadUnaligned<RelationSlot>(slots + s);
                         if (!target.IsValid)
                         {
                             if (!target.Matches(RelationSlot.Default)) throw new InvalidOperationException("Clone source has a noncanonical empty relationship.");
@@ -143,20 +144,19 @@ namespace EntJoy.ECS
                     }
                 }
                 if (template == null) layout.Layout.Width = AlignCloneOffset(layout.Width, layout.Alignment);
-                if (_relationListStore.HasRelationshipsForSource(entity))
-                    foreach (var entry in _relationListStore.ForSource(entity))
+                foreach (var entry in _relationListStore.ForSource(entity))
+                {
+                    var type = ComponentTypeManager.GetComponentType(entry.TypeId);
+                    var targets = entry.Targets.ToArray();
+                    edgeCount = checked(edgeCount + checked(targets.Length * copies));
+                    foreach (var target in targets)
                     {
-                        var type = ComponentTypeManager.GetComponentType(entry.TypeId);
-                        var targets = entry.Targets.ToArray();
-                        edgeCount = checked(edgeCount + checked(targets.Length * copies));
-                        foreach (var target in targets)
-                        {
-                            ValidateRelationshipEntity(target.ToEntity(), type, "target");
-                            if (type.IsExclusiveTarget && !sourceIndices.ContainsKey(target.ToEntity()))
-                                throw new InvalidOperationException("Cloning an occupied external exclusive target would displace its existing owner.");
-                        }
-                        (layout.Managed ??= new()).Add((type, targets));
+                        ValidateRelationshipEntity(target.ToEntity(), type, "target");
+                        if (type.IsExclusiveTarget && !sourceIndices.ContainsKey(target.ToEntity()))
+                            throw new InvalidOperationException("Cloning an occupied external exclusive target would displace its existing owner.");
                     }
+                    (layout.Managed ??= new()).Add((type, targets));
+                }
                 if (reusable && template == null) layoutTemplates.Add(arch, layout.Layout);
                 layout.SharedKey = HasSharedColumns(arch) ? chunk.MemoryBlock : 0;
                 layout.SnapshotOffset = AlignCloneOffset(bytes, layout.Alignment);
@@ -171,7 +171,7 @@ namespace EntJoy.ECS
                     var current = root;
                     while (!edgesToCheck.ContainsKey(current) && GetEntityInfoRef(current.Id).Archetype.Has(entry.Key.Type))
                     {
-                        var target = *(RelationSlot*)GetRelationValue(current, entry.Key);
+                        var target = Unsafe.ReadUnaligned<RelationSlot>(GetRelationValue(current, entry.Key));
                         if (!target.IsValid)
                         {
                             if (!target.Matches(RelationSlot.Default)) throw new InvalidOperationException("Clone path contains a noncanonical empty relationship.");
@@ -188,13 +188,12 @@ namespace EntJoy.ECS
 
         // 为每个待克隆实体选定目标块（按 shared 值分组、预留槽位），并预备回滚表与反向索引容量。
         private void PrepareCloneStorage(CloneSource[] layouts, CloneItem[] items, List<CloneEdge> edges,
-            int nextId, Entity[] result, out Dictionary<nint, int> rollbackChunks,
+            Entity[] result, out Dictionary<nint, int> rollbackChunks,
             out Dictionary<(int TypeId, Entity Target), HashSet<Entity>> destinations)
         {
             rollbackChunks = new Dictionary<nint, int>();
             destinations = new Dictionary<(int TypeId, Entity Target), HashSet<Entity>>();
-            int capacity = Math.Max(nextId, result.Max(entity => checked(entity.Id + 1)));
-            ResizeEntityTable(Math.Max(entities.Length, capacity));
+            foreach (var entity in result) _entityLocations.Ensure(entity.Id);
             var reservations = new Dictionary<nint, int>();
             var destinationCache = new Dictionary<(Archetype, nint), int>();
             var arches = new HashSet<Archetype>();
@@ -207,7 +206,7 @@ namespace EntJoy.ECS
                 int chunkIndex = -1;
                 if (destinationCache.TryGetValue(key, out int cached))
                 {
-                    var candidate = arch.ChunkList[cached];
+                    var candidate = arch.ChunkListInternal[cached];
                     reservations.TryGetValue(candidate.MemoryBlock, out int pending);
                     if (candidate.EntityCount + pending < candidate.Capacity) chunkIndex = cached;
                 }
@@ -215,7 +214,7 @@ namespace EntJoy.ECS
                 if (chunkIndex < 0)
                 {
                     chunkIndex = arch.CreateChunk();
-                    var chunk = arch.ChunkList[chunkIndex];
+                    var chunk = arch.ChunkListInternal[chunkIndex];
                     for (int c = 0; c < layout.Types.Length; c++)
                         if (layout.Shared[c])
                         {
@@ -223,7 +222,7 @@ namespace EntJoy.ECS
                             else WriteBlittableSharedBoxed(chunk, c, layout.SharedValues[c], layout.Types[c].Size);
                         }
                 }
-                nint memory = arch.ChunkList[chunkIndex].MemoryBlock;
+                nint memory = arch.ChunkListInternal[chunkIndex].MemoryBlock;
                 reservations.TryGetValue(memory, out int reserved);
                 reservations[memory] = reserved + 1;
                 destinationCache[key] = chunkIndex;
@@ -236,7 +235,7 @@ namespace EntJoy.ECS
             foreach (var arch in arches)
             {
                 arch.GetChunkOffsetsNative(); arch.PrepareEntityRemoval(arch.ChunkCount);
-                for (int c = 0; c < arch.ChunkCount; c++) rollbackChunks.Add(arch.ChunkList[c].MemoryBlock, c);
+                for (int c = 0; c < arch.ChunkCount; c++) rollbackChunks.Add(arch.ChunkListInternal[c].MemoryBlock, c);
             }
             var reverseCounts = new Dictionary<(int TypeId, Entity Target), int>();
             foreach (var edge in edges)
@@ -262,15 +261,14 @@ namespace EntJoy.ECS
             var batch = AllocateCloneIdentities(layouts, total, ref bytes);
             var items = batch.Items;
             var result = batch.Result;
-            int originalCount = batch.OriginalCount, originalRecycled = batch.OriginalRecycled;
-            int recycled = batch.Recycled, nextId = batch.NextId;
 
             var edges = new List<CloneEdge>(edgeCount);
             var destinations = new Dictionary<(int Type, Entity Target), HashSet<Entity>>();
             var rollbackChunks = new Dictionary<nint, int>();
             bool committed = false, storageTouched = false;
-            nint allocation = Marshal.AllocHGlobal(checked(bytes + 63));
-            byte* values = (byte*)(((nuint)allocation + 63) & ~(nuint)63);
+            int alignment = Math.Max(IntPtr.Size, layouts.Max(source => source.Alignment));
+            var values = (byte*)NativeMemory.AlignedAlloc(
+                (nuint)ManagedValueLayout.Align(Math.Max(1, bytes), alignment), (nuint)alignment);
             try
             {
                 SnapshotAndDuplicateValues(layouts, items, result, sourceIndices, values, bytes, edges);
@@ -278,18 +276,20 @@ namespace EntJoy.ECS
                 EnsureRelationNotificationCapacity(notifications.Count);
                 CheckRelationshipPreparation("clone-values-prepared");
                 storageTouched = true;
-                PrepareCloneStorage(layouts, items, edges, nextId, result, out rollbackChunks, out destinations);
+                PrepareCloneStorage(layouts, items, edges, result, out rollbackChunks, out destinations);
                 InsertCloneRows(layouts, items, values);
                 CheckRelationshipPreparation("clone-before-publish");
-                PublishClone(items, edges, destinations, notifications, recycled, nextId);
+                PublishClone(items, edges, destinations, notifications);
+                _idCursor = batch.NextId;
+                _recycleCount = batch.RemainingRecycled;
                 committed = true;
                 return result;
             }
             finally
             {
                 // 回滚优先于释放：即使回滚抛错，分配也必须归还。
-                try { if (!committed) RollbackClone(items, layouts, edges, rollbackChunks, storageTouched, values, originalCount, originalRecycled); }
-                finally { Marshal.FreeHGlobal(allocation); }
+                try { if (!committed) RollbackClone(items, layouts, edges, rollbackChunks, storageTouched, values); }
+                finally { NativeMemory.AlignedFree(values); }
             }
         }
 
@@ -312,13 +312,11 @@ namespace EntJoy.ECS
         // 发布：登记新实体位置与版本、写反向索引、归还复用的 id、失效缓存并派发通知。
         private void PublishClone(CloneItem[] items, List<CloneEdge> edges,
             Dictionary<(int Type, Entity Target), HashSet<Entity>> destinations,
-            List<RelationNotification> notifications, int recycled, int nextId)
+            List<RelationNotification> notifications)
         {
             foreach (var item in items)
             {
-                UpdateEntityLocation(item.Entity.Id, item.Archetype, item.ChunkIndex, item.Slot);
-                entities[item.Entity.Id].Version = item.Entity.Version;
-                SetLocateBVersion(item.Entity.Id, item.Entity.Version);
+                UpdateEntityLocation(item.Entity.Id, item.Archetype, item.ChunkIndex, item.Slot, item.Entity.Version);
             }
             foreach (var edge in edges)
             {
@@ -326,17 +324,15 @@ namespace EntJoy.ECS
                 if (edge.Managed) _relationListStore.CommitAdd(edge.TypeId, edge.Source, RelationSlot.From(edge.Target));
             }
             CheckRelationshipPreparation("clone-indexed");
-            _recycleCount -= recycled;
-            entityCount = nextId;
             InvalidateStructuralQueries();
             if (edges.Count > 0) InvalidateRelationshipQueries();
             foreach (var notification in notifications) CommitRelationNotification(notification);
         }
 
 
-        // 失败回滚：撤掉已写入的反向索引、已插入的行与快照偏移处的组件值，恢复实体表计数。
+        // 失败回滚：撤掉已写入的反向索引、已插入的行与快照偏移处的组件值。
         private void RollbackClone(CloneItem[] items, CloneSource[] layouts, List<CloneEdge> edges,
-            Dictionary<nint, int> rollbackChunks, bool storageTouched, byte* values, int originalCount, int originalRecycled)
+            Dictionary<nint, int> rollbackChunks, bool storageTouched, byte* values)
         {
             foreach (var edge in edges)
             {
@@ -358,18 +354,20 @@ namespace EntJoy.ECS
                     if (item.Archetype.ChunkCount < previousCount)
                     {
                         rollbackChunks.Remove(item.ChunkMemory);
-                        if (chunk < item.Archetype.ChunkCount) rollbackChunks[item.Archetype.ChunkList[chunk].MemoryBlock] = chunk;
+                        if (chunk < item.Archetype.ChunkCount) rollbackChunks[item.Archetype.ChunkListInternal[chunk].MemoryBlock] = chunk;
                     }
                 }
-                if (storageTouched && item.Entity.Id < entities.Length)
-                { entities[item.Entity.Id] = item.OldInfo; _locateB[item.Entity.Id] = item.OldLocate; }
+                if (storageTouched && _entityLocations.Contains(item.Entity.Id))
+                {
+                    GetEntityInfoRef(item.Entity.Id) = item.OldInfo;
+                    _entityLocations.SetLocation(item.Entity.Id, item.OldLocate);
+                }
                 var layout = layouts[item.Source];
                 for (int c = 0; c < item.CopiedColumns; c++)
                     if (layout.Types[c].IsDisposable)
                         try { ComponentTypeManager.DestroyComponentValue(layout.Types[c], values + item.Offset + layout.Offsets[c]); }
                         catch (Exception error) { try { Console.Error.WriteLine($"Clone preparation disposal failed: {error.Message}"); } catch { } }
             }
-            entityCount = originalCount; _recycleCount = originalRecycled;
             if (storageTouched) InvalidateStructuralQueries();
         }
 
@@ -381,7 +379,7 @@ namespace EntJoy.ECS
             foreach (var layout in layouts)
             {
                 var info = GetEntityInfoRef(layout.Entity.Id);
-                var chunk = info.Archetype.ChunkList[info.ChunkIndex];
+                var chunk = info.Archetype.ChunkListInternal[info.ChunkIndex];
                 for (int c = 0; c < layout.Types.Length; c++)
                 {
                     var type = layout.Types[c];
@@ -406,12 +404,16 @@ namespace EntJoy.ECS
                     if (!type.IsRelation) continue;
                     for (int slot = 0; slot < Math.Max(1, type.MultiRelationMaxSlots); slot++)
                     {
-                        var relation = (RelationSlot*)target + slot;
-                        if (!relation->IsValid) continue;
-                        var old = relation->ToEntity();
+                        var address = (RelationSlot*)target + slot;
+                        var relation = Unsafe.ReadUnaligned<RelationSlot>(address);
+                        if (!relation.IsValid) continue;
+                        var old = relation.ToEntity();
                         if (sourceIndices.TryGetValue(old, out int mapped))
-                            *relation = RelationSlot.From(result[i / layouts.Length * layouts.Length + mapped]);
-                        edges.Add(new CloneEdge(type.Id, item.Entity, relation->ToEntity()));
+                        {
+                            relation = RelationSlot.From(result[i / layouts.Length * layouts.Length + mapped]);
+                            Unsafe.WriteUnaligned(address, relation);
+                        }
+                        edges.Add(new CloneEdge(type.Id, item.Entity, relation.ToEntity()));
                     }
                 }
                 if (layout.Managed != null)
@@ -425,49 +427,39 @@ namespace EntJoy.ECS
             }
         }
 
-        // 克隆批次的标识分配结果：待插入行、新实体、以及创建前的计数快照（回滚用）。
+        // 克隆批次待发布的行、实体和分配游标。
         private sealed class CloneBatch
         {
             public CloneItem[] Items;
             public Entity[] Result;
-            public int NextId;
-            public int OriginalCount;
-            public int OriginalRecycled;
-            public int Recycled;
+            public EntityIdCursor NextId;
+            public int RemainingRecycled;
         }
 
         // 先复用回收栈里的 Id（版本加一），再向后分配新 Id；同时按对齐要求排好各自的快照偏移。
         private CloneBatch AllocateCloneIdentities(CloneSource[] layouts, int total, ref int bytes)
         {
             var batch = new CloneBatch { Items = new CloneItem[total], Result = new Entity[total] };
-            batch.OriginalCount = entityCount;
-            batch.OriginalRecycled = _recycleCount;
-            batch.Recycled = Math.Min(total, _recycleCount);
-            int nextId = entityCount;
-            int recycled = batch.Recycled;
+            var nextId = _idCursor;
+            int recycled = _recycleCount;
             for (int i = 0; i < total; i++)
             {
                 var layout = layouts[i % layouts.Length];
-                Entity entity;
-                if (i < recycled)
-                {
-                    var previous = _recycleStack[_recycleCount - 1 - i];
-                    entity = new Entity { Id = previous.Id, Version = unchecked(previous.Version + 1) };
-                }
-                else entity = new Entity { Id = nextId++, Version = 0 };
-                if ((uint)entity.Id >= Array.MaxLength) throw new ArgumentOutOfRangeException(nameof(total), "Clone identity capacity exceeded.");
-                if (entity.Id < entities.Length && entities[entity.Id].Archetype != null) throw new InvalidOperationException("Entity allocator offered a live identity.");
+                Entity entity = ReserveEntityId(ref nextId, ref recycled);
+                bool hasLocation = _entityLocations.Contains(entity.Id);
+                if (hasLocation && GetEntityInfoRef(entity.Id).Archetype != null) throw new InvalidOperationException("Entity allocator offered a live identity.");
                 int offset = AlignCloneOffset(bytes, layout.Alignment);
                 bytes = checked(offset + layout.Width);
                 batch.Items[i] = new CloneItem
                 {
                     Source = i % layouts.Length, Entity = entity, Offset = offset,
-                    OldInfo = entity.Id < entities.Length ? entities[entity.Id] : default,
-                    OldLocate = entity.Id < _locateBCapacity ? _locateB[entity.Id] : default
+                    OldInfo = hasLocation ? GetEntityInfoRef(entity.Id) : default,
+                    OldLocate = hasLocation ? _entityLocations.GetLocation(entity.Id) : default
                 };
                 batch.Result[i] = entity;
             }
             batch.NextId = nextId;
+            batch.RemainingRecycled = recycled;
             return batch;
         }
 
@@ -477,10 +469,10 @@ namespace EntJoy.ECS
                 foreach (ref var item in items.AsSpan())
                 {
                     var layout = layouts[item.Source];
-                    item.Slot = item.Archetype.ChunkList[item.ChunkIndex].EntityCount;
+                    item.Slot = item.Archetype.ChunkListInternal[item.ChunkIndex].EntityCount;
                     item.Archetype.AddEntityToChunk(item.Entity, item.ChunkIndex);
                     item.Added = true;
-                    ref var chunk = ref CollectionsMarshal.AsSpan(item.Archetype.ChunkList)[item.ChunkIndex];
+                    ref var chunk = ref CollectionsMarshal.AsSpan(item.Archetype.ChunkListInternal)[item.ChunkIndex];
                     for (int c = 0; c < layout.Types.Length; c++)
                     {
                         var type = layout.Types[c];
@@ -503,7 +495,25 @@ namespace EntJoy.ECS
                 for (int c = 0; c < layout.Types.Length; c++)
                 {
                     var type = layout.Types[c];
-                    if (type.IsManagedShared || !_observers.TryGetValue(type.Id, out var registry) || registry.Added.Count == 0) continue;
+                    if (!_observers.TryGetValue(type.Id, out var registry)) continue;
+                    if (type.IsManagedShared)
+                    {
+                        if (registry.ManagedAdded.Count == 0) continue;
+                        var managedBatch = new Entity[copies];
+                        var managedValues = new object[copies];
+                        for (int copy = 0; copy < copies; copy++)
+                        {
+                            int i = copy * layouts.Length + s;
+                            managedBatch[copy] = entities[i];
+                            int sharedIndex = layout.SharedIndices[c];
+                            managedValues[copy] = (uint)sharedIndex < (uint)_managedSharedValueCount
+                                ? _managedSharedValues[sharedIndex] : null;
+                        }
+                        notifications.Add(new RelationNotification(managedBatch[0], type.Id, ObserverEvents.Added,
+                            null, managedBatch, managedValues));
+                        continue;
+                    }
+                    if (registry.Added.Count == 0) continue;
                     if (type.IsMultiRelation)
                     {
                         for (int copy = 0; copy < copies; copy++)
@@ -515,7 +525,7 @@ namespace EntJoy.ECS
                         }
                         continue;
                     }
-                    if (type.IsRelation && !((RelationSlot*)(values + items[s].Offset + layout.Offsets[c]))->IsValid) continue;
+                    if (type.IsRelation && !Unsafe.ReadUnaligned<RelationSlot>(values + items[s].Offset + layout.Offsets[c]).IsValid) continue;
                     var batch = new Entity[copies];
                     var data = new byte[checked(copies * type.Size)];
                     fixed (byte* destination = data)

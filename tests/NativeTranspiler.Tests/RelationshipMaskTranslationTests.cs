@@ -59,12 +59,12 @@ public struct Value { public int Count; }
 public struct SelectedEntity : IJobEntity { public void Execute(ref Value value) { value.Count++; } }");
             Assert.DoesNotContain(emitted.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
             Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", emitted.Cpp);
-            Assert.Contains(backend == "Cpp" ? "!__queryMask.IsEnabled(__entity_index)" : "__query_bits[__entity_index >> 6]", emitted.Cpp);
+            Assert.Contains(backend == "Cpp" ? "__queryMask.TryGetNextRange" : "__query_bits[__entity_index >> 6]", emitted.Cpp);
             Assert.Contains("NativeTranspiled_GetAbiVersion()", emitted.Cpp);
         }
 
         [Fact]
-        public void CppEntityLoop_SeparatesUnfilteredAndFilteredPaths()
+        public void CppEntityLoop_UsesOneBodyForMatchedRanges()
         {
             var emitted = GeneratorHarness.EmitFor(@"
 using EntJoy.ECS; using NativeTranspiler;
@@ -72,18 +72,14 @@ public struct Value { public int Count; }
 [NativeTranspile(Target = BackendTarget.Cpp)]
 public struct SelectedEntity : IJobEntity { public void Execute(ref Value value) { value.Count++; } }");
             Assert.DoesNotContain(emitted.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
-            var start = emitted.Cpp.IndexOf("if (__queryMask.Length == 0)");
-            Assert.True(start >= 0);
-            var maskCheck = emitted.Cpp.IndexOf("!__queryMask.IsEnabled(__entity_index)", start);
-            Assert.True(maskCheck > start);
-            var unfiltered = emitted.Cpp.Substring(start, maskCheck - start);
-            Assert.Contains("for (int __entity_index", unfiltered);
-            Assert.Contains("else", unfiltered);
-            Assert.DoesNotContain("__queryMask.IsEnabled", unfiltered);
+            const string rangeLoop = "for (int __entity_index = __first; __entity_index < __end; ++__entity_index)";
+            Assert.Equal(2, emitted.Cpp.Split(new[] { rangeLoop }, System.StringSplitOptions.None).Length);
+            Assert.Contains("while (__queryMask.TryGetNextRange(__next, __first, __end))", emitted.Cpp);
+            Assert.DoesNotContain("__mask_words", emitted.Cpp);
         }
 
         [Fact]
-        public void CppEntityAdapters_LeaveMaskEvaluationToEntityLoop()
+        public void CppEntityRange_ChecksMaskBeforeMarkingAndPassesItToTheLoop()
         {
             var emitted = GeneratorHarness.EmitForJob(@"
 using EntJoy.ECS; using NativeTranspiler;
@@ -93,13 +89,15 @@ public struct SelectedEntity : IJobEntity { public void Execute(ref Value value)
             Assert.DoesNotContain(emitted.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
             var source = File.ReadAllText(Assert.Single(Directory.GetFiles(
                 emitted.OutputDir, "*SelectedEntity*_Execute.cpp", SearchOption.AllDirectories)));
-            // 适配函数是同一文件的尾部：从这里往后的文本里不得重新求值掩码。
-            int adapterStart = source.IndexOf("_RangeAdapter(", System.StringComparison.Ordinal);
+            int adapterStart = source.LastIndexOf("_RangeAdapter(", System.StringComparison.Ordinal);
             Assert.True(adapterStart > 0, "RangeAdapter 未生成");
             var adapters = source.Substring(adapterStart);
-            Assert.Contains("_RangeAdapter(", adapters);
-            Assert.DoesNotContain("EntityMatchMask __queryMask", adapters);
-            Assert.Contains("EntityMatchMask __queryMask", emitted.Cpp);
+            const string mask = "EntityMatchMask __queryMask";
+            Assert.Equal(1, adapters.Split(new[] { mask }, System.StringSplitOptions.None).Length - 1);
+            int guard = adapters.IndexOf("if (!__queryMask.HasMatches()) continue;", System.StringComparison.Ordinal);
+            int mark = adapters.IndexOf("changedColumnMask", System.StringComparison.Ordinal);
+            int call = adapters.IndexOf("_Execute_Matched(__queryMask, &__chunkDataLite)", System.StringComparison.Ordinal);
+            Assert.True(guard >= 0 && guard < mark && mark < call);
         }
     }
 }

@@ -40,7 +40,7 @@ namespace EntJoy.ECS
                     throw new InvalidDataException("Unknown or duplicate managed relationship type.");
                 var type = ComponentTypeManager.GetComponentType(runtimeType);
                 if (!type.IsMultiRelation || type.MultiRelationMaxSlots != 0 || size != type.Size
-                    || reader.ReadString() != runtimeType.AssemblyQualifiedName)
+                    || ReadSnapshotTypeName(reader, runtimeType) != runtimeType.AssemblyQualifiedName)
                     throw new InvalidDataException("Managed relationship snapshot layout is incompatible.");
                 var module = reader.ReadBytes(16);
                 if (module.Length != 16 || new Guid(module) != runtimeType.Module.ModuleVersionId)

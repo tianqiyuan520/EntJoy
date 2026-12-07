@@ -44,7 +44,7 @@ namespace EntJoy.ECS
                 if (NeedsLifecyclePass(archetype)) return DestroyRelationGraph(CollectArchetypeEntities(archetype));
 
                 long destroyed = 0;
-                var chunks = archetype.ChunkList;
+                var chunks = archetype.ChunkListInternal;
                 for (int c = 0; c < chunks.Count; c++)
                 {
                     var chunk = chunks[c];
@@ -71,16 +71,18 @@ namespace EntJoy.ECS
         {
             var targets = new Entity[checked((int)archetype.EntityCount)];
             int index = 0;
-            foreach (var chunk in archetype.ChunkList)
+            foreach (var chunk in archetype.ChunkListInternal)
                 for (int slot = 0; slot < chunk.EntityCount; slot++) targets[index++] = chunk.GetEntity(slot);
             return targets;
         }
 
         // 快路径的单实体退役：清位置、清反向索引条目、id 回池。Version 自增避免悬垂引用。
+        // 不走 DestroyEntityCore：NeedsLifecyclePass 已保证本原型无关系列/可析构列、无观察者、
+        // 关系索引为空，观察者通知与查询失效由整块清空统一处理，逐行做会重复且没有对应语义。
         private bool RetireEntityRow(Entity e)
         {
-            if ((uint)e.Id >= (uint)entities.Length) return false;
-            ref var info = ref entities[e.Id];
+            if (!_entityLocations.Contains(e.Id)) return false;
+            ref var info = ref GetEntityInfoRef(e.Id);
             info.Archetype = null;
             info.ClearLocation();
             ClearLocateB(e.Id);
@@ -94,13 +96,21 @@ namespace EntJoy.ECS
         {
             CheckDisposed();
             // 延迟作用域内改结构：进队列，作用域结束时统一回放。
-            if (_deferring != null)
+            var deferred = CurrentDeferredBuffer();
+            if (deferred != null)
             {
-                _deferring.DestroyEntity(entity);
+                deferred.DestroyEntity(entity);
                 return;
             }
             using var mutation = BeginStructuralMutation();
             bool idle = JobBookkeepingIdle();
+            // 无 job 在册时不必走完成与记账清理，直接进结构锁。
+            if (!idle)
+            {
+                if (!_relationIndex.IsEmpty && _relationIndex.TryGetSources(entity, out _)) CompleteActiveJobs();
+                else CompleteEntityJobs(entity);
+            }
+            using var changes = BeginRelationChanges();
             if (idle && _relationIndex.IsEmpty)
             {
                 // 无 job、无关系：关系图遍历与重复校验都无事可做，核心自己做一次性校验。
@@ -110,13 +120,6 @@ namespace EntJoy.ECS
                 }
                 return;
             }
-            // 无 job 在册时不必走完成与记账清理，直接进结构锁。
-            if (!idle)
-            {
-                if (!_relationIndex.IsEmpty && _relationIndex.TryGetSources(entity, out _)) CompleteActiveJobs();
-                else CompleteEntityJobs(entity);
-            }
-            using var changes = BeginRelationChanges();
             using (EnterStructural())
             {
                 ValidateEntityForDestruction(entity);
@@ -125,7 +128,7 @@ namespace EntJoy.ECS
             }
         }
 
-        /// <summary>无 observer、无在册 job、无原生事件时为真：结构变更可跳过 job 完成与记账清理。</summary>
+        /// <summary>无 observer 和在册作业时为真，结构变更可跳过记账清理。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool JobBookkeepingIdle()
         {
@@ -133,13 +136,14 @@ namespace EntJoy.ECS
                 && !ComponentTypeManager.IsCopyingComponent
                 && !ComponentTypeManager.IsDisposingComponent
                 && !NativeJobScheduler.IsExecutingJob
-                && System.Threading.Volatile.Read(ref _jobTrackingDirty) == 0
-                && System.Threading.Volatile.Read(ref _pendingNativeEventsPresent) == 0;
+                && System.Threading.Volatile.Read(ref _jobTrackingDirty) == 0;
         }
         /// <summary>取实体项并校验仍存活、版本一致；不满足时抛出。返回的引用可直接继续写位置。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private ref EntityIndexInWorld GetAliveInfoRef(Entity entity)
         {
+            if (!_entityLocations.Contains(entity.Id))
+                throw new InvalidOperationException($"Entity {entity} has an invalid ID.");
             ref var info = ref GetEntityInfoRef(entity.Id);
             if (info.Archetype == null)
                 throw new InvalidOperationException($"Entity {entity} has been destroyed.");
@@ -147,16 +151,17 @@ namespace EntJoy.ECS
                 throw new InvalidOperationException($"Entity {entity} is a stale reference (version mismatch).");
             return ref info;
         }
+
         private void ValidateEntityForDestruction(Entity entity)
         {
-            if ((uint)entity.Id >= (uint)entities.Length || GetEntityInfoRef(entity.Id).Version != entity.Version)
+            if (!_entityLocations.Contains(entity.Id) || GetEntityInfoRef(entity.Id).Version != entity.Version)
                 throw new InvalidOperationException($"Entity {entity} has an invalid ID or stale version.");
         }
 
         /// <summary>校验 source 是否通过指定关系类型指向 target。</summary>
         private bool StillPointsToRelation(Entity source, Entity target, int relTypeId)
         {
-            if ((uint)source.Id >= (uint)entities.Length) return false;
+            if (!_entityLocations.Contains(source.Id)) return false;
             ref var info = ref GetEntityInfoRef(source.Id);
             if (info.Archetype == null || info.Version != source.Version) return false;
 
@@ -168,11 +173,11 @@ namespace EntJoy.ECS
             {
                 if (!info.Archetype.Has(type)) return false;
                 int compIdx = info.Archetype.GetComponentTypeIndex(compType);
-                var chunk = info.Archetype.ChunkList[info.ChunkIndex];
+                var chunk = info.Archetype.ChunkListInternal[info.ChunkIndex];
                 var basePtr = (byte*)chunk.GetComponentArrayPointer(compIdx) + info.SlotInChunk * compType.Size;
                 for (int i = 0; i < compType.MultiRelationMaxSlots; i++)
                 {
-                    var slot = ((RelationSlot*)(basePtr + i * 8))[0];
+                    var slot = ((RelationSlot*)basePtr)[i];
                     if (slot.TargetId == target.Id && slot.TargetVersion == target.Version)
                         return true;
                 }
@@ -185,9 +190,7 @@ namespace EntJoy.ECS
 
             // 单值列关系：校验列槽位
             if (!info.Archetype.Has(type)) return false;
-            int compIdx1 = info.Archetype.GetComponentTypeIndex(compType);
-            var chunk1 = info.Archetype.ChunkList[info.ChunkIndex];
-            var slot1 = chunk1.GetComponentReadOnly<RelationSlot>(info.SlotInChunk, compIdx1);
+            var slot1 = Unsafe.ReadUnaligned<RelationSlot>(GetRelationValue(source, compType));
             return slot1.TargetId == target.Id && slot1.TargetVersion == target.Version;
         }
 
@@ -196,7 +199,7 @@ namespace EntJoy.ECS
         /// </summary>
         private unsafe void DestroyEntityCore(Entity entity, List<RelationNotification> preparedNotifications = null, bool notificationsPrepared = false, bool alreadyValidated = false, bool observersAbsent = false)
         {
-            if (!alreadyValidated && (uint)entity.Id >= (uint)entities.Length)
+            if (!alreadyValidated && !_entityLocations.Contains(entity.Id))
                 throw new InvalidOperationException($"Entity {entity} has an invalid ID.");
             ref var entityInfoRef = ref GetEntityInfoRef(entity.Id);
             if (!alreadyValidated && entityInfoRef.Version != entity.Version)
@@ -204,7 +207,14 @@ namespace EntJoy.ECS
             var archetype = entityInfoRef.Archetype;
             if (archetype == null) return;
             int oldChunkIndex = entityInfoRef.ChunkIndex;
-            var notifications = notificationsPrepared ? preparedNotifications : (observersAbsent ? null : CaptureDestroyedNotifications(entity));
+            List<RelationNotification> notifications = notificationsPrepared ? preparedNotifications : null;
+            if (!notificationsPrepared && !observersAbsent)
+            {
+                notifications = _destroyNotificationsBuffer;
+                notifications.Clear();
+                CaptureDestroyedNotifications(entity, notifications);
+                if (notifications.Count == 0) notifications = null;
+            }
             // 三项关系清理各自先判空：无关系的 World 里它们是纯开销。
             if (archetype.HasRelationships) CleanupSourceRelations(entity, entityInfoRef, archetype);
             CleanupMultiSourceRelations(entity);   // 内部在无多值关系数据时直接返回

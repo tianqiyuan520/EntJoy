@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Threading;
@@ -20,8 +19,9 @@ namespace EntJoy.JobSystem
         private volatile bool _stop;
 
         private string _lastSeenSha = "";
-        private long _lastSeenTicks;
-        private string _pendingPath;        // 已 copy 好、等待宿主在安全点处理的新文件
+        private const int MaxLoadRetries = 3;
+        private readonly record struct PendingReload(string Path, int Retries, long ReadyAt);
+        private PendingReload? _pending;
         private int _processed;
 
         /// <summary>监视 <paramref name="directory"/> 里 `<c>NativeTranspiled*.dll</c> 的变化。</summary>
@@ -37,8 +37,19 @@ namespace EntJoy.JobSystem
 
         public void Start()
         {
-            if (_thread != null) return;
+            var existing = _thread;
+            if (existing != null)
+            {
+                if (existing.IsAlive)
+                {
+                    if (!_stop) return;
+                    if (!existing.Join(1000) || existing.IsAlive)
+                        throw new InvalidOperationException("NativeHotReloadWatcher is still stopping; retry after it exits.");
+                }
+                _thread = null;
+            }
             _stop = false;
+            lock (_lock) _pending = null;
             PruneStaleCopies();
             // 记下基线：启动时已有的那份不算"变化"
             try
@@ -46,7 +57,6 @@ namespace EntJoy.JobSystem
                 // 只取基线指纹（返回值 = 最新文件路径，这里不需要）
                 FindNewest(out string sha, out long ticks);
                 _lastSeenSha = sha;
-                _lastSeenTicks = ticks;
             }
             catch { /* 目录还没东西：下一轮自然会检测到 */ }
 
@@ -81,8 +91,10 @@ namespace EntJoy.JobSystem
         {
             _stop = true;
             var t = _thread;
-            _thread = null;
             if (t != null && t.IsAlive) t.Join(1000);
+            // 线程仍未退出（慢 I/O）时保留引用：下一次 Start 看到它就不会再起第二个轮询线程，
+            // 否则两个线程会各自推进 _lastSeenSha、各搬一份副本。
+            if (t == null || !t.IsAlive) _thread = null;
         }
 
         private void PollLoop()
@@ -97,22 +109,14 @@ namespace EntJoy.JobSystem
                         && DateTime.UtcNow.Ticks - ticks > TimeSpan.TicksPerMillisecond * 250)
                     {
                         string copyTo = Path.Combine(_dir, "NativeTranspiled.auto" + sha.Substring(0, 8) + ".dll");
-                        if (!File.Exists(copyTo))
-                        {
-                            File.Copy(newest, copyTo, overwrite: false);
-                            // 伴生清单要跟着搬：守卫按"与 DLL 同名的旁挂清单"找它，换名后找不到 ⇒ 缺声明即拒
-                            string srcManifest = Path.ChangeExtension(newest, ".layout.json");
-                            string dstManifest = Path.ChangeExtension(copyTo, ".layout.json");
-                            if (File.Exists(srcManifest) && !File.Exists(dstManifest))
-                                File.Copy(srcManifest, dstManifest, overwrite: false);
-                            lock (_lock)
-                            {
-                                _pendingPath = copyTo;
-                            }
-                            Console.Error.WriteLine($"[HOTRELOAD] auto-detected {Path.GetFileName(newest)} sha={sha.Substring(0, 8)} -> {Path.GetFileName(copyTo)}");
-                        }
+                        if (!File.Exists(copyTo)) File.Copy(newest, copyTo, overwrite: false);
+                        string srcManifest = Path.ChangeExtension(newest, ".layout.json");
+                        string dstManifest = Path.ChangeExtension(copyTo, ".layout.json");
+                        if (File.Exists(srcManifest) && !File.Exists(dstManifest))
+                            File.Copy(srcManifest, dstManifest, overwrite: false);
+                        lock (_lock) _pending = new PendingReload(copyTo, 0, Environment.TickCount64);
                         _lastSeenSha = sha;
-                        _lastSeenTicks = ticks;
+                        Console.Error.WriteLine($"[HOTRELOAD] auto-detected {Path.GetFileName(newest)} sha={sha.Substring(0, 8)} -> {Path.GetFileName(copyTo)}");
                     }
                 }
                 catch (Exception ex)
@@ -149,25 +153,36 @@ namespace EntJoy.JobSystem
         /// </summary>
         public bool TryProcessPending(out NativeReloadResult result, out double elapsedMs)
         {
-            string path;
+            PendingReload pending;
             lock (_lock)
             {
-                path = _pendingPath;
-                _pendingPath = null;
-            }
-            if (path == null)
-            {
-                result = default;
-                elapsedMs = 0;
-                return false;
+                if (_stop || _pending is not { } next || Environment.TickCount64 < next.ReadyAt)
+                {
+                    result = default;
+                    elapsedMs = 0;
+                    return false;
+                }
+                pending = next;
+                _pending = null;
             }
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            result = NativeJobScheduler.ReloadNativeLibrary(path);
+            result = NativeJobScheduler.ReloadNativeLibrary(pending.Path);
             sw.Stop();
+            bool retry = false;
+            lock (_lock)
+            {
+                // 新编译结果优先。重试仍由宿主在安全点执行，并复用已复制的同一份文件。
+                if (!_stop && _pending == null && result.Outcome == NativeReloadOutcome.LoadFailed && pending.Retries < MaxLoadRetries)
+                {
+                    _pending = new PendingReload(pending.Path, pending.Retries + 1, Environment.TickCount64 + _pollMs);
+                    retry = true;
+                }
+                _processed++;
+            }
             elapsedMs = sw.Elapsed.TotalMilliseconds;
-            lock (_lock) _processed++;
+            if (retry) Console.Error.WriteLine($"[HOTRELOAD] load failed, retry {pending.Retries + 1}/{MaxLoadRetries} pending");
             Console.Error.WriteLine(
-                $"[HOTRELOAD] auto-processed {Path.GetFileName(path)} outcome={result.Outcome} in {elapsedMs:F0} ms");
+                $"[HOTRELOAD] auto-processed {Path.GetFileName(pending.Path)} outcome={result.Outcome} in {elapsedMs:F0} ms");
             return true;
         }
 

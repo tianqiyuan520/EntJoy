@@ -1,3 +1,4 @@
+using System;
 using EntJoy.JobSystem;
 
 namespace EntJoy.ECS
@@ -9,12 +10,23 @@ namespace EntJoy.ECS
     /// </summary>
     public struct SystemState
     {
-        public JobHandle Dependency;
+        internal SystemRunContext? Context;
+
+        public JobHandle Dependency
+        {
+            get => Context?.Dependency ?? default;
+            set
+            {
+                if (Context == null)
+                    throw new InvalidOperationException("SystemState is only valid while OnUpdate is executing.");
+                Context.SetExplicitDependency(value);
+            }
+        }
 
         public void CompleteDependency()
         {
-            Dependency.Complete();
-            Dependency = default;
+            if (Context == null) return;
+            SystemDependencyScope.WaitForPending(Context.Dependency);
         }
     }
 

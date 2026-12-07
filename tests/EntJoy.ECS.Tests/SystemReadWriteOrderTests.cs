@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using EntJoy.ECS;
@@ -83,7 +84,7 @@ namespace EntJoy.ECS.Tests
         public void OnUpdate()
         {
             var em = World.DefaultWorld.EntityManager;
-            SawReadDependency = !em.GetLastReader(ComponentTypeManager.GetComponentType(typeof(Position))).IsNull;
+            SawReadDependency = SystemReadWriteOrderTests.HasPositionReaders(em);
             new OrderProbeWriteCheckJob().Schedule(new QueryBuilder().WithAll<Position>());
         }
     }
@@ -95,8 +96,7 @@ namespace EntJoy.ECS.Tests
         public static bool ReadTableEmptyAfterWriter;
 
         public void OnUpdate() =>
-            ReadTableEmptyAfterWriter = World.DefaultWorld.EntityManager
-                .GetLastReader(ComponentTypeManager.GetComponentType(typeof(Position))).IsNull;
+            ReadTableEmptyAfterWriter = !SystemReadWriteOrderTests.HasPositionReaders(World.DefaultWorld.EntityManager);
     }
 
     // ── 反向守卫图：两个纯读系统（读读必须并行）──
@@ -112,6 +112,56 @@ namespace EntJoy.ECS.Tests
         public void OnUpdate() => new OrderProbeOverlapJob().Schedule(new QueryBuilder().WithAll<Position>());
     }
 
+    [Write(typeof(Position))]
+    [OrderAfter(typeof(OrderProbeReaderASystem))]
+    [OrderAfter(typeof(OrderProbeReaderBSystem))]
+    public struct ReadDependencyObserver : ISystem, ISystemWithState
+    {
+        public static JobHandle Incoming;
+        public void OnUpdate(ref SystemState state) => Incoming = state.Dependency;
+    }
+
+    // ── 写写守卫图：两个 [Write(X)] 系统必须串行 ──
+    public struct WriteProbeSlowWriteJob : IJobChunk
+    {
+        public static int Started;
+        public static int Finished;
+
+        public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask enabledMask)
+        {
+            Interlocked.Increment(ref Started);
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 60) Thread.SpinWait(16);
+            var span = chunk.GetComponentDataSpan<Position>();
+            for (int i = 0; i < span.Length; i++) { span[i].X = 7f; span[i].Y = 7f; }
+            Interlocked.Increment(ref Finished);
+        }
+    }
+
+    public struct WriteProbeCheckJob : IJobChunk
+    {
+        public static int Violations;
+
+        public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask enabledMask)
+        {
+            // 前一个写 job 还没结束就开始跑 ⇒ 依赖断了，两个 job 会同时写同一列
+            if (Volatile.Read(ref WriteProbeSlowWriteJob.Finished) < Volatile.Read(ref WriteProbeSlowWriteJob.Started))
+                Interlocked.Increment(ref Violations);
+        }
+    }
+
+    [Write(typeof(Position))]
+    public struct WriteProbeSlowWriterSystem : ISystem
+    {
+        public void OnUpdate() => new WriteProbeSlowWriteJob().Schedule(new QueryBuilder().WithAll<Position>());
+    }
+
+    [Write(typeof(Position))]
+    public struct WriteProbeCheckerSystem : ISystem
+    {
+        public void OnUpdate() => new WriteProbeCheckJob().Schedule(new QueryBuilder().WithAll<Position>());
+    }
+
     public class SystemReadWriteOrderTests
     {
         static SystemReadWriteOrderTests()
@@ -121,6 +171,109 @@ namespace EntJoy.ECS.Tests
         }
 
         private static Type PositionType => typeof(Position);
+
+        internal static bool HasPositionReaders(EntityManager entities)
+        {
+            var readers = new HashSet<JobHandle>();
+            entities.CollectLastReaders(ComponentTypeManager.GetComponentType(PositionType), readers);
+            return readers.Count != 0;
+        }
+
+        private struct GatedReadJob : IJobChunk
+        {
+            public ManualResetEventSlim Gate;
+            public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask)
+            {
+                if (!Gate.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            }
+        }
+
+        [Fact]
+        public void ReadDependency_ContainsEveryReader()
+        {
+            using var world = new World("AllReaders");
+            var em = world.EntityManager;
+            em.NewEntity(PositionType);
+            var type = ComponentTypeManager.GetComponentType(PositionType);
+            using var firstGate = new ManualResetEventSlim(false);
+            using var secondGate = new ManualResetEventSlim(false);
+            var query = new QueryBuilder().WithAll<Position>();
+            var first = new GatedReadJob { Gate = firstGate }.Schedule(query, world);
+            var second = new GatedReadJob { Gate = secondGate }.Schedule(query, world);
+            try
+            {
+                em.SetLastReader(type, first);
+                em.SetLastReader(type, second);
+                firstGate.Set();
+                Assert.True(SpinWait.SpinUntil(() => first.IsCompleted, TimeSpan.FromSeconds(5)));
+                first.Complete();
+
+                var readers = new HashSet<JobHandle>();
+                em.CollectLastReaders(type, readers);
+                var reader = Assert.Single(readers);
+                Assert.False(reader.IsCompleted);
+                if (TestBackend.IsNative)
+                    Assert.Equal(second._nativeHandle.Handle, reader._nativeHandle.Handle);
+                else
+                    Assert.Equal(second, reader);
+            }
+            finally
+            {
+                firstGate.Set();
+                secondGate.Set();
+                world.CompletePendingNativeEvents();
+            }
+        }
+
+        [Fact]
+        public void ReleasedNativeSourceRemainsInReadAndWriteDependencies()
+        {
+            if (!TestBackend.IsNative) return;
+
+            using var gate = new ManualResetEventSlim(false);
+            using var world = new World("ReleasedDependencySource");
+            var entities = world.EntityManager;
+            entities.NewEntity(PositionType);
+            var type = ComponentTypeManager.GetComponentType(PositionType);
+            var source = new GatedReadJob { Gate = gate }.Schedule(new QueryBuilder().WithAll<Position>(), world);
+            try
+            {
+                NativeJobScheduler.Release(source._nativeHandle);
+                entities.SetLastWriter(type, source);
+                entities.SetLastReader(type, source);
+
+                var writer = entities.GetLastWriter(type);
+                Assert.False(writer.IsCompleted);
+                var readers = new HashSet<JobHandle>();
+                entities.CollectLastReaders(type, readers);
+                Assert.Equal(writer, Assert.Single(readers));
+                entities.ClearLastReader(type);
+                Assert.False(writer.IsCompleted);
+            }
+            finally { gate.Set(); }
+
+            world.CompletePendingNativeEvents();
+            Assert.True(entities.JobTrackingIsIdle);
+        }
+
+        [Fact]
+        public void UnusedCombinedDependency_IsReclaimedAtFrameEnd()
+        {
+            using var world = new World("ReaderCombination");
+            world.EntityManager.NewEntity(PositionType);
+            var runner = new SystemRunner(world);
+            runner.RegisterSystem<OrderProbeReaderASystem>();
+            runner.RegisterSystem<OrderProbeReaderBSystem>();
+            runner.RegisterSystem<ReadDependencyObserver>();
+            ReadDependencyObserver.Incoming = default;
+
+            runner.Update();
+
+            var incoming = ReadDependencyObserver.Incoming;
+            Assert.NotEqual(default(JobHandle), incoming);
+            Assert.False(incoming._nativeHandle.IsValid);
+            Assert.True(incoming._managedHandle.IsExpired);
+        }
 
         /// <summary>读→写：读系统的 Job 仍在飞时，写系统的 Job **必须**等它（旧代码必红）。</summary>
         [Fact]
@@ -149,6 +302,31 @@ namespace EntJoy.ECS.Tests
             world.Dispose();
         }
 
+        /// <summary>
+        /// 写→写：两个 [Write(X)] 系统必须串行。chunk 列视图不做运行期写冲突检测，
+        /// 这条依赖链就是唯一的正确性保证——它断了，两个 job 会同时写同一列。
+        /// </summary>
+        [Fact]
+        public void TwoWriterSystems_Serialize()
+        {
+            var world = new World("RWWriteWrite");
+            world.EntityManager.NewEntity(typeof(Position));
+
+            var runner = new SystemRunner(world);
+            runner.RegisterSystem<WriteProbeSlowWriterSystem>();
+            runner.RegisterSystem<WriteProbeCheckerSystem>();
+
+            WriteProbeSlowWriteJob.Started = 0;
+            WriteProbeSlowWriteJob.Finished = 0;
+            WriteProbeCheckJob.Violations = 0;
+
+            runner.Update();
+
+            Assert.Equal(0, WriteProbeCheckJob.Violations);
+            Assert.True(Volatile.Read(ref WriteProbeSlowWriteJob.Started) > 0, "慢写 job 应真的执行过");
+
+            world.Dispose();
+        }
         /// <summary>反向守卫：两个 [Read(X)] 系统**必须**并行（读表不得把读读也串行化）。</summary>
         [Fact]
         public void TwoReaderSystems_StayParallel()

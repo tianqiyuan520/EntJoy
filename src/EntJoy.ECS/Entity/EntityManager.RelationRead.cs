@@ -12,26 +12,6 @@ namespace EntJoy.ECS
             return target.IsValid && IsAlive(target.ToEntity());
         }
 
-        /// <summary>逐实体关系条件，供查询运行时与生成的枚举代码使用。</summary>
-        public bool MatchesRelationshipFilter(QueryBuilder query, Chunk chunk, int entityIndex)
-        {
-            CheckDisposed();
-            if (!query.HasRelationshipFilter) return true;
-            if ((uint)entityIndex >= (uint)chunk.EntityCount) throw new ArgumentOutOfRangeException(nameof(entityIndex));
-            chunk.Archetype.CheckReadable();
-            if (!IsRelationshipTargetAlive(query.RelationshipFilterTarget)) return false;
-            var type = ComponentTypeManager.GetComponentType(query.RelationshipFilterType.Type);
-            if (!type.IsRelation) throw new ArgumentException("Relationship filter requires a relationship type.");
-            if (type.IsMultiRelation && type.MultiRelationMaxSlots == 0)
-                return _relationListStore.Has(type.Id, chunk.GetEntity(entityIndex), query.RelationshipFilterTarget);
-            if (!chunk.Archetype.Has(type.Type)) return false;
-            int column = chunk.Archetype.GetComponentTypeIndex(type);
-            byte* value = (byte*)chunk.GetComponentArrayPointer(column) + entityIndex * type.Size;
-            for (int slot = 0; slot < Math.Max(1, type.MultiRelationMaxSlots); slot++)
-                if (((RelationSlot*)value)[slot].Matches(query.RelationshipFilterTarget)) return true;
-            return false;
-        }
-
         /// <summary>已校验目标与槽位后的托管列表关系读取，供持有查询迭代租约的游标使用。</summary>
         internal bool MatchesRelationshipListTarget(Chunk chunk, int entityIndex, int typeId, RelationSlot target)
             => _relationListStore.Has(typeId, chunk.GetEntity(entityIndex), target);

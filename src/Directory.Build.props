@@ -16,6 +16,7 @@
     <PackageOutputPath>$(MSBuildThisFileDirectory)..\artifacts\packages\</PackageOutputPath>
     <!-- 预编译原生制品（由 tools/NativeDllCore 构建后 stage 到此目录；消费方式见 README《通过 NuGet 使用》） -->
     <EntJoyNativeStageDir Condition="'$(EntJoyNativeStageDir)' == ''">$(MSBuildThisFileDirectory)..\artifacts\native\win-x64\</EntJoyNativeStageDir>
+    <EntJoyArm64NativeStageDir Condition="'$(EntJoyArm64NativeStageDir)' == ''">$(MSBuildThisFileDirectory)..\artifacts\native\win-arm64\</EntJoyArm64NativeStageDir>
   </PropertyGroup>
 
 </Project>

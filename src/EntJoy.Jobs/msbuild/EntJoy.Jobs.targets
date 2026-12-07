@@ -9,7 +9,7 @@
   <!-- 仓库内：任务程序集需先构建 -->
   <Target Name="EntJoyBuildNativeTranspilerTasks" BeforeTargets="EntJoyCompileNative"
           Condition="'$(EntJoyConsumeMode)' == 'Source'"
-          Inputs="$(_EntJoyTasksProject);$(EntJoyRepoRoot)src\NativeTranspiler.Tasks\NativeCompileTask.cs"
+          Inputs="$(_EntJoyTasksProject);$(EntJoyRepoRoot)src\NativeTranspiler.Tasks\**\*.cs"
           Outputs="$(_EntJoyTasksAssembly)">
     <MSBuild Projects="$(_EntJoyTasksProject)" Targets="Build" Properties="Configuration=$(Configuration)" />
   </Target>
@@ -19,26 +19,46 @@
     <RemoveDir Directories="$(IntermediateOutputPath)NativeTranspiler.Analyzer.NativeTranspilerGenerator" ContinueOnError="true" />
   </Target>
 
+  <Target Name="EntJoySelectNativeTarget">
+    <PropertyGroup>
+      <_EntJoyNativeRid>$(RuntimeIdentifier)</_EntJoyNativeRid>
+      <_EntJoyNativeRid Condition="'$(_EntJoyNativeRid)' == '' And ('$(PlatformTarget)' == 'ARM64' Or '$(PlatformTarget)' == 'x64')">win-$(PlatformTarget.ToLowerInvariant())</_EntJoyNativeRid>
+      <_EntJoyNativeRid Condition="'$(_EntJoyNativeRid)' == '' And ('$(PlatformTarget)' == '' Or '$(PlatformTarget)' == 'AnyCPU')">$(NETCoreSdkRuntimeIdentifier)</_EntJoyNativeRid>
+      <_EntJoyCmakePlatform Condition="'$(_EntJoyNativeRid)' == 'win-x64'">x64</_EntJoyCmakePlatform>
+      <_EntJoyCmakePlatform Condition="'$(_EntJoyNativeRid)' == 'win-arm64'">ARM64</_EntJoyCmakePlatform>
+      <EntJoyPrebuiltNativeDir Condition="'$(EntJoyConsumeMode)' == 'Package' And '$(EntJoyPrebuiltNativeDir)' == '' And '$(_EntJoyNativeRid)' == 'win-arm64'">$(_EntJoyPackageRoot)build\native\arm64\</EntJoyPrebuiltNativeDir>
+      <EntJoyPrebuiltNativeDir Condition="'$(EntJoyConsumeMode)' == 'Package' And '$(EntJoyPrebuiltNativeDir)' == ''">$(_EntJoyPackageRoot)build\native\</EntJoyPrebuiltNativeDir>
+      <_EntJoyPackagedRuntime Condition="'$(_EntJoyCmakePlatform)' != ''">$(_EntJoyPackageRoot)runtimes\$(_EntJoyNativeRid)\native\NativeDll.dll</_EntJoyPackagedRuntime>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="EntJoySetNativeCodeGenDir" BeforeTargets="GenerateMSBuildEditorConfigFileCore" DependsOnTargets="EntJoySelectNativeTarget">
+    <PropertyGroup Condition="'$(EntJoyNativeCodeGenDir)' == ''">
+      <_EntJoyNativeBuildInputs>$(MSBuildProjectFullPath)|$(Configuration)|$(Platform)|$(TargetFramework)|$(_EntJoyNativeRid)|$(DefineConstants)|$(LangVersion)|$(EntJoyNativeDllDir)|$(EntJoyPrebuiltNativeDir)</_EntJoyNativeBuildInputs>
+      <_EntJoyNativeBuildKey>$([MSBuild]::StableStringHash('$(_EntJoyNativeBuildInputs)'))</_EntJoyNativeBuildKey>
+      <EntJoyNativeCodeGenDir>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'n$(_EntJoyNativeBuildKey)'))</EntJoyNativeCodeGenDir>
+    </PropertyGroup>
+  </Target>
+
   <Target Name="EntJoyCompileNative" AfterTargets="CoreCompile" DependsOnTargets="EntJoyBuildNativeTranspilerTasks"
-          Condition="'$(EnableNativeCompile)' != 'false' And Exists('$(MSBuildProjectDirectory)\NativeTranspiler_Generated\CMakeLists.txt')">
+          Condition="'$(EnableNativeCompile)' != 'false' And '$(EntJoyNativeCodeGenDir)' != '' And Exists('$(EntJoyNativeCodeGenDir)CMakeLists.txt')">
     <Message Importance="high" Text="Starting native compilation for generated C++/ISPC code..." />
-    <NativeCompileTask NativeCodeGenDir="$(MSBuildProjectDirectory)\NativeTranspiler_Generated\"
+    <NativeCompileTask NativeCodeGenDir="$(EntJoyNativeCodeGenDir)"
                        NativeDllDir="$(EntJoyNativeDllDir)"
+                       CMakePlatform="$(_EntJoyCmakePlatform)"
+                       PrebuiltNativeDir="$(EntJoyPrebuiltNativeDir)"
                        PrebuiltNative="$(EntJoyIsPrebuiltNative)" />
   </Target>
 
-  <Target Name="EntJoyCopyNativeDll" AfterTargets="EntJoyCompileNative" Condition="'$(EnableNativeCompile)' != 'false'">
+  <Target Name="EntJoyCopyNativeDll" AfterTargets="EntJoyCompileNative"
+          Condition="'$(EnableNativeCompile)' != 'false' And '$(EntJoyNativeCodeGenDir)' != '' And Exists('$(EntJoyNativeCodeGenDir)CMakeLists.txt')">
     <ItemGroup>
-      <_EntJoyBuildOutput Include="$(MSBuildProjectDirectory)\NativeTranspiler_Generated\build\Release\NativeDll.dll" Condition="Exists('$(MSBuildProjectDirectory)\NativeTranspiler_Generated\build\Release\NativeDll.dll')" />
-      <_EntJoyBuildOutput Include="$(MSBuildProjectDirectory)\NativeTranspiler_Generated\build\Release\NativeTranspiled.dll" Condition="Exists('$(MSBuildProjectDirectory)\NativeTranspiler_Generated\build\Release\NativeTranspiled.dll')" />
+      <_EntJoyBuildOutput Include="$(EntJoyNativeCodeGenDir)build\Release\NativeDll.dll" Condition="'$(EntJoyIsPrebuiltNative)' != 'true'" />
+      <_EntJoyBuildOutput Include="$(EntJoyNativeCodeGenDir)build\Release\NativeTranspiled.dll" />
     </ItemGroup>
-    <Copy SourceFiles="@(_EntJoyBuildOutput)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="false" Condition="'@(_EntJoyBuildOutput)' != ''" />
-    <!-- 产物缺失时必须让构建失败：Copy 的条件写法在找不到文件时静默跳过，问题会推迟到运行期。
-         AfterTargets 在被 hook 的目标因条件未运行时仍会执行，因此这里也要求生成目录确实存在。 -->
-    <Error Condition="Exists('$(MSBuildProjectDirectory)\NativeTranspiler_Generated\CMakeLists.txt') And !Exists('$(MSBuildProjectDirectory)\NativeTranspiler_Generated\build\Release\NativeTranspiled.dll')"
-           Text="NativeTranspiled.dll was not produced under $(MSBuildProjectDirectory)\NativeTranspiler_Generated\build\Release\. Run a clean native build; the application would otherwise fail with DllNotFoundException at runtime." />
-    <Error Condition="Exists('$(MSBuildProjectDirectory)\NativeTranspiler_Generated\CMakeLists.txt') And '$(EntJoyIsPrebuiltNative)' != 'true' And !Exists('$(MSBuildProjectDirectory)\NativeTranspiler_Generated\build\Release\NativeDll.dll')"
-           Text="NativeDll.dll was not produced under $(MSBuildProjectDirectory)\NativeTranspiler_Generated\build\Release\." />
+    <Copy SourceFiles="@(_EntJoyBuildOutput)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="false">
+      <Output TaskParameter="CopiedFiles" ItemName="FileWrites" />
+    </Copy>
     <!-- 历史遗留：合并前的单 DLL 名，删除避免串旧版本 -->
     <Delete Files="$(OutputPath)NativeTranspiler_Generated.dll" ContinueOnError="true" />
   </Target>
@@ -47,7 +67,7 @@
        纯托管构建也要放好，否则守卫会因"缺清单"而拒绝。 -->
   <Target Name="EntJoyCopyLayoutManifest" AfterTargets="Build">
     <ItemGroup>
-      <_EntJoyLayoutManifest Include="$(MSBuildProjectDirectory)\NativeTranspiler_Generated\LayoutFingerprint.json" Condition="Exists('$(MSBuildProjectDirectory)\NativeTranspiler_Generated\LayoutFingerprint.json')" />
+      <_EntJoyLayoutManifest Include="$(EntJoyNativeCodeGenDir)LayoutFingerprint.json" Condition="'$(EntJoyNativeCodeGenDir)' != '' And Exists('$(EntJoyNativeCodeGenDir)LayoutFingerprint.json')" />
     </ItemGroup>
     <!-- 用 Path.Combine：`-o <dir>` / `-p:OutputPath=<dir>` 是全局属性，不带结尾分隔符，拼接会得到畸形路径 -->
     <Copy SourceFiles="@(_EntJoyLayoutManifest)"
@@ -74,18 +94,14 @@
   </Target>
 
   <!-- Package 模式：运行时 NativeDll.dll 随包提供，纯托管消费者零工具链即可运行 -->
-  <Target Name="EntJoyCopyPackagedNativeRuntime" AfterTargets="Build" Condition="'$(EntJoyConsumeMode)' == 'Package'">
-    <ItemGroup>
-      <_EntJoyPackagedRuntime Include="$(MSBuildThisFileDirectory)..\runtimes\win-x64\native\NativeDll.dll" Condition="Exists('$(MSBuildThisFileDirectory)..\runtimes\win-x64\native\NativeDll.dll')" />
-    </ItemGroup>
-    <Copy SourceFiles="@(_EntJoyPackagedRuntime)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="'@(_EntJoyPackagedRuntime)' != ''" />
+  <Target Name="EntJoyCopyPackagedNativeRuntime" AfterTargets="Build" DependsOnTargets="EntJoySelectNativeTarget"
+          Condition="'$(EntJoyConsumeMode)' == 'Package'">
+    <Copy SourceFiles="$(_EntJoyPackagedRuntime)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('$(_EntJoyPackagedRuntime)')" />
   </Target>
 
-  <Target Name="EntJoyCopyPackagedNativeRuntimeToPublish" AfterTargets="Publish" Condition="'$(EntJoyConsumeMode)' == 'Package'">
-    <ItemGroup>
-      <_EntJoyPackagedRuntimePublish Include="$(MSBuildThisFileDirectory)..\runtimes\win-x64\native\NativeDll.dll" Condition="Exists('$(MSBuildThisFileDirectory)..\runtimes\win-x64\native\NativeDll.dll')" />
-    </ItemGroup>
-    <Copy SourceFiles="@(_EntJoyPackagedRuntimePublish)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" Condition="'@(_EntJoyPackagedRuntimePublish)' != ''" />
+  <Target Name="EntJoyCopyPackagedNativeRuntimeToPublish" AfterTargets="Publish" DependsOnTargets="EntJoySelectNativeTarget"
+          Condition="'$(EntJoyConsumeMode)' == 'Package'">
+    <Copy SourceFiles="$(_EntJoyPackagedRuntime)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" Condition="Exists('$(_EntJoyPackagedRuntime)')" />
   </Target>
 
 </Project>

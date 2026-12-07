@@ -8,6 +8,13 @@ namespace EntJoy.ECS
     public unsafe sealed partial class Archetype : IDisposable
     {
         private readonly List<Chunk> _chunkList = new();
+
+        // 块回收前让所有副本失效：租约随块走，只有被回收的那块失效，仍存活的块不受影响。
+        internal void InvalidateAllChunkViews()
+        {
+            var span = CollectionsMarshal.AsSpan(_chunkList);
+            for (int i = 0; i < span.Length; i++) span[i].InvalidateLease();
+        }
         // 此索引之前的块已满；移除实体时回退，新增时向前扫描。
         private int _firstChunkWithRoom;
         private readonly int _chunkCapacity;
@@ -97,9 +104,37 @@ namespace EntJoy.ECS
 
         public int ChunkCount => _chunkList.Count;
 
+        /// <summary>
+        /// 块列表（只读视图）。不返回 <see cref="List{T}"/>：`ref readonly` 只固定引用，不禁止调用
+        /// `Clear/Add`，那会让块列表与已发出去的副本脱钩且不归还内存。
+        /// </summary>
+        public IReadOnlyList<Chunk> ChunkList => _chunkListView ??= _chunkList.AsReadOnly();
 
+        private System.Collections.ObjectModel.ReadOnlyCollection<Chunk>? _chunkListView;
 
-        public ref readonly List<Chunk> ChunkList => ref _chunkList;
+        // 热路径与内部改写用可写引用；只有本程序集能用。
+        internal ref readonly List<Chunk> ChunkListInternal => ref _chunkList;
+
+        // 按内存块找块下标：用循环而不是带闭包的 FindIndex，销毁路径不产生委托分配。
+        internal int FindChunkIndexByMemory(nint memoryBlock)
+        {
+            for (int i = 0; i < _chunkList.Count; i++)
+                if (_chunkList[i].MemoryBlock == memoryBlock) return i;
+            return -1;
+        }
+
+        // 找一块"空且未被本轮预留"的块；hasReserved 为 false 时只看是否为空。
+        internal int FindEmptyUnreservedChunkIndex(HashSet<nint> reserved)
+        {
+            for (int i = 0; i < _chunkList.Count; i++)
+            {
+                var chunk = _chunkList[i];
+                if (chunk.EntityCount != 0) continue;
+                if (reserved != null && reserved.Contains(chunk.MemoryBlock)) continue;
+                return i;
+            }
+            return -1;
+        }
 
         /// <summary>本 Archetype 已分配的 slab 数量（内存分析器用）。</summary>
         public int SlabCount => _slabs.Count;
@@ -115,15 +150,13 @@ namespace EntJoy.ECS
             }
         }
         /// <summary>
-        /// _chunkList 的零拷贝只读视图，供调度与查询热路径遍历（不再每次 new List 拷贝）。
-        /// 前提是同线程顺序模型：构建快照期间主线程不做结构变更。
+        /// _chunkList 的零拷贝只读视图，供调度与查询热路径遍历。前提是同线程顺序模型：构建快照期间主线程不做结构变更。
         /// </summary>
         public ReadOnlySpan<Chunk> ChunkSpan
         {
             get
             {
-                // .NET 10+ 签名：CollectionsMarshal.AsSpan(List<T>?) 为无 ref 重载
-                //（旧 ref 重载在本机 SDK 10 下解析为 CS1615）。
+                // .NET 10+ 的 CollectionsMarshal.AsSpan(List<T>?) 是无 ref 重载（带 ref 会解析为 CS1615）。
                 // 返回 List 底层数组的零拷贝视图（List<T> 为引用类型，别名零拷贝）。
                 return CollectionsMarshal.AsSpan(_chunkList);
             }
@@ -221,9 +254,11 @@ namespace EntJoy.ECS
             int id = componentType.Id;
             if ((uint)id < (uint)_componentColumns.Length)
             {
+                // 数组在构造时按列填好，0 就是"本原型没有这一列"，不必再查字典。
                 column = _componentColumns[id] - 1;
-                if (column >= 0) return true;
+                return column >= 0;
             }
+            // id 超出密集数组覆盖范围（稀疏 id），只能回落字典。
             return componentTypeRecorder.TryGetValue(componentType, out column);
         }
 

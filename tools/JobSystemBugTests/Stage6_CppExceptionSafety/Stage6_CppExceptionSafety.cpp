@@ -198,8 +198,8 @@ int TestBackendRejectRunsCleanup() {
     JobSystem::Scheduler::Initialize(1);
     // Stop the backend while retaining the global object.  This models a
     // submission racing the lifecycle gate and exercises the rollback path.
-    Require(JobSystem::g_chaseLevScheduler != nullptr, "scheduler was not created");
-    JobSystem::g_chaseLevScheduler->Stop();
+    Require(JobSystem::LoadChaseLevScheduler() != nullptr, "scheduler was not created");
+    JobSystem::LoadChaseLevScheduler()->Stop();
     std::atomic<int> executed{0}, cleaned{0};
     ThrowCtx ctx{&executed, &cleaned};
     auto handle = JobSystem::Scheduler::Schedule(&NoopJob, &ctx, &ChildCleanupOnly);

@@ -45,6 +45,18 @@ public struct PkgParallelForJob : IJobParallelFor
     }
 }
 
+[NativeTranspile(Target = BackendTarget.Ispc)]
+public struct PkgIspcJob : IJobParallelFor
+{
+    public NativeArray<int> Values;
+    public NativeList<int> Deltas;
+
+    public void Execute(int index)
+    {
+        Values[index] += Deltas[0];
+    }
+}
+
 [NativeTranspile(Target = BackendTarget.Cpp)]
 public struct PkgBatchJob : IJobParallelForBatch
 {
@@ -94,7 +106,7 @@ public static class Program
 
     private static int _failures;
 
-    public static int Main()
+    public static int Main(string[] args)
     {
         NativeJobScheduler.Initialize();
         var single = new NativeArray<int>(N, Allocator.Persistent);
@@ -105,6 +117,13 @@ public static class Program
         var managedParallelFor = new NativeArray<int>(N, Allocator.Persistent);
         try
         {
+            bool noNative = Array.IndexOf(args, "--fallback") >= 0;
+            if (args.Length > 0 && args[0] != "--fallback" && args[0] != System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString())
+                throw new InvalidOperationException($"Unexpected process architecture. Expected {args[0]}.");
+            if (NativeJobScheduler.UseFallback != noNative || NativeJobScheduler.CanUseTranspiledJobs == noNative)
+                throw new InvalidOperationException("Unexpected native JobSystem or transpiled module state.");
+            if (!noNative)
+                NativeJobScheduler.GetNativeExportPtr("SharpNative_Job_g_PkgParallelForJob_Execute_Batch");
             Init(single); Init(forJob); Init(parallelFor); Init(batch);
             Init(managedSingle); Init(managedParallelFor);
 
@@ -113,21 +132,28 @@ public static class Program
             new PkgParallelForJob { Values = parallelFor, Delta = Delta }.Schedule(N, Batch).Complete();
             new PkgBatchJob { Values = batch, Delta = Delta }.Schedule(N, Batch).Complete();
 
+            // 参照臂走当前后端可用的调度入口：没有原生库时由托管调度器执行。
             var mSingle = new ManagedSingleJob { Values = managedSingle, Delta = Delta };
-            NativeJobHandle hs = NativeJobScheduler.Schedule(ref mSingle);
-            NativeJobScheduler.Complete(ref hs);
+            JobScheduler.Schedule(ref mSingle).Complete();
 
             var mParallel = new ManagedParallelForJob { Values = managedParallelFor, Delta = Delta };
-            NativeJobHandle hp = NativeJobScheduler.ScheduleParallelFor(ref mParallel, N, Batch);
-            NativeJobScheduler.Complete(ref hp);
+            JobScheduler.ScheduleParallelFor(ref mParallel, N, Batch).Complete();
 
             Check("IJob/Cpp", single, managedSingle);
             Check("IJobFor/Cpp", forJob, managedSingle);
             Check("IJobParallelFor/Cpp", parallelFor, managedParallelFor);
             Check("IJobParallelForBatch/Cpp", batch, managedParallelFor);
+            using var deltas = new NativeList<int>(1);
+            deltas.Add(Delta);
+            Init(parallelFor);
+            new PkgIspcJob { Values = parallelFor, Deltas = deltas }.Schedule(N, Batch).Complete();
+            Check("IJobParallelFor/Ispc Schedule", parallelFor, managedParallelFor);
+            Init(parallelFor);
+            new PkgIspcJob { Values = parallelFor, Deltas = deltas }.Run(N);
+            Check("IJobParallelFor/Ispc Run", parallelFor, managedParallelFor);
 
             Console.WriteLine(_failures == 0
-                ? "PASS: NuGet Jobs-only consumer (4 transpiled array-job shapes, no EntJoy.ECS reference)."
+                ? "PASS: NuGet Jobs-only consumer (Cpp and ISPC job bindings)."
                 : $"FAIL: {_failures} check(s) failed.");
             return _failures == 0 ? 0 : 1;
         }

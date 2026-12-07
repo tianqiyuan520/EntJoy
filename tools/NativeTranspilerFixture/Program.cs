@@ -25,9 +25,94 @@ using NativeTranspilerFixture;
 const int N = 1024;
 int failed = 0;
 
-JobScheduler.Initialize();
-if (!JobScheduler.IsNative) throw new InvalidOperationException("The native generator fixture requires the Native backend.");
+int configuredWorkers = 0;
+bool configuredAssist = true;
+var remainingArgs = new List<string>();
+for (int i = 0; i < args.Length; i++)
+{
+    if (args[i] == "--workers" && i + 1 < args.Length) configuredWorkers = int.Parse(args[++i]);
+    else if (args[i] == "--assist" && i + 1 < args.Length) configuredAssist = args[++i] != "0";
+    else remainingArgs.Add(args[i]);
+}
+args = remainingArgs.ToArray();
+JobScheduler.Initialize(new JobConfig { Workers = configuredWorkers, MainThreadAssist = configuredAssist });
 Console.OutputEncoding = System.Text.Encoding.UTF8;
+if (args is ["backend", var expectedBackend])
+{
+    try { BackendDispatchFixture.Run(expectedBackend); }
+    finally { JobScheduler.Shutdown(); }
+    return 0;
+}
+if (!NativeJobScheduler.CanUseTranspiledJobs) throw new InvalidOperationException("The native generator fixture requires generated kernels.");
+if (args is ["reload", var stagingDirectory, ..])
+{
+    try { ReloadFixture.Run(stagingDirectory, args.Length == 3 ? args[2] : null); }
+    finally { JobScheduler.Shutdown(); }
+    return 0;
+}
+if (args.Length > 0 && args[0] == "bench-bool")
+{
+    const int benchCount = 4096;
+    const int candidateCount = 64;
+    var values = new NativeArray<int>(benchCount, Allocator.Persistent);
+    var candidates = new NativeArray<int>(candidateCount, Allocator.Persistent);
+    for (int i = 0; i < benchCount; i++) values[i] = (i * 37) & 1023;
+    for (int i = 0; i < candidateCount; i++) candidates[i] = i * 3;
+    foreach (bool ignoreSelf in new[] { false, true })
+    {
+        var benchJob = new BoolVariantBenchJob
+        {
+            Values = values,
+            Candidates = candidates,
+            CandidateCount = candidateCount,
+            Epsilon = 1000,
+            IgnoreSelf = ignoreSelf,
+        };
+        for (int warm = 0; warm < 20; warm++) benchJob.Run(benchCount);
+        long checksum = 0;
+        var samples = new System.Collections.Generic.List<double>();
+        for (int rep = 0; rep < 15; rep++)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            const int rounds = 200;
+            for (int round = 0; round < rounds; round++) benchJob.Run(benchCount);
+            sw.Stop();
+            samples.Add(sw.Elapsed.TotalMilliseconds * 1000.0 / rounds);
+        }
+        for (int i = 0; i < benchCount; i++) checksum += values[i];
+        samples.Sort();
+        Console.WriteLine($"BOOLBENCH ignoreSelf={ignoreSelf} median_us={samples[samples.Count / 2]:F2} min_us={samples[0]:F2} checksum={checksum}");
+    }
+    values.Dispose();
+    candidates.Dispose();
+    NativeJobScheduler.Shutdown();
+    return 0;
+}if (args.Length > 0 && args[0] == "bench-mask")
+{
+    using var benchWorld = new EntJoy.ECS.World("ZeroMaskBench");
+    benchWorld.CreateEntities(4097, typeof(MaskValue));
+    var benchQuery = new EntJoy.ECS.QueryBuilder().WithAll<MaskValue>();
+    foreach (uint flags in new uint[] { 0u, 7u })
+    {
+        var benchJob = new ChunkMaskJob { Flags = flags };
+        for (int warm = 0; warm < 200; warm++)
+            NativeTranspiler.Bindings.NativeExports.RunImmediate_ChunkMaskJob_ED86F1CB0AB658C8(ref benchJob, benchQuery, benchWorld);
+        var samples = new System.Collections.Generic.List<double>();
+        for (int rep = 0; rep < 15; rep++)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            const int rounds = 1000;
+            for (int round = 0; round < rounds; round++)
+                NativeTranspiler.Bindings.NativeExports.RunImmediate_ChunkMaskJob_ED86F1CB0AB658C8(ref benchJob, benchQuery, benchWorld);
+            sw.Stop();
+            samples.Add(sw.Elapsed.TotalMilliseconds * 1000.0 / rounds);
+        }
+        samples.Sort();
+        Console.WriteLine($"MASKBENCH flags={flags} median_us={samples[samples.Count / 2]:F3} min_us={samples[0]:F3}");
+    }
+    NativeJobScheduler.Shutdown();
+    return 0;
+}
 if (args.Length > 0 && args[0] == "columns")
 {
     try { UserColumnFixture.Run(); }
@@ -40,6 +125,7 @@ if (args.Length > 0 && args[0] == "guards")
     finally { NativeJobScheduler.Shutdown(); }
     return 0;
 }
+
 if (args.Length > 0 && args[0] == "alloc")
 {
     try { NativeHandleContractProbe.Run(); }
@@ -52,6 +138,16 @@ if (args.Length > 0 && args[0] == "copy")
     finally { NativeJobScheduler.Shutdown(); }
     return 0;
 }
+if (args.Length > 0 && args[0] == "ispc")
+{
+#if ENTJOY_FIXTURE_ISPC
+    try { IspcBackendFixture.Run(); }
+    finally { NativeJobScheduler.Shutdown(); }
+    return 0;
+#else
+    throw new InvalidOperationException("Build with -p:FixtureIspc=true to run the ISPC fixture.");
+#endif
+}
 if (args.Length > 0 && args[0] == "jobs")
 {
     try { SchedulerDispatchProbe.Run(args.Length > 1 ? args[1] : "jobsystem.csv", args.Length > 2 ? int.Parse(args[2]) : 20); }
@@ -61,11 +157,14 @@ if (args.Length > 0 && args[0] == "jobs")
 Console.WriteLine("=== NativeTranspiler fixture: generated-code semantics (F-4 / F-5) ===");
 GuardedElementFixture.Run();
 UserColumnFixture.Run();
+ListViewFixture.Run();
 TranslationSemanticsFixture.Run();
 Uint2SimdFixture.Run();
 DifferentialTranslationFixture.Run();
 DifferentialPairFixture.Run();
+MathematicsParityFixture.Run();
 ChunkLoopBindingsFixture.Run();
+VerifyNativeLocationLookup();
 RelationshipReadFixture.Run();
 RelationshipMaskFixture.Run();
 RelationshipDependencyFixture.Run();
@@ -312,8 +411,8 @@ unsafe
         var job = new ChunkMaskJob { Flags = flags };
         for (int mode = 0; mode < 2; mode++)
         {
-            if (mode == 0) NativeTranspiler.Bindings.NativeExports.RunImmediate_ChunkMaskJob(ref job, query, world);
-            else NativeTranspiler.Bindings.NativeExports.Schedule_ChunkMaskJob(ref job, query, default, world).Complete();
+            if (mode == 0) NativeTranspiler.Bindings.NativeExports.RunImmediate_ChunkMaskJob_ED86F1CB0AB658C8(ref job, query, world);
+            else NativeTranspiler.Bindings.NativeExports.Schedule_ChunkMaskJob_ED86F1CB0AB658C8(ref job, query, default, world).Complete();
             int visited = 0;
             foreach (var archetype in world.EntityManager.GetAllArchetypes())
             foreach (var chunk in archetype.GetChunks())
@@ -358,8 +457,8 @@ unsafe
             Source = new UserColumnView<int> { Flat = (int*)data.GetUnsafePtr(), Length = count },
             Destination = data, Bias = 17
         };
-        if (mode == 0) NativeTranspiler.Bindings.NativeExports.RunImmediate_ChunkSnapshotJob(ref job, query, world);
-        else NativeTranspiler.Bindings.NativeExports.Schedule_ChunkSnapshotJob(ref job, query, default, world).Complete();
+        if (mode == 0) NativeTranspiler.Bindings.NativeExports.RunImmediate_ChunkSnapshotJob_43EF68B46E87C34C(ref job, query, world);
+        else NativeTranspiler.Bindings.NativeExports.Schedule_ChunkSnapshotJob_43EF68B46E87C34C(ref job, query, default, world).Complete();
         foreach (var archetype in world.EntityManager.GetAllArchetypes())
         foreach (var chunk in archetype.GetChunks())
         {
@@ -535,13 +634,28 @@ unsafe
     var query = new EntJoy.ECS.QueryBuilder().WithAll<ClrFlagData>();
     int bad = 0;
     var job = new ClrLayoutJob { Output = output };
-    NativeTranspiler.Bindings.NativeExports.RunImmediate_ClrLayoutJob(ref job, query, world);
+    NativeTranspiler.Bindings.NativeExports.RunImmediate_ClrLayoutJob_5EB9FC1FAF3F1664(ref job, query, world);
     for (int i = 0; i < entities.Length; i++)
         if (output[i] != (i % 2 == 0 ? 0x4e2d + i : -0x4e2d)) bad++;
-    NativeTranspiler.Bindings.NativeExports.Schedule_ClrLayoutJob(ref job, query, default, world).Complete();
+    NativeTranspiler.Bindings.NativeExports.Schedule_ClrLayoutJob_5EB9FC1FAF3F1664(ref job, query, default, world).Complete();
+    for (int i = 0; i < entities.Length; i++)
+        if (output[i] != (i % 2 == 0 ? 0x4e2d + i : -0x4e2d)) bad++;
+    output.AsSpan().Clear();
+    EntJoy.ECS.JobSystem.ChunkJobScheduler.ScheduleChunk(ref job, em, query).Complete();
     for (int i = 0; i < entities.Length; i++)
         if (output[i] != (i % 2 == 0 ? 0x4e2d + i : -0x4e2d)) bad++;
     Report("[33] CLR bool/byte/char native chunk layout", bad == 0, $"mismatch: {bad}");
+}
+
+{
+    using var values = new NativeArray<int>(17);
+    var job = new ContextMarshallingJob { Tag = 3, Output = values, Bias = 14 };
+    job.Run(values.Length);
+    bool matches = values[16] == 33;
+    job.Bias = 20;
+    job.Schedule(values.Length, 4).Complete();
+    for (int i = 0; i < values.Length; i++) matches &= values[i] == 23 + i;
+    Report("[35] Native range context matches Run and Schedule", matches, "Context fields must be serialized by the same writer.");
 }
 
 NativeJobScheduler.Shutdown();
@@ -553,6 +667,27 @@ void Report(string name, bool ok, string detail)
 {
     if (!ok) failed++;
     Console.WriteLine($"  {name,-52}: {(ok ? "✅ PASS" : "❌ FAIL")}{(ok || detail.Length == 0 ? "" : "  " + detail)}");
+}
+
+unsafe void VerifyNativeLocationLookup()
+{
+    using var world = new EntJoy.ECS.World("NativeLocationLookup");
+    var manager = world.EntityManager;
+    int rowsPerPage = Environment.SystemPageSize / sizeof(EntJoy.ECS.EntityLocateB);
+    var entities = world.CreateEntities(rowsPerPage + 1, typeof(ChunkLoopValue));
+    manager.DestroyEntity(entities[^1]);
+    var entity = manager.NewEntity(typeof(ChunkLoopValue));
+    var info = manager.GetEntityInfoRef(entity.Id);
+    using var output = new NativeArray<int>(1);
+    var job = new NativeLocationJob
+    {
+        EntityLookup = manager.CreateNativeEntityLookup(),
+        ComponentLookup = manager.CreateNativeLookup<ChunkLoopValue>(info.Archetype),
+        EntityId = entity.Id,
+        Output = output
+    };
+    NativeTranspiler.Bindings.NativeExports.Schedule_NativeLocationJob_FF187D60C576CDCF(ref job, 1, 1, default).Complete();
+    Report("Native entity and component location pages", output[0] == entity.Version + info.SlotInChunk, "");
 }
 
 void CheckTypedMask(string name, ulong highMask, Action<ulong, NativeArray<int>, bool> execute)

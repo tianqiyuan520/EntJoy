@@ -42,33 +42,33 @@ namespace EntJoy.ECS.SourceGenerator
             });
         }
 
-        /// <summary>语法预筛：struct 声明的基接口列表含 ISystem。</summary>
+        /// <summary>语法预筛：任何带基接口列表的 struct；Transform 再按语义确认 ISystem。</summary>
         private static bool IsCandidate(SyntaxNode node)
         {
-            return node is StructDeclarationSyntax s &&
-                   s.BaseList != null &&
-                   s.BaseList.Types.Any(t => t.Type.ToString().Contains(Config.ISystem));
+            return node is TypeDeclarationSyntax s &&
+                   (s is StructDeclarationSyntax || s is RecordDeclarationSyntax) &&
+                   s.BaseList != null;
         }
 
         /// <summary>语义验证：实现 EntJoy.ECS.ISystem，返回全限定类型名（global:: 前缀）。</summary>
         private static string? GetSystemFullName(GeneratorSyntaxContext context, CancellationToken ct)
         {
-            if (context.Node is not StructDeclarationSyntax candidate)
+            if (context.Node is not TypeDeclarationSyntax candidate)
                 return null;
 
             var model = context.SemanticModel;
             if (model.GetDeclaredSymbol(candidate, ct) is not INamedTypeSymbol typeSymbol)
                 return null;
+            if (typeSymbol.TypeKind != TypeKind.Struct) return null;
 
-            bool isSystem = typeSymbol.AllInterfaces.Any(i =>
-                i.Name == Config.ISystem && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+            bool isSystem = typeSymbol.AllInterfaces.Any(i => i.ToDisplayString() == Config.ISystemFullName);
             if (!isSystem)
+                return null;
+            if (!GeneratorTypeFacts.IsAccessibleAndNonGeneric(typeSymbol))
                 return null;
 
             // [DisableAutoCreation]：跳过自动收集（需手动 RegisterSystem<T>()，对齐 Unity DOTS）
-            if (typeSymbol.GetAttributes().Any(a =>
-                    a.AttributeClass?.Name == Config.DisableAutoCreation &&
-                    a.AttributeClass.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS))
+            if (typeSymbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == Config.DisableAutoCreationFullName))
                 return null;
 
             return typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);

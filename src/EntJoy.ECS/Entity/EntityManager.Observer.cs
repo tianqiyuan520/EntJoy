@@ -18,8 +18,6 @@ namespace EntJoy.ECS
         // 重入保护：派发回调期间结构变更 API 应提示走 ECB（对齐现有 Job 内禁令风格）
         [ThreadStatic] private static int s_observerDepth;
 
-        internal static int ObserverDepth => s_observerDepth;
-
         // 注册 API
 
         /// <summary>
@@ -55,8 +53,38 @@ namespace EntJoy.ECS
             return handle;
         }
 
+        /// <summary>注册 managed shared 组件生命周期 observer；按实体顺序物化实际存储值。</summary>
+        public ObserverHandle AddManagedSharedObserver<TComponent>(ObserverEvents events,
+            ManagedSharedObserverCallback<TComponent> callback)
+            where TComponent : ISharedComponentData
+        {
+            CheckDisposed();
+            if (events == ObserverEvents.None)
+                throw new ArgumentException("ObserverEvents must not be None.", nameof(events));
+            var compType = ComponentTypeManager.GetComponentType(typeof(TComponent));
+            if (!compType.IsManagedShared)
+                throw new InvalidOperationException("Managed shared observers require a managed shared component.");
+            _observers ??= new Dictionary<int, ObserverRegistry>();
+
+            int handleId = ++_nextObserverId;
+            if (handleId <= 0) handleId = 1;
+            var handle = new ObserverHandle(handleId);
+            var entry = new ManagedSharedComponentObserver<TComponent>(handle, callback);
+            if (!_observers.TryGetValue(compType.Id, out var reg))
+            {
+                reg = new ObserverRegistry();
+                _observers[compType.Id] = reg;
+            }
+            if ((events & ObserverEvents.Added) != 0) reg.ManagedAdded.Add(entry);
+            if ((events & ObserverEvents.Removed) != 0) reg.ManagedRemoved.Add(entry);
+            if ((events & ObserverEvents.Set) != 0) reg.ManagedSet.Add(entry);
+            if ((events & ObserverEvents.Destroyed) != 0) reg.ManagedDestroyed.Add(entry);
+            _observerCount++;
+            return handle;
+        }
+
         /// <summary>移除指定句柄的 observer。</summary>
-        public void RemoveObserver<TComponent>(ObserverHandle handle) where TComponent : unmanaged
+        public void RemoveObserver<TComponent>(ObserverHandle handle)
         {
             if (!handle.IsValid) return;
             if (_observers == null) return;
@@ -64,12 +92,13 @@ namespace EntJoy.ECS
             var compType = ComponentTypeManager.GetComponentType(typeof(TComponent));
             if (!_observers.TryGetValue(compType.Id, out var reg)) return;
 
-            bool removed = RemoveFromList(reg.Added, handle) | RemoveFromList(reg.Removed, handle) | RemoveFromList(reg.Set, handle) | RemoveFromList(reg.Destroyed, handle);
+            bool removed = RemoveFromList(reg.Added, handle) | RemoveFromList(reg.Removed, handle) | RemoveFromList(reg.Set, handle) | RemoveFromList(reg.Destroyed, handle)
+                | RemoveFromList(reg.ManagedAdded, handle) | RemoveFromList(reg.ManagedRemoved, handle) | RemoveFromList(reg.ManagedSet, handle) | RemoveFromList(reg.ManagedDestroyed, handle);
             if (removed) _observerCount--;
         }
 
         /// <summary>清空某组件类型的所有 observer。</summary>
-        public void ClearObservers<TComponent>() where TComponent : unmanaged
+        public void ClearObservers<TComponent>()
         {
             if (_observers == null) return;
             CheckDisposed();
@@ -82,11 +111,28 @@ namespace EntJoy.ECS
             foreach (var o in reg.Removed) unique.Add(o.Handle);
             foreach (var o in reg.Set) unique.Add(o.Handle);
             foreach (var o in reg.Destroyed) unique.Add(o.Handle);
+            foreach (var o in reg.ManagedAdded) unique.Add(o.Handle);
+            foreach (var o in reg.ManagedRemoved) unique.Add(o.Handle);
+            foreach (var o in reg.ManagedSet) unique.Add(o.Handle);
+            foreach (var o in reg.ManagedDestroyed) unique.Add(o.Handle);
             _observerCount -= unique.Count;
             _observers.Remove(compType.Id);
         }
 
         private static bool RemoveFromList(List<IComponentObserver> list, ObserverHandle handle)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].Handle.Equals(handle))
+                {
+                    list.RemoveAt(i);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool RemoveFromList(List<IManagedSharedObserver> list, ObserverHandle handle)
         {
             for (int i = 0; i < list.Count; i++)
             {
@@ -137,6 +183,34 @@ namespace EntJoy.ECS
                 for (int i = 0; i < snapshot.Length; i++)
                 {
                     try { snapshot[i].DispatchRemoved(entities, oldValuesPtr, count); }
+                    catch (Exception ex) { RecordObserverException(ex); }
+                }
+            }
+            finally
+            {
+                s_observerDepth--;
+            }
+        }
+
+        internal unsafe void DispatchManagedAdded(List<IManagedSharedObserver> list, Entity* entities,
+            object[] values, int count)
+            => DispatchManaged(list, entities, values, count);
+
+        internal unsafe void DispatchManagedRemoved(List<IManagedSharedObserver> list, Entity* entities,
+            object[] values, int count)
+            => DispatchManaged(list, entities, values, count);
+
+        private unsafe void DispatchManaged(List<IManagedSharedObserver> list, Entity* entities,
+            object[] values, int count)
+        {
+            if (list.Count == 0 || count <= 0) return;
+            var snapshot = list.ToArray();
+            s_observerDepth++;
+            try
+            {
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    try { snapshot[i].Dispatch(entities, values, count); }
                     catch (Exception ex) { RecordObserverException(ex); }
                 }
             }

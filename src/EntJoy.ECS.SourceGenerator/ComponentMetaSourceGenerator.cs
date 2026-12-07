@@ -23,16 +23,21 @@ namespace EntJoy.ECS.SourceGenerator
                 .CreateSyntaxProvider(
                     predicate: static (node, _) => IsCandidate(node),
                     transform: static (ctx, ct) => Transform(ctx, ct));
+            var collected = provider.Where(static r => r is not null).Collect();
 
-            context.RegisterSourceOutput(provider, static (spc, result) =>
+            context.RegisterSourceOutput(collected, static (spc, results) =>
             {
-                if (result is null) return;
-                spc.AddSource(result.HintName, SourceText.From(result.Source, Encoding.UTF8));
+                // 一个 partial 类型有多个声明时，每个声明都会产出同一结果；按 HintName 去重只发一次。
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var result in results)
+                {
+                    if (result is null || !seen.Add(result.HintName)) continue;
+                    spc.AddSource(result.HintName, SourceText.From(result.Source, Encoding.UTF8));
+                }
             });
 
-            // 把本次编译的全部组件布局指纹写成清单（`NativeTranspiler_Generated\LayoutFingerprint.json`），
-            // 再由 EntJoy.Jobs.targets 拷成 DLL 旁的 `NativeTranspiled.layout.json`。
-            var withOptions = context.AnalyzerConfigOptionsProvider.Combine(provider.Collect());
+            // 布局清单与转译产物共用本次构建的生成目录。
+            var withOptions = context.AnalyzerConfigOptionsProvider.Combine(collected);
             context.RegisterSourceOutput(withOptions, static (_, pair) => WriteLayoutManifest(pair.Left, pair.Right));
         }
 
@@ -44,8 +49,9 @@ namespace EntJoy.ECS.SourceGenerator
             try
             {
                 var entries = new List<MetaResult>();
+                var seenTypes = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var r in results)
-                    if (r is not null) entries.Add(r);
+                    if (r is not null && seenTypes.Add(r.LayoutTypeName)) entries.Add(r);
                 // 无组件也要产出（entries:[]）：让"本工程没有组件"成为明确声明，而不是"文件缺失"
                 // —— 否则下游分不开这两者，守卫只能要么 fail-open 要么误拒。
 
@@ -67,7 +73,10 @@ namespace EntJoy.ECS.SourceGenerator
                 if (!options.GlobalOptions.TryGetValue("build_property.projectdir", out var projectDir)
                     || string.IsNullOrWhiteSpace(projectDir))
                     return;
-                string dir = Path.Combine(projectDir, "NativeTranspiler_Generated");
+                options.GlobalOptions.TryGetValue("build_property.EntJoyNativeCodeGenDir", out var configuredOutput);
+                string dir = string.IsNullOrWhiteSpace(configuredOutput)
+                    ? Path.Combine(projectDir, "NativeTranspiler_Generated")
+                    : configuredOutput!;
                 string path = Path.Combine(dir, "LayoutFingerprint.json");
                 // RS1035（分析器禁止文件 IO）有意收窄屏蔽：这份清单是构建产物，与 NativeTranspiler
                 // 写 CMakeLists/*.cpp 同一类。内容不变则不落盘。
@@ -92,7 +101,8 @@ namespace EntJoy.ECS.SourceGenerator
             // 全局 visited 按类型名去重会误伤「同一组件含两个同类型嵌套 struct 字段」的场景（第二个字段的叶子项被跳过）。
             foreach (var member in type.GetMembers())
             {
-                if (member is not IFieldSymbol field || field.IsStatic || field.IsConst)
+                if (member is not IFieldSymbol field || field.IsStatic || field.IsConst
+                    || !field.CanBeReferencedByName || field.IsImplicitlyDeclared)
                     continue;
 
                 // 跳过非 public 字段（如 NativeArray 的 private _buffer/_length，生成的顶层代码无法访问）
@@ -131,16 +141,11 @@ namespace EntJoy.ECS.SourceGenerator
             }
         }
 
-        /// <summary>
-        /// FNV-1a 64 位。输入 = 类型全名 + 按序的 `字段路径:类型关键字:Kind`。
-        /// 这是变化检测器（回答"两次构建之间字段布局变了没有"），不追求等价于 CLR 的 offset/size，
-        /// 也看不见 `Pack`/`FieldOffset`/`fixed`/私有字段的变化（已知取舍）。
-        /// </summary>
-        private static ulong ComputeLayoutHash(string fullName, List<FieldEntry> entries)
+        private static ulong ComputeLayoutHash(INamedTypeSymbol type)
         {
-            var sb = new StringBuilder(fullName);
-            foreach (var e in entries)
-                sb.Append('|').Append(e.Path).Append(':').Append(e.TypeKeyword).Append(':').Append(e.Kind);
+            var sb = new StringBuilder();
+            var seen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+            AppendLayout(type);
             ulong h = 14695981039346656037UL;
             foreach (byte b in Encoding.UTF8.GetBytes(sb.ToString()))
             {
@@ -148,29 +153,55 @@ namespace EntJoy.ECS.SourceGenerator
                 h *= 1099511628211UL;
             }
             return h;
+
+            void AppendLayout(ITypeSymbol symbol)
+            {
+                sb.Append('|').Append(symbol.ContainingAssembly?.Identity).Append(':')
+                    .Append(symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
+                if (symbol is not INamedTypeSymbol named || !seen.Add(named)) return;
+                if (named.EnumUnderlyingType is { } underlying)
+                {
+                    AppendLayout(underlying);
+                    return;
+                }
+                if (!named.IsValueType || named.SpecialType != SpecialType.None) return;
+                foreach (var attribute in named.GetAttributes())
+                    if (attribute.AttributeClass?.ToDisplayString() is "System.Runtime.InteropServices.StructLayoutAttribute"
+                        or "System.Runtime.CompilerServices.InlineArrayAttribute")
+                        sb.Append('|').Append(attribute);
+                foreach (var field in named.GetMembers().OfType<IFieldSymbol>())
+                {
+                    if (field.IsStatic) continue;
+                    sb.Append('|').Append(field.MetadataName).Append(':').Append(field.FixedSize);
+                    foreach (var attribute in field.GetAttributes())
+                        if (attribute.AttributeClass?.ToDisplayString() is "System.Runtime.InteropServices.FieldOffsetAttribute"
+                            or "System.Runtime.InteropServices.MarshalAsAttribute")
+                            sb.Append('|').Append(attribute);
+                    AppendLayout(field.Type);
+                }
+            }
         }
 
         private static bool IsCandidate(SyntaxNode node)
         {
-            return node is StructDeclarationSyntax s &&
+            return node is TypeDeclarationSyntax s &&
+                   (s is StructDeclarationSyntax || s is RecordDeclarationSyntax) &&
                    (s.BaseList != null || s.AttributeLists.Count > 0);
         }
 
         private static MetaResult? Transform(GeneratorSyntaxContext context, System.Threading.CancellationToken ct)
         {
-            if (context.Node is not StructDeclarationSyntax)
+            if (context.Node is not TypeDeclarationSyntax declaration)
                 return null;
             var model = context.SemanticModel;
-            if (model.GetDeclaredSymbol(context.Node, ct) is not INamedTypeSymbol typeSymbol)
+            if (model.GetDeclaredSymbol(declaration, ct) is not INamedTypeSymbol typeSymbol)
                 return null;
+            if (typeSymbol.TypeKind != TypeKind.Struct) return null;
 
             // 是 ECS 组件？（实现 IComponentData 或带 [ECSComponent]）
             bool isComponent =
-                typeSymbol.AllInterfaces.Any(i =>
-                    i.Name == Config.IComponentData && i.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS) ||
-                typeSymbol.GetAttributes().Any(a =>
-                    a.AttributeClass?.Name == Config.ECSComponentAttribute &&
-                    a.AttributeClass.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyECS);
+                typeSymbol.AllInterfaces.Any(i => i.ToDisplayString() == Config.IComponentDataFullName) ||
+                typeSymbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == Config.ECSComponentAttributeFullName);
             if (!isComponent)
                 return null;
 
@@ -185,14 +216,12 @@ namespace EntJoy.ECS.SourceGenerator
             // 递归收集叶子字段（内置类型 / enum；嵌套 struct 展开）
             var entries = new List<FieldEntry>();
             CollectFields(typeSymbol, "", entries);
-            if (entries.Count == 0)
-                return null;
 
             string fullName = typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-            ulong layoutHash = ComputeLayoutHash(fullName, entries);
+            ulong layoutHash = ComputeLayoutHash(typeSymbol);
             return new MetaResult
             {
-                HintName = $"{SanitizeHintName(fullName)}_Meta.g.cs",
+                HintName = $"{HintNames.Sanitize(fullName)}_Meta.g.cs",
                 Source = Generate(typeSymbol, fullName, entries, layoutHash),
                 LayoutHash = layoutHash,
                 LayoutTypeName = fullName,
@@ -231,11 +260,18 @@ namespace EntJoy.ECS.SourceGenerator
             sb.AppendLine("using EntJoy.ECS;");
             sb.AppendLine();
             // 类型名用全限定名 sanitize，避免跨命名空间同名组件生成同名类 → CS0101
-            sb.AppendLine($"internal static class {SanitizeHintName(fullName)}_Meta");
+            sb.AppendLine($"internal static class {HintNames.Sanitize(fullName)}_Meta");
             sb.AppendLine("{");
             sb.AppendLine("    [ModuleInitializer]");
             sb.AppendLine("    internal static void Register()");
             sb.AppendLine("    {");
+            if (entries.Count == 0)
+            {
+                sb.AppendLine($"        global::EntJoy.JobSystem.NativeJobScheduler.RecordComponentLayout(typeof({fullName}).Assembly, \"{fullName}\", 0x{layoutHash:X16}UL);");
+                sb.AppendLine("    }");
+                sb.AppendLine("}");
+                return sb.ToString();
+            }
             sb.AppendLine("        ComponentMetaRegistry.Register(Create());");
             sb.AppendLine("    }");
             sb.AppendLine();
@@ -249,7 +285,7 @@ namespace EntJoy.ECS.SourceGenerator
                 sb.AppendLine($"        fields[{i}] = new ComponentFieldMeta");
                 sb.AppendLine("        {");
                 sb.AppendLine($"            Name = \"{e.Path}\",");
-                sb.AppendLine($"            Offset = (int)Unsafe.ByteOffset(ref Unsafe.As<{fullName}, byte>(ref def), ref Unsafe.As<{e.TypeKeyword}, byte>(ref def.{e.Path})),");
+                sb.AppendLine($"            Offset = (int)Unsafe.ByteOffset(ref Unsafe.As<{fullName}, byte>(ref def), ref Unsafe.As<{e.TypeKeyword}, byte>(ref def.{EscapePath(e.Path)})),");
                 sb.AppendLine($"            Size = sizeof({e.TypeKeyword}),");
                 sb.AppendLine($"            Kind = FieldKind.{e.Kind},");
                 sb.AppendLine("        };");
@@ -269,21 +305,14 @@ namespace EntJoy.ECS.SourceGenerator
             return sb.ToString();
         }
 
-        /// <summary>把全限定名转成安全的 HintName 片段（非字母数字下划线 → 下划线），消除同名组件跨命名空间的 HintName 冲突。</summary>
-        private static string SanitizeHintName(string fullName)
-        {
-            var sb = new StringBuilder(fullName.Length);
-            foreach (char c in fullName)
-                sb.Append(char.IsLetterOrDigit(c) || c == '_' ? c : '_');
-            return sb.ToString();
-        }
-
         private sealed class FieldEntry
         {
             public string Path = "";
             public string TypeKeyword = "";
             public string Kind = "";
         }
+
+        private static string EscapePath(string path) => "@" + path.Replace(".", ".@");
 
         private sealed class MetaResult
         {

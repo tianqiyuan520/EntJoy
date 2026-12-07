@@ -1,9 +1,10 @@
 #include "TestGuards.h"   // 覆盖判据 / sanitizer 策略（本目录所有原生测试共用）
-#include "../NativeDll/JobSystem.h"
-#include "../NativeDll/ChunkJobData.h"
-#include "../NativeDll/EntityBatchData.h"
-#include "../NativeDll/JobProfiler.h"
-#include "../NativeDll/JobSystemInternal.h"   // g_mainThreadAssistEnabled（assist 语义测试）
+#include "../NativeDll/jobsystem/JobSystem.h"
+#include "../NativeDll/ecs/ChunkJobData.h"
+#include "../NativeDll/ecs/EntityBatchData.h"
+#include "../NativeDll/jobsystem/JobProfiler.h"
+#include "../NativeDll/jobsystem/JobSystemInternal.h"   // g_mainThreadAssistEnabled（assist 语义测试）
+#include "../NativeDll/scheduler/ChaseLevScheduler.h"
 
 #include <atomic>
 #include <chrono>
@@ -558,7 +559,75 @@ namespace
             "chunk-run coverage: test needs >= 16 tiles to be meaningful");
     }
 
-    void TestCopiedHandleCleansUpOnce()
+    // 合并依赖遇到陈旧子句柄必须整次失败：返回的句柄不可解析，调用方据此显式报错。
+static void TestCombineRejectsStaleChildHandle()
+{
+    JobSystem::HandleState* live = JobSystem::CreateState(true);
+    Require(live != nullptr, "CreateState returned null");
+    void* liveHandle = JobSystem::EncodeHandle(live);
+
+    JobSystem::HandleState* dead = JobSystem::CreateState(true);
+    Require(dead != nullptr, "second CreateState returned null");
+    void* deadHandle = JobSystem::EncodeHandle(dead);
+    JobSystem::ReleaseState(dead);
+    JobSystem::ReleaseState(dead);            // 回收，deadHandle 从此陈旧
+
+    void* handles[2] = { liveHandle, deadHandle };
+    JobSystem::JobHandle combined = JobSystem::CombineBorrowedHandles(handles, 2);
+    Require(JobSystem::EncodeHandle(combined.ReleaseOwnership()) == nullptr,
+        "combine accepted a stale child handle");
+
+    JobSystem::ReleaseState(live);
+}
+// 陈旧句柄必须可观测：解析失败计数前进，释放陈旧句柄计入 release 计数且不改变存活数。
+static void TestStaleHandlesAreCountedNotIgnored()
+{
+    JobSystem::ResetHandleGenCountersForTests();
+    uint64_t before[3];
+    JobSystem::GetHandleGenCounters(before, 3);
+
+    JobSystem::HandleState* state = JobSystem::CreateState(true);
+    Require(state != nullptr, "CreateState returned null");
+    void* encoded = JobSystem::EncodeHandle(state);
+    Require(encoded != nullptr, "EncodeHandle produced a null handle");
+    JobSystem::ReleaseState(state);
+    JobSystem::ReleaseState(state);            // 归零并回收
+
+    const long long liveBefore = JobSystem::g_liveHandleStates.load(std::memory_order_relaxed);
+    Require(JobSystem::ResolveHandle(encoded) == nullptr, "stale handle resolved");
+    JobSystem::NoteStaleHandleRelease();       // C ABI 释放路径在解析为空时记一次
+
+    uint64_t after[3];
+    JobSystem::GetHandleGenCounters(after, 3);
+    Require(after[0] == before[0] + 1, "stale resolve was not counted");
+    Require(after[1] == before[1] + 1, "stale release was not counted");
+    Require(JobSystem::g_liveHandleStates.load(std::memory_order_relaxed) == liveBefore,
+        "counting a stale release changed the live state count");
+}
+// 句柄槽位：编码值可往返解析，回收后旧值立刻失效，且同一 state 的二次释放不会重复入池。
+static void TestHandleSlotGenerationRejectsStaleHandle()
+{
+    JobSystem::HandleState* state = JobSystem::CreateState(true);
+    Require(state != nullptr, "CreateState returned null");
+    void* encoded = JobSystem::EncodeHandle(state);
+    Require(encoded != nullptr, "EncodeHandle produced a null handle");
+    Require(JobSystem::ResolveHandle(encoded) == state, "fresh handle did not resolve to its state");
+
+    JobSystem::AcquireState(state);            // 两个所有权：本测试与 CreateState 的初始引用
+    JobSystem::ReleaseState(state);
+    JobSystem::ReleaseState(state);            // 归零并回收
+    Require(JobSystem::ResolveHandle(encoded) == nullptr, "stale handle resolved after recycle");
+
+    // 回收后槽位会被下一代复用：旧编码值必须仍然不可解析。
+    JobSystem::HandleState* next = JobSystem::CreateState(true);
+    Require(next != nullptr, "second CreateState returned null");
+    void* nextEncoded = JobSystem::EncodeHandle(next);
+    Require(nextEncoded != nullptr, "second EncodeHandle produced a null handle");
+    Require(JobSystem::ResolveHandle(encoded) == nullptr, "recycled slot resolved a stale handle");
+    Require(JobSystem::ResolveHandle(nextEncoded) == next, "new handle did not resolve to its state");
+    JobSystem::ReleaseState(next);
+}
+void TestCopiedHandleCleansUpOnce()
     {
         constexpr int length = 20'000;
         std::vector<std::atomic<int>> hits(length);
@@ -1183,6 +1252,23 @@ namespace
 
         JobSystem::TraceSetEnabled(false);
         JobSystem::TraceClear();
+    }
+
+    void TestProfilerReadCapsAtRingCapacity()
+    {
+        static ProfilerRingBuffer buffer;
+        ProfilerEntry entry{};
+        for (size_t i = 0; i < ProfilerRingBuffer::kMaxEntries + 3; ++i)
+            buffer.Push(entry);
+
+        std::vector<ProfilerEntry> entries(ProfilerRingBuffer::kMaxEntries + 3);
+        const size_t readCount = buffer.Read(entries.size(), entries.data());
+        Require(readCount == ProfilerRingBuffer::kMaxEntries,
+            "profiler Read must not return duplicate ring slots");
+
+        const size_t readAllCount = buffer.ReadAll(entries.size(), entries.data());
+        Require(readAllCount == ProfilerRingBuffer::kMaxEntries,
+            "profiler ReadAll must not return duplicate ring slots");
     }
 
     void TestTraceLifecycleOrder()
@@ -2295,14 +2381,59 @@ void TestJobCostCacheCollisionReuse()
     Require(JobSystem::JobCostCache::SlotOf(h1) == JobSystem::JobCostCache::SlotOf(h2),
         "test hashes must collide");
     JobSystem::g_jobCostCache.UpdatePerElemCost(h1, 1.0, false);
+    JobSystem::g_jobCostCache.UpdatePerTileCost(h1, 10.0);
     Require(JobSystem::g_jobCostCache.GetPerElemCost(h1) > 0.9,
         "hash1 must be readable before collision");
-    JobSystem::g_jobCostCache.UpdatePerElemCost(h2, 3.0, false);   // 与 h1 同槽：EWMA blend（1→3 → 2.5）
-    Require(JobSystem::g_jobCostCache.GetPerElemCost(h2) > 2.4,
-        "hash2 must overwrite collided slot (EWMA re-learn)");
+    JobSystem::g_jobCostCache.UpdatePerElemCost(h2, 3.0, false);
+    const double h2Cost = JobSystem::g_jobCostCache.GetPerElemCost(h2);
+    Require(h2Cost > 2.9 && h2Cost < 3.1,
+        "hash2 must start from its own first sample after collision");
+    Require(JobSystem::g_jobCostCache.GetPerTileCost(h2) == 0.0,
+        "collision must clear stale per-tile cost");
+    Require(JobSystem::g_jobCostCache.FineSampleCount(h2) == 1,
+        "collision must clear stale sample counters");
     Require(JobSystem::g_jobCostCache.GetPerElemCost(h1) == 0.0,
         "collided hash1 must be invalidated (slotHash mismatch)");
     std::cout << "PASS JobCostCacheCollisionReuse\n";
+}
+
+void TestJobSystemConfigSnapshotIsolation()
+{
+    const auto key = JobSystemConfig::Key::JobBatchTableDump;
+    const char* oldRaw = JobSystemConfig::GetRaw(key);
+    const std::string oldValue = oldRaw == nullptr ? std::string() : std::string(oldRaw);
+    const bool hadOld = oldRaw != nullptr;
+
+    JobSystemConfig::SetRaw(key, "123");
+    const char* first = JobSystemConfig::GetRaw(key);
+    Require(first != nullptr && std::strcmp(first, "123") == 0,
+        "configured value must be readable");
+    const char* other = JobSystemConfig::GetRaw(JobSystemConfig::Key::JobBatchTable);
+    Require(std::strcmp(first, "123") == 0,
+        "reading another key must not invalidate a previously returned snapshot");
+    (void)other;
+    JobSystemConfig::SetRaw(key, "456");
+    Require(std::strcmp(first, "123") == 0,
+        "GetRaw snapshot must remain valid after a concurrent SetRaw");
+    Require(std::strcmp(JobSystemConfig::GetRaw(key), "456") == 0,
+        "new override value must be visible on the next read");
+    auto stable = JobSystemConfig::GetValue(key);
+    Require(stable.has_value() && *stable == "456",
+        "GetValue must return a configured string");
+    JobSystemConfig::SetRaw(key, "789");
+    Require(stable.has_value() && *stable == "456",
+        "GetValue must own its value independently of later overrides");
+    JobSystemConfig::SetRaw(key, "456");
+
+    JobSystemConfig::SetRaw(key, nullptr);
+    const char* reset = JobSystemConfig::GetRaw(key);
+    if (hadOld)
+        Require(reset != nullptr && std::strcmp(reset, oldValue.c_str()) == 0,
+            "clearing override must fall back to the original env value");
+    else
+        Require(reset == nullptr, "clearing override without env must return null");
+    if (hadOld) JobSystemConfig::SetRaw(key, oldValue.c_str());
+    std::cout << "PASS JobSystemConfigSnapshotIsolation\n";
 }
 
 void TestResolveChunkSizeFallback()
@@ -2379,7 +2510,7 @@ void TestClaimIncludesAssistCapacity()
 void TestRobustCostWindowConcurrent()
 {
     JobSystem::JobCostCache cache;
-    cache.robustMode = true;
+    cache.SetRobustMode(true);
     constexpr uint32_t hash = 0x3c47u;
     std::atomic<bool> start{ false };
     std::atomic<int> finished{ 0 };
@@ -2494,10 +2625,19 @@ void TestEcsCostAwareLayoutCache()
     chunks[0].entityCount = 128;
     chunks[1].entityCount = (std::numeric_limits<int>::max)();
     chunks[2].entityCount = 128;
-    JobSystem::ChunkBatchContext cc{};
-    cc.chunks = chunks.data();
-    Require(JobSystem::BuildEntityBalancedTiles(nullptr, &cc, JobSystem::TileKind::ChunkRange, 3, 256) == 2,
-        "ECS entity accumulation must remain valid above INT_MAX");
+    const auto publishedTiles = [&](uint32_t generation) {
+        JobSystem::ResetStatsSnapshot();
+        auto handle = JobSystem::Scheduler::ScheduleChunkRanges(ExecuteChunkRange, &context,
+            nullptr, chunks.data(), 3, {}, JobSystem::ChunkScheduleMode::PublishAssist, 1, 0, generation);
+        handle.Complete();
+        JobSystem::JobSystemStatsSnapshot stats{};
+        JobSystem::GetStatsSnapshot(&stats);
+        return stats.totalTilesPublished;
+    };
+    Require(publishedTiles(0x1824u) == 2, "ECS entity accumulation must remain valid above INT_MAX");
+    chunks[0].entityCount = chunks[1].entityCount = chunks[2].entityCount = 0;
+    Require(publishedTiles(0x1825u) == 1, "a new payload at the same address needs its own layout");
+    Require(publishedTiles(0) == 1, "uncached empty chunks must cover the full range");
     JobSystem::g_jobCostCache.Init();
     JobSystem::g_jobCostCacheEnabled.store(saved, std::memory_order_relaxed);
     std::cout << "PASS EcsCostAwareLayoutCache\n";
@@ -3111,6 +3251,82 @@ namespace
         std::streambuf* _inner;
         std::string _line;
     };
+    // 认领组的计数按批归属：嵌套超过旧上限（8 层）时，外层已累计的 tile 不得被清零，
+    // 嵌套层的计数也不得记到外层批上。深度取 12 覆盖"超过上限"的分支。
+    void TestTileAcctGroupNestingKeepsCountsPerBatch()
+    {
+        JobSystem::BatchState outer;
+        JobSystem::BatchState inner;
+        outer.tilesRemaining.store(100);
+        inner.tilesRemaining.store(100);
+
+        JobSystem::TileAcctGroupBegin(&outer);
+        JobSystem::TileAcctAdd(&outer, 3);
+        for (int depth = 0; depth < 12; ++depth)
+        {
+            JobSystem::TileAcctGroupBegin(&inner);
+            JobSystem::TileAcctAdd(&inner, 1);
+            JobSystem::TileAcctGroupFlush();
+        }
+        JobSystem::TileAcctGroupFlush();
+
+        Require(outer.tilesRemaining.load() == 97, "外层批的组内计数被嵌套覆盖");
+        Require(inner.tilesRemaining.load() == 88, "嵌套批的计数没有按次结算");
+    }
+
+    // Start 需要这两个回调，但本用例不提交 batch，它们都不会被调用。
+    void NoopTileExecutor(JobSystem::BatchState*, uint32_t) noexcept {}
+    void NoopTaskDone(JobSystem::BatchState*, uint32_t) noexcept {}
+
+    // 唯一 worker 被这份 work 钉住，测试期间没有消费者能腾出注入器槽位。
+    std::atomic<bool> g_holderBlocked{ false };
+    std::atomic<bool> g_holderRelease{ false };
+    void HoldWorkerWork(void*) noexcept
+    {
+        g_holderBlocked.store(true, std::memory_order_release);
+        while (!g_holderRelease.load(std::memory_order_acquire))
+            std::this_thread::yield();
+    }
+
+    // 注入器塞满且没有消费者时，提交者必须有界退出（交回调用方同步执行），而不是无界自旋。
+    // 把唯一 worker 钉在一份阻塞 work 里，构造出"没人能腾出槽位"的确定性场景。
+    void TestPushBackoffBoundedWhenNoConsumerExists()
+    {
+#ifdef ENTJOY_TESTING
+        g_holderBlocked.store(false);
+        g_holderRelease.store(false);
+
+        JobSystem::ChaseLevScheduler scheduler;
+        Require(scheduler.Start(1, &NoopTileExecutor, &NoopTaskDone), "单 worker 调度器必须能启动");
+
+        // 用一个阻塞的 work 把唯一的 worker 钉住：此后没人能消费注入器。
+        Require(scheduler.SubmitWork(&HoldWorkerWork, nullptr, nullptr), "阻塞 work 必须被接受");
+        for (int i = 0; i < 2000 && !g_holderBlocked.load(std::memory_order_acquire); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(g_holderBlocked.load(std::memory_order_acquire), "worker 必须进入阻塞 work");
+
+        const uint32_t capacity = JobSystem::ChaseLevScheduler::DebugInjectorCapacityForTests();
+        const uint32_t filled = scheduler.DebugFillInjectorForTests();
+        Require(filled == capacity, "注入器必须能塞满到容量");
+
+        JobSystem::RangeTask* extra = new JobSystem::RangeTask();
+        const auto begin = std::chrono::steady_clock::now();
+        const bool pushed = scheduler.DebugPushBackoffForTests(extra);
+        const auto elapsed = std::chrono::steady_clock::now() - begin;
+        delete extra;
+
+        Require(!pushed, "队列满且无消费者时，入队必须放弃而不是无限自旋");
+        Require(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count() < 10,
+            "放弃入队的等待必须有界");
+
+        Require(scheduler.DebugDrainInjectorForTests() == filled, "排空数量必须与塞入数量一致");
+
+        g_holderRelease.store(true, std::memory_order_release);
+        scheduler.Stop();
+#else
+        std::cout << "SKIP push backoff bound (needs ENTJOY_TESTING)" << std::endl;
+#endif
+    }
 } // namespace
 
 int main()
@@ -3167,6 +3383,8 @@ int main()
         std::cout << "PASS CooperativeStatsReset\n";
         TestTraceOverflow();
         std::cout << "PASS TraceOverflow\n";
+        TestProfilerReadCapsAtRingCapacity();
+        std::cout << "PASS ProfilerReadCapsAtRingCapacity\n";
         TestTraceLifecycleOrder();
         std::cout << "PASS TraceLifecycleOrder\n";
         TestTraceIdentifiesCompleteCallerAndWorker();
@@ -3226,6 +3444,12 @@ int main()
         std::cout << "PASS ParallelForElementCoverage\n";
         TestChunkRunElementCoverage();
         std::cout << "PASS ChunkRunElementCoverage\n";
+        TestHandleSlotGenerationRejectsStaleHandle();
+        std::cout << "PASS HandleSlotGenerationRejectsStaleHandle\n";
+        TestStaleHandlesAreCountedNotIgnored();
+        std::cout << "PASS StaleHandlesAreCountedNotIgnored\n";
+        TestCombineRejectsStaleChildHandle();
+        std::cout << "PASS CombineRejectsStaleChildHandle\n";
         TestCopiedHandleCleansUpOnce();
         std::cout << "PASS CopiedHandleCleansUpOnce\n";
         TestCombinedDependencies();
@@ -3234,6 +3458,10 @@ int main()
         std::cout << "PASS TransitiveAssistDrivesDependencyChain\n";
         TestNestedCompleteResolvesWithoutWorkerExhaustion();
         std::cout << "PASS NestedCompleteResolvesWithoutWorkerExhaustion\n";
+        TestTileAcctGroupNestingKeepsCountsPerBatch();
+        std::cout << "PASS TileAcctGroupNestingKeepsCountsPerBatch\n";
+        TestPushBackoffBoundedWhenNoConsumerExists();
+        std::cout << "PASS PushBackoffBoundedWhenNoConsumerExists\n";
         TestShutdownWithOutstandingWork();
         std::cout << "PASS ShutdownWithOutstandingWork\n";
         TestShutdownRejectedFromWorkerThread();
@@ -3259,6 +3487,7 @@ int main()
         TestJobCostCacheSpikeSelfHeal();
         TestJobCostCacheSlotIndexNotLowBits();
         TestJobCostCacheCollisionReuse();
+        TestJobSystemConfigSnapshotIsolation();
         TestResolveChunkSizeFallback();
         TestSchedulingDominatedRanges();
         TestClaimIncludesAssistCapacity();

@@ -1,4 +1,5 @@
-using EntJoy.ECS;
+// 停用：从唯一入口 05_Algorithms/GridSearch 不可达
+// using EntJoy.ECS;
 //using EntJoySample.SpritesRandomMove;
 
 //namespace EntJoySample;
@@ -10,7 +11,7 @@ using EntJoy.ECS;
 //        JobScheduler.Initialize();
 
 //        using var sample = new SpritesRandomMoveLikeTest();
-        
+
 //        while (true)
 //        {
 //            Console.WriteLine("请选择测试任务：");

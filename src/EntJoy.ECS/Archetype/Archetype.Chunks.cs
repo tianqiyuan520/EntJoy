@@ -10,23 +10,24 @@ namespace EntJoy.ECS
     {
         public void AddEntity(Entity entity, out int chunkIndex, out int slotInChunk)
         {
+            if (HasSharedColumns)
+                throw new InvalidOperationException(
+                    "Shared archetype requires an explicit target chunk; use AddEntityToChunk after resolving the shared values.");
+
             var span = CollectionsMarshal.AsSpan(_chunkList);
-            // Shared 的无指定值入口沿用末块分组；指定值入口由值匹配器选择。
-            int candidate = HasSharedColumns ? Math.Max(0, span.Length - 1) : _firstChunkWithRoom;
+            int candidate = _firstChunkWithRoom;
             for (; candidate < span.Length; candidate++)
             {
                 ref var chunk = ref span[candidate];
-                if (chunk.EntityCount < chunk.Capacity)
-                {
-                    slotInChunk = chunk.EntityCount;
-                    chunk.AddEntity(entity);
-                    chunkIndex = candidate;
-                    if (!HasSharedColumns) _firstChunkWithRoom = candidate;
-                    EntityCount++;
-                    return;
-                }
+                if (chunk.EntityCount >= chunk.Capacity) continue;
+                chunk.AddEntity(entity);
+                slotInChunk = chunk.EntityCount - 1;
+                chunkIndex = candidate;
+                _firstChunkWithRoom = candidate;
+                EntityCount++;
+                return;
             }
-            if (!HasSharedColumns) _firstChunkWithRoom = span.Length;
+            _firstChunkWithRoom = span.Length;
 
             // 需要新建 chunk
             nint chunkMem = AllocateFromSlab();
@@ -44,16 +45,41 @@ namespace EntJoy.ECS
         // Shared values 支持：managed shared 值在 World 生命周期内不释放，由 World.Dispose 统一清空。
 
         /// <summary>创建新 chunk（不添加实体），返回其索引。Shared values 区由调用方写入。</summary>
-        public int CreateChunk()
+        internal int CreateChunk()
         {
+            _chunkList.EnsureCapacity(checked(_chunkList.Count + 1));
+            bool reusedHole = _freeChunks.Count > 0;
             nint chunkMem = AllocateFromSlab();
-            var newChunk = new Chunk(_sharedMetadata, chunkMem);
+            Chunk newChunk;
+            try { newChunk = new Chunk(_sharedMetadata, chunkMem); }
+            catch
+            {
+                // 块构造失败：把槽位还回去，否则这片 slab 的账本永远对不上。
+                ReleaseSlabSlot(chunkMem, reusedHole);
+                throw;
+            }
             _chunkList.Add(newChunk);
             return _chunkList.Count - 1;
         }
 
+        // 只回滚 slab 记账（Chunk 构造失败时用）：块从未进入 _chunkList。
+        // 复用空洞时不涉及 bump 指针，要把空洞放回空闲列表；否则退回 bump 指针会把仍在服务的块让出去。
+        private void ReleaseSlabSlot(nint chunkMem, bool reusedHole)
+        {
+            SlabInfo slab = FindSlab(chunkMem.ToInt64());
+            if (slab == null) return;
+            if (reusedHole)
+            {
+                _freeChunks.Add(chunkMem);
+                return;
+            }
+            if (_currentSlab == slab)
+                _currentSlabOffset -= _chunkStride;
+            slab.ChunkCount--;
+        }
+
         /// <summary>将实体添加到指定 chunk（SharedComponent 路径：目标 chunk 已按 shared 值选定）。</summary>
-        public void AddEntityToChunk(Entity entity, int chunkIndex)
+        internal void AddEntityToChunk(Entity entity, int chunkIndex)
         {
             if ((uint)chunkIndex >= (uint)_chunkList.Count)
                 throw new IndexOutOfRangeException($"Chunk index {chunkIndex} out of range (count={_chunkList.Count}).");
@@ -67,14 +93,21 @@ namespace EntJoy.ECS
         private int ComputeChunkStride()
         {
             // stride 覆盖完整布局并按缓存行对齐，使 slab 中每个 Chunk 的底地址保持对齐。
-            int alignment = _cacheLayout.LineSize;
+            int alignment = _sharedMetadata.Alignment;
+            if (alignment > SLAB_ALIGNMENT)
+                throw new InvalidOperationException($"Chunk alignment {alignment} exceeds slab alignment {SLAB_ALIGNMENT}.");
+            long stride = ManagedValueLayout.Align(_sharedMetadata.TotalSize, alignment) + alignment;
+            if (stride > int.MaxValue)
+                throw new InvalidOperationException(
+                    $"Chunk layout of {_sharedMetadata.TotalSize} bytes cannot be aligned into a 32-bit stride.");
             // 每块多留一个缓存行：相邻 Chunk 的组号轮转，避免所有块落进同一组。
-            int aligned = (_sharedMetadata.TotalSize + alignment - 1) & ~(alignment - 1);
-            return aligned + alignment;
+            return (int)stride;
         }
 
         private nint AllocateFromSlab()
         {
+            // 已销毁的原型不能再分配：slab 已归还，_currentSlab 也复不了位。
+            CheckReadable();
             // 块号只有 16 位：越界后块号会与块内槽位互相污染。
             if (_chunkList.Count >= EntityIndexInWorld.PackedChunkLimit)
                 throw new InvalidOperationException(
@@ -121,7 +154,7 @@ namespace EntJoy.ECS
         // ChunkMemoryPool.Allocate 返回 申请字节 + kOverAlloc（64 KiB），下面的对齐保证满足 SLAB_ALIGNMENT。
         private void EnsureCurrentSlab(int slabBytes)
         {
-            if (_currentSlab != null && _currentSlabOffset + _chunkStride <= _currentSlab.Bytes) return;
+            if (_currentSlab != null && _chunkStride <= _currentSlab.Bytes - _currentSlabOffset) return;
             nint raw = ChunkMemoryPool.Allocate(slabBytes);
             long aligned = (raw.ToInt64() + SLAB_ALIGNMENT - 1) & ~(SLAB_ALIGNMENT - 1);
             _currentSlab = new SlabInfo { RawPtr = raw, AlignedPtr = new nint(aligned), Bytes = slabBytes };
@@ -133,8 +166,11 @@ namespace EntJoy.ECS
         /// 释放 Chunk 内存（复用或压缩）。Chunk 从列表移除时调用。
         /// 空洞进入复用列表；当某个 slab 的所有 Chunk 都释放时，整个 slab 归还（压缩回收）。
         /// </summary>
-        internal void ReleaseChunkMemory(nint chunkMem)
+        internal void ReleaseChunkMemory(in Chunk chunk)
         {
+            // 先让这一块的副本失效，再归还内存：仍在列表里的其它块共享的是各自的租约，不受影响。
+            chunk.InvalidateLease();
+            nint chunkMem = chunk.MemoryBlock;
             SlabInfo slab = FindSlab(chunkMem.ToInt64());
             if (slab == null)
                 return;

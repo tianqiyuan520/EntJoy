@@ -12,6 +12,38 @@ namespace NativeTranspiler.Tests;
 
 public class NativeBindingContractTests
 {
+    [Fact]
+    public void SameNameJobsInDifferentNamespaces_HaveDistinctBindingIdentifiers()
+    {
+        const string source = @"
+using EntJoy.JobSystem;
+using NativeTranspiler;
+namespace First { [NativeTranspile] public struct SharedJob : IJob { public int V; public void Execute() { V = 1; } } }
+namespace Second { [NativeTranspile] public struct SharedJob : IJob { public int V; public void Execute() { V = 2; } } }";
+        var result = GeneratorHarness.EmitFor(source);
+        var names = System.Text.RegularExpressions.Regex.Matches(result.Bindings,
+                @"internal const int (ContextSize_[A-Za-z0-9_]+) =")
+            .Select(m => m.Groups[1].Value).ToList();
+        Assert.Equal(2, names.Count);
+        Assert.Equal(2, names.Distinct(StringComparer.Ordinal).Count());
+    }
+
+    [Fact]
+    public void InstancePropertyJob_IsRejectedWithoutLeakingBackingField()
+    {
+        const string source = @"
+using EntJoy.JobSystem;
+using NativeTranspiler;
+[NativeTranspile] public struct PropertyJob : IJob
+{
+    public int V { get; set; }
+    public void Execute() { V = 1; }
+}";
+        var result = GeneratorHarness.EmitFor(source);
+        Assert.Contains(result.Diagnostics, d => d.Id == "NT040" && d.Severity == DiagnosticSeverity.Error);
+        Assert.DoesNotContain("k__BackingField", result.All);
+    }
+
     [Theory]
     [InlineData("IJob", "", "Values[0] = 7")]
     [InlineData("IJobFor", "int index", "Values[index] = 7")]

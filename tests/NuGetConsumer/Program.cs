@@ -108,13 +108,18 @@ public static class Program
 
     private static int _failures;
 
-    public static int Main()
+    public static int Main(string[] args)
     {
         NativeJobScheduler.Initialize();
         try
         {
+            bool noNative = Array.IndexOf(args, "--fallback") >= 0;
+            if (args.Length > 0 && args[0] != "--fallback" && args[0] != System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString())
+                throw new InvalidOperationException($"Unexpected process architecture. Expected {args[0]}.");
+            if (NativeJobScheduler.UseFallback != noNative || NativeJobScheduler.CanUseTranspiledJobs == noNative)
+                throw new InvalidOperationException("Unexpected native JobSystem or transpiled module state.");
             RunEcsAndNativeJobs();
-            RunNativeJobSmoke();
+            if (!noNative) RunNativeJobSmoke();
             RunTranspiledArrayJobParity();
 
             Console.WriteLine(_failures == 0
@@ -238,8 +243,8 @@ public static class Program
             new NativeAddJob { Values = native, Delta = Delta }.Schedule(N, 64).Complete();
 
             var managedJob = new ManagedAddJob { Values = managed, Delta = Delta };
-            NativeJobHandle h = NativeJobScheduler.ScheduleParallelFor(ref managedJob, N, 64);
-            NativeJobScheduler.Complete(ref h);
+            // 参照臂走当前后端可用的调度入口：有原生库时是原生，没有时是托管，两种模式下都能跑。
+            JobScheduler.ScheduleParallelFor(ref managedJob, N, 64).Complete();
 
             int mismatched = 0;
             for (int i = 0; i < N; i++)

@@ -50,7 +50,7 @@ public struct PerLaneReturnJob : IJobParallelFor
             _out.WriteLine(result.DiagnosticSummary);
             _out.WriteLine(result.Cpp);
 
-            Assert.Contains("SharpNative_Job__global_namespace__PerLaneReturnJob_Execute_Batch", result.Cpp);
+            Assert.Contains("SharpNative_Job_g_PerLaneReturnJob_Execute_Batch", result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
             // 前置：确实走的是 SimdControlFlowGenerator 的 per-lane 全 body（空格风格 + 无 Outer 头）

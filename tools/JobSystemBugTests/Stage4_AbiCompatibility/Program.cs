@@ -16,8 +16,8 @@ unsafe static class Program
                 if (!NativeLibrary.TryGetExport(dll, "JobSystem_GetAbiVersion", out var ptr))
                     throw new Exception("ABI export missing");
                 uint version = ((delegate* unmanaged[Cdecl]<uint>)ptr)();
-                // ECS 实体过滤使用 ABI 4，与 NativeJobCore.ExpectedAbiVersion 一致。
-                if (version != 4) throw new Exception($"ABI version {version}");
+                // 与 NativeJobCore.ExpectedJobSystemAbiVersion 一致。
+                if (version != 5) throw new Exception($"ABI version {version}");
                 Console.WriteLine("PASS ABI version"); passed++;
             }
             finally { NativeLibrary.Free(dll); }
