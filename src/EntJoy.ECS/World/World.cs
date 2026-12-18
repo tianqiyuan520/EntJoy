@@ -23,6 +23,7 @@ namespace EntJoy.ECS
 
         public string Name { get; private set; }
         public long CurrentFrame { get; set; }
+        public StringTable Strings => _entityManager.Strings;
         public EntityManager _entityManager;
         public ref EntityManager EntityManager => ref _entityManager;
 

@@ -38,6 +38,7 @@ namespace EntJoy.ECS.SourceGenerator
         public const string MultiRelationSecondSlot = "Slot1";
         public const string NativeTranspileAttributeFullName = "NativeTranspiler.NativeTranspileAttribute";
         public const string ECSComponentAttributeFullName = "EntJoy.ECS.ECSComponentAttribute";
+        public const string ECSComponentLifecycleAttributeFullName = "EntJoy.ECS.ECSComponentLifecycleAttribute";
         public const string ICopyableFullName = "EntJoy.ECS.ICopyable";
         public const string ISystemFullName = "EntJoy.ECS.ISystem";
         public const string DisableAutoCreationFullName = "EntJoy.ECS.DisableAutoCreationAttribute";
@@ -92,5 +93,6 @@ namespace EntJoy.ECS.SourceGenerator
 
         /// <summary>IComponentData 接口名（ECS 普通组件标记）。</summary>
         public const string IComponentData = "IComponentData";
+        public const string IComponentSnapshot = "IComponentSnapshot";
     }
 }

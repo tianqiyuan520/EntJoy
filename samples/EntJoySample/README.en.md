@@ -38,6 +38,9 @@ The scheduling example prints a `Scheduler:` line with the scheduler and transpi
 | [13 Hot Reload](13_HotReload) | Reference host and kernel for native module reloads |
 | [16 Native Execution](16_NativeExecution/README.en.md) · [17 Relationship](17_Relationship/README.md) | References for native execution and relationship modeling |
 | [18 Native job scheduling](18_NativeJobScheduling/README.md) | Run/Schedule, dependencies and managed fallback for `IJob`, `IJobFor`, `IJobParallelFor`, `IJobParallelForBatch`, `IJobChunk`, and `IJobEntity` |
+| [19 Native text](19_NativeText/README.md) | `StringId`, display-side formatting (`伤害 1,234`), `FixedString`, snapshots |
+| [20 Component lifecycle](20_ComponentLifecycle/README.md) | generated and registered Dispose / Copy / Snapshot through `[ECSComponentLifecycle]` |
+| [21 Text diagnostics](21_TextDiagnostics/README.md) | text resolution in debug JSON and `DumpEntity`, plus allocation-free query traversal |
 
 See the [example index](../../docs/public/EntJoySample-Examples.md) for runnable entry points and source files. Other directories contain reference or benchmark source.
 

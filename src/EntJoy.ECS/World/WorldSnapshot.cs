@@ -1,9 +1,15 @@
 namespace EntJoy.ECS
 {
-    /// <summary>保存组件值字节及布局标识的 World 快照。</summary>
+    /// <summary>保存组件值字节、布局标识及 World 字符串表的快照。</summary>
     public sealed class WorldSnapshot
     {
         internal readonly byte[] Data;
-        internal WorldSnapshot(byte[] data) => Data = data;
+        internal readonly string[] Strings;
+
+        internal WorldSnapshot(byte[] data, string[] strings = null)
+        {
+            Data = data;
+            Strings = strings;
+        }
     }
 }

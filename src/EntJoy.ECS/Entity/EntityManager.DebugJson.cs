@@ -35,7 +35,7 @@ namespace EntJoy.ECS
             }
         }
 
-        private static void WriteEntityJson(Utf8JsonWriter json, Archetype arch, Chunk chunk, int slot)
+        private void WriteEntityJson(Utf8JsonWriter json, Archetype arch, Chunk chunk, int slot)
         {
             var entity = chunk.GetEntity(slot);
             json.WriteStartObject();
@@ -48,7 +48,7 @@ namespace EntJoy.ECS
             json.WriteEndObject();
         }
 
-        private static void WriteComponentJson(Utf8JsonWriter json, ComponentType type, Chunk chunk, int column, int slot)
+        private void WriteComponentJson(Utf8JsonWriter json, ComponentType type, Chunk chunk, int column, int slot)
         {
             var meta = ComponentMetaRegistry.Get(type.Id);
             json.WriteStartObject();
@@ -73,7 +73,7 @@ namespace EntJoy.ECS
 
         // 与 Diagnostics.ReadFieldValue 的文本渲染刻意为两份：JSON 侧数字/布尔保持原始类型，
         // 只有非有限浮点降级为字符串；合并会把这些值变成字符串，改变输出形态。
-        private static void WriteDebugField(Utf8JsonWriter json, byte* p, FieldKind kind)
+        private void WriteDebugField(Utf8JsonWriter json, byte* p, FieldKind kind)
         {
             switch (kind)
             {
@@ -96,6 +96,13 @@ namespace EntJoy.ECS
                 case FieldKind.Bool: json.WriteBooleanValue(*(bool*)p); break;
                 case FieldKind.Char: json.WriteStringValue((*(char*)p).ToString()); break;
                 case FieldKind.Decimal: json.WriteNumberValue(*(decimal*)p); break;
+                case FieldKind.StringId:
+                    if (!_strings.TryResolve(new StringId(*(int*)p), out string text))
+                        throw new InvalidDataException("Debug export encountered a StringId that is not present in this world's string table.");
+                    json.WriteStringValue(text);
+                    break;
+                case FieldKind.FixedString64: json.WriteStringValue((*(FixedString64*)p).ToString()); break;
+                case FieldKind.FixedString128: json.WriteStringValue((*(FixedString128*)p).ToString()); break;
                 default: throw new InvalidOperationException("Unknown component field kind.");
             }
         }

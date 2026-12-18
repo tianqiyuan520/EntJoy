@@ -14,6 +14,16 @@ namespace EntJoy.ECS
 {
     public unsafe partial class EntityManager : IDisposable
     {
+        private StringTable _strings = new();
+        public StringTable Strings
+        {
+            get
+            {
+                CheckDisposed();
+                return _strings;
+            }
+        }
+
         private Dictionary<int, Archetype> archetypeMap; // 原型映射表（集合哈希 -> 原型；哈希碰撞时线性兜底）
         private Archetype[] allArchetypes;  // 所有原型数组
 

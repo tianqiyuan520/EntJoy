@@ -164,6 +164,7 @@ DifferentialTranslationFixture.Run();
 DifferentialPairFixture.Run();
 MathematicsParityFixture.Run();
 ChunkLoopBindingsFixture.Run();
+NativeTextFixture.Run();
 VerifyNativeLocationLookup();
 RelationshipReadFixture.Run();
 RelationshipMaskFixture.Run();

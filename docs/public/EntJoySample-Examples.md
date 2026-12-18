@@ -10,5 +10,8 @@
 | 实体定位 | [EntityLookupExample.cs](../../samples/EntJoySample/12_EntityNativeLookup/EntityLookupExample.cs) | `TryGet()`、`Locate[id]`、组件指针和回收后的实体代次 |
 | 原生容器 | [CollectionsRuntimeExample.cs](../../samples/EntJoySample/04_NativeCollections/CollectionsRuntimeExample.cs) | `NativeList.AsArray()` 的失效边界及 Temp 容器的作用域 |
 | 数学 | [MathRuntimeExample.cs](../../samples/EntJoySample/10_SIMD/MathRuntimeExample.cs) | 大有限分量的长度和归一化 |
+| 原生文本 | [19_NativeText/NativeTextSample.cs](../../samples/EntJoySample/19_NativeText/NativeTextSample.cs) | `StringId`、数值与展示层格式化（`伤害 1,234`）、`FixedString64`、Snapshot 字符串表恢复 |
+| 组件生命周期 | [20_ComponentLifecycle/ComponentLifecycleSample.cs](../../samples/EntJoySample/20_ComponentLifecycle/ComponentLifecycleSample.cs) | `[ECSComponentLifecycle]` 生成并注册 Dispose / Copy / Snapshot，资源字段的复制、恢复与释放 |
+| 文本诊断 | [21_TextDiagnostics/TextDiagnosticsSample.cs](../../samples/EntJoySample/21_TextDiagnostics/TextDiagnosticsSample.cs) | `ExportDebugJson` / `DumpEntity` 解析 `StringId` 与 `FixedString`，缓存查询零托管分配 |
 
 其他专题源码及其使用边界见 [EntJoySample 导航](../../samples/EntJoySample/README.md)。

@@ -11,6 +11,7 @@ namespace EntJoy.ECS
         UInt8, UInt16, UInt32, UInt64,
         Float32, Float64,
         Bool, Char, Decimal,
+        StringId, FixedString64, FixedString128,
     }
 
     /// <summary>单个组件字段的元数据。</summary>

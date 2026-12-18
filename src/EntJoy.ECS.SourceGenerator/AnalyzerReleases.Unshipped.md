@@ -13,3 +13,8 @@ EJ2012 | EntJoy.ECS.SourceGenerator | Error | [Reactive] Execute must have the s
 EJ2021 | EntJoy.ECS.SourceGenerator | Error | Relationship parameters must be passed by value or in
 EJ2022 | EntJoy.ECS.SourceGenerator | Error | Read-only parameters must not be written inside Execute
 EJ2023 | EntJoy.ECS.SourceGenerator | Error | IJobEntity must not be generic
+EJ2031 | EntJoy.ECS.SourceGenerator | Error | [ECSComponentLifecycle] requires a partial struct
+EJ2032 | EntJoy.ECS.SourceGenerator | Error | [ECSComponentLifecycle] requires a supported unmanaged component
+EJ2033 | EntJoy.ECS.SourceGenerator | Error | Lifecycle resource field must implement Dispose, Copy and Snapshot hooks
+EJ2034 | EntJoy.ECS.SourceGenerator | Error | Lifecycle field must be writable and non-pointer
+EJ2035 | EntJoy.ECS.SourceGenerator | Error | Lifecycle hooks are already implemented directly

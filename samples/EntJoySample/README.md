@@ -40,6 +40,9 @@ dotnet artifacts/entjoy-sample/managed/EntJoySample.dll
 | [13 Hot Reload](13_HotReload) | 原生模块热重载的宿主与内核源码 |
 | [16 Native Execution](16_NativeExecution/README.md) · [17 Relationship](17_Relationship/README.md) | 原生执行和关系建模参考 |
 | [18 Native Job 调度](18_NativeJobScheduling/README.md) | `IJob`、`IJobFor`、`IJobParallelFor`、`IJobParallelForBatch`、`IJobChunk`、`IJobEntity` 的 Run/Schedule、依赖与无原生库回退 |
+| [19 原生文本数据](19_NativeText/README.md) | `StringId`、展示层格式化（`伤害 1,234`）、`FixedString` 与 Snapshot |
+| [20 组件生命周期](20_ComponentLifecycle/README.md) | `[ECSComponentLifecycle]` 自动生成并注册 Dispose / Copy / Snapshot |
+| [21 文本诊断](21_TextDiagnostics/README.md) | Debug JSON、`DumpEntity` 文本解析与零托管分配查询 |
 
 各可运行场景和源码对应见 [示例目录](../../docs/public/EntJoySample-Examples.md)。其余目录提供专题参考和基准源码，只有编入入口的场景会随命令执行。
 

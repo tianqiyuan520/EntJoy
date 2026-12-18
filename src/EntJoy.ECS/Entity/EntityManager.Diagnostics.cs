@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -165,7 +166,7 @@ namespace EntJoy.ECS
             return sb.ToString();
         }
 
-        private static unsafe string ReadFieldValue(void* ptr, FieldKind kind)
+        private unsafe string ReadFieldValue(void* ptr, FieldKind kind)
         {
             return kind switch
             {
@@ -182,8 +183,18 @@ namespace EntJoy.ECS
                 FieldKind.Bool => (*(bool*)ptr).ToString(),
                 FieldKind.Char => (*(char*)ptr).ToString(),
                 FieldKind.Decimal => (*(decimal*)ptr).ToString(),
+                FieldKind.StringId => ReadDebugString(ptr),
+                FieldKind.FixedString64 => (*(FixedString64*)ptr).ToString(),
+                FieldKind.FixedString128 => (*(FixedString128*)ptr).ToString(),
                 _ => "?",
             };
+        }
+
+        private unsafe string ReadDebugString(void* ptr)
+        {
+            if (!_strings.TryResolve(new StringId(*(int*)ptr), out string text))
+                throw new InvalidDataException("Debug dump encountered a StringId that is not present in this world's string table.");
+            return text;
         }
 
         // World 组件值快照
@@ -208,7 +219,7 @@ namespace EntJoy.ECS
                 WriteSnapshotEnableable(w, archetypes);
                 WriteManagedRelations(w);
                 w.Flush();
-                return new WorldSnapshot(ms.ToArray());
+                return new WorldSnapshot(ms.ToArray(), _strings.CaptureEntries());
             }
         }
 

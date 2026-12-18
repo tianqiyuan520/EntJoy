@@ -20,7 +20,9 @@ dotnet add package EntJoy.ECS
 - `IJobEntity` 按实体处理组件，`IJobChunk` 按 Chunk 访问组件列；调度扩展位于 `EntJoy.ECS.JobSystem`。
 - 用 `WithChanged<T>()` 查询本帧有该列写入的 Chunk，用 `ChangedSince(int)` 查询达到指定变更世代的 Chunk。遍历中通过 `World.BeginDeferred()` 记录结构变更，在作用域退出时回放。
 - 原生作业可读取 `CreateNativeEntityLookup().Locate[id]`。托管调用用 `TryGet()` 并核对 `Entity.Version`，组件随机访问用 `CreateNativeLookup<T>(archetype)`。结构变更后重新获取借用视图。
-- `World.TakeSnapshot()` / `Restore()` 保存实体、共享值、启用位和关系。需要序列化逻辑值的组件用 `IComponentSnapshot<T>` 和 `RegisterSnapshot<T>()`。
+- `World.TakeSnapshot()` / `Restore()` 保存实体、共享值、启用位、关系和 World 字符串表。需要序列化逻辑值的组件用 `IComponentSnapshot<T>`；实现由 SourceGen 自动注册，手写实现可用 `RegisterSnapshot<T>()`。
+- 文本：`World.Strings.Intern("铁卫")` 返回 4 字节 `StringId`，`Resolve()` 取回文本；`StringId` 可在 Job 中按整数比较。`FixedString64` / `FixedString128` 是 UTF-8 内联短文本，`TrySet()` 超长返回 false、不截断，`From()` 超长抛出异常。见[原生文本样例](../../samples/EntJoySample/19_NativeText/README.md)。
+- 可选 `[ECSComponentLifecycle]` 为 partial 组件生成 Dispose / Copy / Snapshot 并自动注册；资源字段须同时实现 `IDisposable`、`ICopyable<T>`、`IComponentSnapshot<T>`。当前可组合的自定义资源字段与限制见运行时契约。
 - 普通 C# 使用无需本地原生编译工具；转译 Job 需要 CMake + MSVC 或 ClangCL，ISPC 后端还需 Intel ISPC。
 - 当前原生包提供 win-x64。四个包版本同步，发布与安装说明见[项目首页](https://github.com/tianqiyuan520/EntJoy#发布与安装)。
 

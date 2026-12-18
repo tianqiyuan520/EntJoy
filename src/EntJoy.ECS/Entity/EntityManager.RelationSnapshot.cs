@@ -118,6 +118,7 @@ namespace EntJoy.ECS
                 _snapshotIdGaps = gaps,
                 _priorEntityVersions = CapturePriorEntityVersions()
             };
+            prepared._strings = StringTable.FromEntries(snapshot.Strings);
             LoadSnapshotRows(data, entityData, prepared, signatures, enableable);
             prepared.LoadManagedRelations(managed);
             prepared._relationIndex = prepared.ValidateSnapshotRelationships();
@@ -321,6 +322,7 @@ namespace EntJoy.ECS
             (_managedSharedValues, prepared._managedSharedValues) = (prepared._managedSharedValues, _managedSharedValues);
             (_managedSharedValueCount, prepared._managedSharedValueCount) = (prepared._managedSharedValueCount, _managedSharedValueCount);
             (_lastChunkPerSharedValue, prepared._lastChunkPerSharedValue) = (prepared._lastChunkPerSharedValue, _lastChunkPerSharedValue);
+            (_strings, prepared._strings) = (prepared._strings, _strings);
             for (int i = 0; i < archetypeCount; i++) allArchetypes[i].Owner = this;
             for (int i = 0; i < prepared.archetypeCount; i++) prepared.allArchetypes[i].Owner = prepared;
         }

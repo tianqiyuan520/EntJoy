@@ -115,6 +115,13 @@ namespace EntJoy.ECS.SourceGenerator
                 if (field.Type is IPointerTypeSymbol)
                     continue;
 
+                if (field.Type.ToDisplayString() is "EntJoy.ECS.StringId" or "EntJoy.ECS.FixedString64" or "EntJoy.ECS.FixedString128")
+                {
+                    string kind = field.Type.Name == "StringId" ? "StringId" : field.Type.Name;
+                    entries.Add(new FieldEntry { Path = path, TypeKeyword = field.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), Kind = kind });
+                    continue;
+                }
+
                 // enum → 底层整数类型（TypeKeyword 用枚举全名，Unsafe.As/sizeof 才能与 ref 字段类型匹配；
                 // Kind 仍映射底层类型，保证 FieldKind 语义正确）
                 if (field.Type.TypeKind == TypeKind.Enum)
@@ -282,11 +289,14 @@ namespace EntJoy.ECS.SourceGenerator
             for (int i = 0; i < entries.Count; i++)
             {
                 var e = entries[i];
+                string sizeExpression = e.Kind is "StringId" or "FixedString64" or "FixedString128"
+                    ? $"Unsafe.SizeOf<{e.TypeKeyword}>()"
+                    : $"sizeof({e.TypeKeyword})";
                 sb.AppendLine($"        fields[{i}] = new ComponentFieldMeta");
                 sb.AppendLine("        {");
                 sb.AppendLine($"            Name = \"{e.Path}\",");
                 sb.AppendLine($"            Offset = (int)Unsafe.ByteOffset(ref Unsafe.As<{fullName}, byte>(ref def), ref Unsafe.As<{e.TypeKeyword}, byte>(ref def.{EscapePath(e.Path)})),");
-                sb.AppendLine($"            Size = sizeof({e.TypeKeyword}),");
+                sb.AppendLine($"            Size = {sizeExpression},");
                 sb.AppendLine($"            Kind = FieldKind.{e.Kind},");
                 sb.AppendLine("        };");
             }

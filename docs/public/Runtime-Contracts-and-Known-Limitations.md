@@ -105,12 +105,22 @@
 
 ## World 快照
 
-- `TakeSnapshot` 等待已登记作业，保存普通值组件、blittable 共享组件值、可启用状态、单目标、定长多目标及托管目标列表。托管共享组件（引用类型值存于 EntityManager 值表）仍报 `NotSupportedException`。
-- 拥有原生资源的组件（`IDisposable` / `ICopyable<T>`）必须实现 `IComponentSnapshot<T>` 并调用 `ComponentTypeManager.RegisterSnapshot<T>()`：快照只写逻辑状态，恢复时由 `ReadSnapshot` 重建资源；裸字节含宿主指针，不落盘。未注册钩子时报 `NotSupportedException`。
-- 写入格式为 `EJSNAP06`。组件签名记录类型 ID、大小、程序集类型名、模块标识和载荷编码（原始值或钩子负载）。组件行、启用位图和托管关系端点随快照保存。恢复时校验布局、编码和端点，按共享值组合选块。读取 `EJSNAP05` 时由已注册钩子选择非共享列的载荷编码，仍要求模块和组件布局匹配。
+- `TakeSnapshot` 等待已登记作业，保存普通值组件、blittable 共享组件值、可启用状态、单目标、定长多目标、托管目标列表及 World 字符串表。托管共享组件（引用类型值存于 EntityManager 值表）仍报 `NotSupportedException`。
+- 拥有原生资源的组件（`IDisposable` / `ICopyable<T>`）必须实现 `IComponentSnapshot<T>`；实现被 SourceGen 自动注册，手写实现可调用 `ComponentTypeManager.RegisterSnapshot<T>()`。快照只写逻辑状态，恢复时由 `ReadSnapshot` 重建资源；裸字节含宿主指针，不落盘。未注册钩子时报 `NotSupportedException`。
+- 实体快照字节为 `EJSNAP06`。组件签名记录类型 ID、大小、程序集类型名、模块标识和载荷编码（原始值或钩子负载）。组件行、启用位图和托管关系端点随快照保存。恢复时校验布局、编码和端点，按共享值组合选块。读取 `EJSNAP05` 时由已注册钩子选择非共享列的载荷编码，仍要求模块和组件布局匹配。World 字符串表随 `WorldSnapshot` 对象保存，不写入 `EJSNAP06` 字节流；恢复实体字节快照时字符串表为空。
 - 创建和恢复都验证关系端点完整身份、规范空值、1:1 唯一性及声明的无环约束；普通关系环保留。恢复先装载独立临时存储并构建索引，校验成功后切换；拒绝非法输入时保留当前实体、资源、索引和视图版本。
 - Restore 不逐边重放 Observer；成功后推进结构、关系和 Archetype 集合版本。旧存储在切换后释放，析构错误记录后继续清理。World 释放在改变自身状态前等待读者，并拒绝复制/析构钩子内的同步释放。
 - 恢复时保留快照中已存在的完整实体身份。普通创建和批量克隆共用 ID 分配规则，先复用已回收 ID，再用后续连续 ID，抵达上界后使用稀疏快照留下的空闲区间。新发放 ID 时参考本 World 已发放的最高代次，防止陈旧句柄命中新实体。
+
+## 原生文本数据
+
+- `StringId` 是 4 字节 unmanaged 值，`Value` 是公开只读整数；零值 `None` 未解析。数值 ID 只在发出它的 World 内有效，不能跨 World 通用。相等、哈希和比较只比较 `Value`。
+- `World.Strings` / `EntityManager.Strings` 是当前 World 的表。`Intern(string)` 对相同文本返回相同 ID；`Resolve(StringId)` 对 `None`、越界或其他表 ID 抛出 `ArgumentOutOfRangeException`；`TryResolve`、`TryGetId`、`Count` 可用于无异常查询。空字符串合法；`null` 和含孤立 UTF-16 代理项的文本被拒绝。表只在宿主线程使用，不是线程安全容器。
+- `TakeSnapshot` 保存全部字符串表条目（包括没有组件引用的条目）；`Restore` 在同一提交中恢复实体和表，数值 ID 保持不变，快照之后新增的条目回滚。两个 World 恢复同一快照后各自持有独立表。
+- `FixedString64` / `FixedString128` 是 UTF-8 内联短文本，容量 64/128 字节。`TrySet(string)` 超长返回 false 且保留当前值，`From(string)` 超长抛出 `ArgumentException`。`AsReadOnlySpan()` 对越界长度抛出 `InvalidOperationException`；`ToString()` 还对非法 UTF-8 抛出该异常。
+- `FixedString64` 大小为 72、`FixedString128` 为 136，`Length` 位于偏移 64/128，前面是 `ulong Word0...`。它们不使用指针、固定缓冲区或 `[InlineArray]`；位置和布局可由 NativeTranspiler 的 C++/ISPC 结构定义与 `static_assert` 检查。
+- 组件中的 `StringId` 在 Debug JSON 和 `DumpEntity` 中解析为文本；引用未解析 ID 时导出抛出 `InvalidDataException`。
+- `[ECSComponentLifecycle]` 用于 partial unmanaged `IComponentData` 或 `[ECSComponent]`，由 SourceGen 生成并注册 Dispose / Copy / Snapshot。字段须可写且非指针；资源字段须同时实现 `IDisposable`、`ICopyable<TField>`、`IComponentSnapshot<TField>`。不支持泛型、嵌套组件、record struct、readonly struct、fixed buffer 或同时手写生命周期接口，错误由 `EJ2031`–`EJ2035` 报告。当前没有内置资源字段类型；该生成器为后续原生文本/容器字段提供生命周期组合。
 
 ## EventStream
 
