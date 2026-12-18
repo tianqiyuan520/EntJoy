@@ -14,9 +14,7 @@ namespace NativeTranspiler.Analyzer.Common
     internal static class BindingsNames
     {
         internal static string Token(INamedTypeSymbol job) => JobIdentifier.Token(job);
-        internal static string ChunkFuncPtr(INamedTypeSymbol job) => $"s_{Token(job)}_ChunkFuncPtr";
         internal static string ChunkRangeFuncPtr(INamedTypeSymbol job) => $"s_{Token(job)}_ChunkRangeFuncPtr";
-        internal static string ChunkEntityBatchFuncPtr(INamedTypeSymbol job) => $"s_{Token(job)}_ChunkEntityBatchFuncPtr";
         internal static string BatchFuncPtr(INamedTypeSymbol job) => $"s_{Token(job)}_BatchFuncPtr";
         internal static string JobFuncPtr(INamedTypeSymbol job) => $"s_{Token(job)}_JobFuncPtr";
         internal static string RequiredComponentTypeIds(INamedTypeSymbol job) => $"s_{Token(job)}_RequiredComponentTypeIds";
@@ -27,10 +25,5 @@ namespace NativeTranspiler.Analyzer.Common
         internal static string ScheduledBatchFuncDelegate(INamedTypeSymbol job) => $"s_{Token(job)}_ScheduledBatchFunc";
         internal static string ExecuteMethod(INamedTypeSymbol job, string suffix = "")
             => $"{Token(job)}_Execute{suffix}";
-        internal static string BatchExecuteMethod(INamedTypeSymbol job, string suffix = "")
-            => $"{Token(job)}_Execute_Batch{suffix}";
-
-        /// <summary>index 形适配器 getter 的 C# 方法名；与原生入口名成对，改动要两边一起。</summary>
-        internal static string IndexAdapterGetter(INamedTypeSymbol job) => $"Get_{Token(job)}_IndexAdapterPtr";
     }
 }

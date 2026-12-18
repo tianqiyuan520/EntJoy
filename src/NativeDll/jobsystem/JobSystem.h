@@ -253,6 +253,12 @@ namespace JobSystem {
             void (*cleanup)(void*) = nullptr,
             const JobHandle& dependency = {});
 
+        static JobHandle ScheduleForBatch(
+            void (*func)(void*, int, int), void* context,
+            int length,
+            void (*cleanup)(void*) = nullptr,
+            const JobHandle& dependency = {});
+
         // func 签名为: void callback(void* context, const ChunkJobData* chunkData)
         static JobHandle ScheduleChunks(
             void (*func)(void*, const struct ChunkJobData*), void* context,

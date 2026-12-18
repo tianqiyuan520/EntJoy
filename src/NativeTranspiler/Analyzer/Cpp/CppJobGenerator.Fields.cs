@@ -327,7 +327,7 @@ namespace NativeTranspiler.Analyzer
             }
             // 判据必须考虑"transpiler 自己会合成循环"这件事。
             //   `IJobParallelFor`/`IJob` 的 C# 是逐元素形态（`Execute(int index)`），源码里没有循环；
-            //   合成循环的是 transpiler（`_Execute_Batch` 里包一层 `for (index = __startIndex; ...)`）。
+    //   合成循环的是 transpiler（`_Execute` 里包一层 `for (index = __startIndex; ...)`）。
             //   于是"在源码里找循环"的判据（TripCount / InLoop）对这类 job 永远为空 ⇒ 形参 `__restrict`
             //   （`ScalarRestrictEnabled`）对宿主最重要的 job 类型完全失效（Count / Integrate /
             //   Place / Melee 全是 IJobParallelFor）。实测证据：生成的 `CountCellsJob_Execute.cpp` 里
@@ -384,92 +384,6 @@ namespace NativeTranspiler.Analyzer
         private static bool ScalarRestrictEnabled(string fieldName, FieldLoopUse loopUse)
         {
             return loopUse.InLoop.Contains(fieldName);
-        }
-
-        private static string BuildJobParameters(INamedTypeSymbol jobStruct)
-        {
-            var parameters = new List<string>();
-            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
-            if (executeMethod.Parameters.Length == 1 && executeMethod.Parameters[0].Type.SpecialType == SpecialType.System_Int32)
-                parameters.Add($"int {executeMethod.Parameters[0].Name}");
-            AppendFieldParameters(jobStruct, parameters);
-            return string.Join(", ", parameters);
-        }
-
-        private static string BuildChunkJobParameters(INamedTypeSymbol jobStruct, bool includeTypeIds = true,
-            bool includeHeader = false, bool preserveFieldReferences = false)
-        {
-            // includeTypeIds=false → 轻量 ChunkData 路径（IJobEntity/Chunk 无需类型匹配）
-            // includeTypeIds=true → 完整 ChunkJobData 路径（需要 __requiredComponentTypeIds）
-            var chunkType = includeTypeIds ? "ChunkJobData" : "ChunkData";
-            var parameters = new List<string> { $"const {chunkType}* __chunkData" };
-            if (includeTypeIds)
-                parameters.Add("const int* __requiredComponentTypeIds");
-            if (includeHeader)
-                parameters.Add("const __EntJoyChunkContextHeader* __header");
-            AppendFieldParameters(jobStruct, parameters, preserveFieldReferences);
-            return string.Join(", ", parameters);
-        }
-
-        private static string BuildChunkCallArguments(string chunkData, string fields, bool isEntity, bool usesSendEvent)
-        {
-            if (!isEntity) chunkData += ", __requiredComponentTypeIds";
-            if (usesSendEvent) chunkData += ", __header";
-            if (fields.Length != 0) chunkData += ", " + fields;
-            return chunkData;
-        }
-
-        private static void AppendFieldParameters(INamedTypeSymbol jobStruct, List<string> parameters, bool preserveFieldReferences = false)
-        {
-            // 形参构造点通常没有语义模型 ⇒ 用名字兜底。仅影响 `__restrict` 限定符，误判方向无害
-            // （多一个限定符 vs 少一个优化），且语义安全性由下面的论证独立成立。
-            var loopUse = preserveFieldReferences ? null : GetFieldLoopUse(jobStruct, null);
-            bool restrictList = loopUse != null && ListLengthRestrictEnabled(jobStruct, loopUse);
-            foreach (var field in jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic))
-            {
-                if (NativeTranspiler.IsEntJoyNativeContainerType(field.Type))
-                {
-                    if (NativeTranspiler.IsEntJoyContainerNamed(field.Type, Config.NativeList))
-                    {
-                        var elementType = NativeTranspiler.GetContainerElementType(field.Type);
-                        var cppElementType = NativeTranspiler.MapCSharpTypeToCpp(elementType);
-                        // NativeList 的 `_listData` 形参：当该表的长度决定某个循环的行程数时加 `__restrict`。
-                        // 机理（clang-cl /O2 微实验，）：`UnsafeList<T>& L = *L_listData;` +
-                        // `for (i = 0; i < L.length(); i++)` 无法 hoist（微实验：每轮 `movslq 0x8(%rdx)`），
-                        // 而 `__restrict` 加在形参上即可 hoist + 向量化（`movslq` 提到循环外 + `movdqu`）；
-                        // 加在局部引用上无效（实测与不加逐字节相同）。
-                        // 语义中立：restrict 只断言"该对象不经其它指针访问"，不断言不被写 ——
-                        // 凡是通过同一个指针写（`L.Add()` 内联或不可见调用）的循环，行程数仍逐轮重载
-                        // （微实验已验证 inlined/opaque 两种写法）。真正被排除的只有"另一指针也在写它"。
-                        string lr = restrictList && loopUse!.TripCount.Contains(field.Name) ? "__restrict " : "";
-                        parameters.Add($"EntJoy::Collections::UnsafeList<{cppElementType}>* {lr}{field.Name}_listData");
-                    }
-                    else // NativeArray
-                    {
-                        var elementType = NativeTranspiler.GetContainerElementType(field.Type);
-                        var cppElementType = (NativeTranspiler.IsReadOnlyNativeArray(field.Type) ? "const " : "") + NativeTranspiler.MapCSharpTypeToCpp(elementType);
-                        // 数组形参不加 `__restrict`：job 的数组字段可能互为别名（读邻居/写自身），
-                        // 无别名证据时不能声明 noalias。
-                        string lengthType = preserveFieldReferences ? "int&" : "int";
-                        parameters.Add($"{cppElementType}* {field.Name}_ptr, {lengthType} {field.Name}_length");
-                    }
-                }
-                else if (field.Type is IPointerTypeSymbol)
-                {
-                    // 修改：不再添加多余的 *，MapCSharpTypeToCpp 已包含 *
-                    var cppType = NativeTranspiler.MapCSharpTypeToCpp(field.Type);
-                    parameters.Add($"{cppType} {field.Name}_ptr");
-                }
-                else
-                {
-                    var cppType = NativeTranspiler.MapCSharpTypeToCpp(field.Type);
-                    // 纯值字段形参：可选 `__restrict`（只给这一类别名判定成立的地方加，见
-                    // ScalarRestrictEnabled 的机理注释；数组/分量指针仍不加）。
-                    // （MSVC/clang-cl/GCC 都认），于是默认档发射面逐字不变。
-                    string restrict = loopUse != null && ScalarRestrictEnabled(field.Name, loopUse) ? "__restrict " : "";
-                    parameters.Add($"{cppType}* {restrict}{field.Name}_ptr");
-                }
-            }
         }
 
         /// <summary>NativeList 形参是否加 `__restrict`。

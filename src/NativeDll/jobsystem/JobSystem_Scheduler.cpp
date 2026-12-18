@@ -513,6 +513,19 @@ void Scheduler::ReportSummary()
         });
 
     }
+    JobHandle Scheduler::ScheduleForBatch(void (*func)(void*, int, int), void* context, int length, void (*cleanup)(void*), const JobHandle& dependency)
+    {
+        if (g_shuttingDown.load(std::memory_order_acquire))
+            return MakeCompletedAfterCleanup(cleanup, context);
+        if (!func)
+            return MakeFailedAfterCleanup(cleanup, context);
+        if (length <= 0)
+            return MakeCompletedAfterCleanup(cleanup, context);
+        return SubmitSerialAsync(context, cleanup, dependency, [func, context, length]()
+        {
+            func(context, 0, length);
+        });
+    }
     // ---------- IJobParallelForBatch ----------
     // ============================================================
     // 原生 Schedule 分段诊断（`ENTJOY_DIAG_NATIVE_SCHED=1`）

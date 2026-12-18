@@ -40,14 +40,15 @@ public static class PublishHelpers {
 }";
 
         [Fact]
-        public void RangeJobsWithoutBoolFields_SkipForwardingAdapter()
+        public void RangeJobsUseSingleExecuteEntry()
         {
             var emitted = GeneratorHarness.EmitForJob(Source);
             var cpp = string.Concat(Directory.GetFiles(emitted.OutputDir, "*.cpp", SearchOption.AllDirectories)
                 .OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
-            // 没有 bool 变体的范围 job 直接绑批量入口；转发壳只保留给需要按 bool 选变体的 job。
-            Assert.Contains("_Execute_Batch(", cpp);
-            Assert.DoesNotContain("_Execute_Adapter(void* context, int __startIndex", cpp);
+            Assert.Contains("PublishCppJob_Execute(void* ", cpp);
+            Assert.Contains("PublishIspcJob_Execute(void* ", cpp);
+            Assert.DoesNotContain("_Execute_Adapter", cpp);
+            Assert.DoesNotContain("_Execute_Batch", cpp);
         }
 
         [Fact]

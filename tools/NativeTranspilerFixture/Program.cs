@@ -594,7 +594,7 @@ unsafe
         for (int i = 0; i < output.Length; i++)
             if (output[i] != (enabled ? i + 7 : 7 - i)) bad++;
     }
-    Report("[29] IJobFor context ABI and bool variants", bad == 0, $"mismatch: {bad}");
+    Report("[29] IJobFor context ABI and bool fields", bad == 0, $"mismatch: {bad}");
 }
 
 {

@@ -896,8 +896,8 @@ public class SystemComparison
     private bool TryPrepareNativeJobs()
     {
         var entry = Components == 2
-            ? "SharpNative_Job_g_EntUpdateTwoCpp_Execute_Adapter"
-            : "SharpNative_Job_g_EntUpdateThreeCpp_Execute_Adapter";
+        ? "SharpNative_Job_g_EntUpdateTwoCpp_Execute"
+        : "SharpNative_Job_g_EntUpdateThreeCpp_Execute";
         try
         {
             return NativeJobScheduler.GetNativeExportPtr(entry) != IntPtr.Zero;

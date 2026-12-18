@@ -86,11 +86,12 @@ public struct BoundChunkJob : IJobChunk {
         var snapshot = Emit("value.Value += 1; var saved = values[index].Value; for (int k = 0; k < 3; k++) value.Value += saved;");
         Assert.Contains("LoopValue value = values_ptr[index];", snapshot.Cpp);
         var exit = Emit("for (int k = 0; k < 3; k++) { if (value.Limit == k) return; value.Value += k; }");
-        Assert.Contains("_RangeAdapter(context, &chunk, 0, 1);", exit.Cpp);
+        Assert.Contains("goto __entjoy_chunk_done;", exit.Cpp);
+        Assert.Contains("__entjoy_chunk_done: ;", exit.Cpp);
     }
 
     [Fact]
-    public void ScalarExecutionBodyIsSharedAcrossNativeEntries()
+    public void ScalarChunkBodyIsEmittedOnce()
     {
         var result = GeneratorHarness.EmitFor(@"using NativeTranspiler; using EntJoy.ECS;
 public struct Value { public int Count; }

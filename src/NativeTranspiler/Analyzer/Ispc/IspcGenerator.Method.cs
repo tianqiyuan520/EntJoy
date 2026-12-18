@@ -234,7 +234,7 @@ namespace NativeTranspiler.Analyzer.Common
             private readonly bool _hasResult;
             public MethodIspcTranslator(SemanticModel semanticModel, IMethodSymbol method,
                 int initialIndent = 0, bool needResult = false, bool useUniformVars = false)
-                : base(semanticModel, method, null, false, useUniformVars)
+                : base(semanticModel, method, useUniformVars)
             {
                 _indentLevel = initialIndent;
                 _hasResult = needResult;

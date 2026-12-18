@@ -17,12 +17,8 @@ namespace NativeTranspiler.Analyzer
 
 
         /// <summary>
-        /// 生成适配函数代码（C++），用于消除 C# 委托桥接。
-        /// 适配函数签名匹配 BatchJobFunc(void* context, int startIndex, int count)，
-        /// 内部从 context 中按偏移量读取字段，调用实际的 Batch 函数。
-        /// 只返回函数体：调用方把它接在同文件的实现之后，内联时才能看到被调函数的定义。
-        /// 宿主负责给出这些依赖：NativeGeneratedSupport.h（导出/调用约定宏）、NativeContainers.h、NativeMath.h，
-        /// chunk 入口另需 ChunkJobData.h / EntityBatchData.h 与 <cstring>。
+        /// 生成 C++ 调度入口：从 context 解码字段，并在入口内执行作业正体。
+        /// 返回的代码由调用方接在同文件的实现之后。
         /// </summary>
         public static (string code, List<string> eventTypes, List<Diagnostic> diagnostics) GenerateJobAdapter(INamedTypeSymbol jobStruct, Compilation compilation)
         {
@@ -36,17 +32,26 @@ namespace NativeTranspiler.Analyzer
                 var eventTypes = IsChunkJob(jobStruct) ? CollectSendEventTypes(jobStruct, compilation, diagnostics) : null;
                 if (eventTypes != null && diagnostics.Count == 0)
                     discoveredEventTypes.AddRange(eventTypes.Select(type => type.ToDisplayString()));
-                AppendChunkAdapters(jobStruct, compilation, sb, usesSendEvent: eventTypes?.Count > 0);
+                var attrSymbol = compilation.GetTypeByMetadataName("NativeTranspiler.NativeTranspileAttribute");
+                bool useFastMath = AttributeHelper.HasFastCppMathLib(jobStruct, attrSymbol);
+                var autoSIMD = AttributeHelper.GetEffectiveAutoSimd(jobStruct, attrSymbol, compilation);
+                var simdMathPrecision = AttributeHelper.GetMathPrecision(jobStruct, attrSymbol);
+                AppendChunkAdapters(jobStruct, compilation, sb, eventTypes?.Count > 0,
+                    useFastMath, autoSIMD, simdMathPrecision);
             }
-            else if (IsRangeScheduledJob(jobStruct))
-                AppendRangeAdapter(jobStruct, compilation, sb);
-            else
-                AppendSingleAdapter(jobStruct, sb);
+            else if (!IsRangeScheduledJob(jobStruct))
+            {
+                var attrSymbol = compilation.GetTypeByMetadataName("NativeTranspiler.NativeTranspileAttribute");
+                bool useFastMath = AttributeHelper.HasFastCppMathLib(jobStruct, attrSymbol);
+                var autoSIMD = AttributeHelper.GetEffectiveAutoSimd(jobStruct, attrSymbol, compilation);
+                var simdMathPrecision = AttributeHelper.GetMathPrecision(jobStruct, attrSymbol);
+                AppendSingleAdapter(jobStruct, compilation, sb, useFastMath, autoSIMD, simdMathPrecision);
+            }
 
             return (sb.ToString(), discoveredEventTypes, diagnostics);
         }
         private static void AppendAdapterFieldAddresses(StringBuilder sb, List<FieldSlot> slots, string ctxType,
-            string context, bool mutableLengths)
+            string context, bool mutableLengths, FieldLoopUse? loopUse = null, bool restrictList = false)
         {
             AppendAt(sb, 1, $"auto* __ctx = reinterpret_cast<{ctxType}*>({context});");
             foreach (var slot in slots)
@@ -55,7 +60,11 @@ namespace NativeTranspiler.Analyzer
                 switch (slot.Kind)
                 {
                     case FieldKind.NativeList:
-                        AppendAt(sb, 1, $"auto* {name}_listData = __ctx->{name};");
+                        string listRestrict = loopUse != null && restrictList && loopUse.TripCount.Contains(name) ? "__restrict " : "";
+                        if (listRestrict.Length == 0)
+                            AppendAt(sb, 1, $"auto* {name}_listData = __ctx->{name};");
+                        else
+                            AppendAt(sb, 1, $"EntJoy::Collections::UnsafeList<{slot.ElementType}>* {listRestrict}{name}_listData = __ctx->{name};");
                         break;
                     case FieldKind.Container:
                         AppendAt(sb, 1, $"auto* {name}_ptr = __ctx->{name};");
@@ -64,7 +73,12 @@ namespace NativeTranspiler.Analyzer
                         break;
                     default:
                         string addressOf = slot.Kind == FieldKind.Pointer ? "" : "&";
-                        AppendAt(sb, 1, $"auto* {name}_ptr = {addressOf}__ctx->{name};");
+                        string restrict = loopUse != null && slot.Kind != FieldKind.Pointer
+                            && ScalarRestrictEnabled(name, loopUse) ? "__restrict " : "";
+                        if (restrict.Length == 0)
+                            AppendAt(sb, 1, $"auto* {name}_ptr = {addressOf}__ctx->{name};");
+                        else
+                            AppendAt(sb, 1, $"{slot.CppType}* {restrict}{name}_ptr = {addressOf}__ctx->{name};");
                         break;
                 }
             }

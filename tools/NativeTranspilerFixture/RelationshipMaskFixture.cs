@@ -168,16 +168,16 @@ public static unsafe class RelationshipMaskFixture
     {
         var cases = new (Action<int, World, QueryBuilder> Run, int Paths, bool Visits, bool Identity)[]
         {
-            ((path, world, query) => ExecuteChunk<RelationMaskCpp>(path, world, query, true), 5, true, false),
-            ((path, world, query) => ExecuteChunk<RelationMaskCppBits>(path, world, query, false), 5, false, false),
-            ((path, world, query) => ExecuteChunk<RelationMaskCppScalar>(path, world, query, false), 5, false, false),
-            ((path, world, query) => ExecuteChunk<RelationMaskRangesCpp>(path, world, query, false), 5, false, false),
-            ((path, world, query) => Execute<RelationMaskEntityCpp>(path, world, query, false, entity: true), 3, false, false),
-            ((path, world, query) => Execute<RelationMaskEntityIdentityCpp>(path, world, query, false, entity: true), 3, false, true),
+            ((path, world, query) => Execute<RelationMaskCpp>(path, world, query, true), 3, true, false),
+            ((path, world, query) => Execute<RelationMaskCppBits>(path, world, query, false), 3, false, false),
+            ((path, world, query) => Execute<RelationMaskCppScalar>(path, world, query, false), 3, false, false),
+            ((path, world, query) => Execute<RelationMaskRangesCpp>(path, world, query, false), 3, false, false),
+            ((path, world, query) => Execute<RelationMaskEntityCpp>(path, world, query, false), 3, false, false),
+            ((path, world, query) => Execute<RelationMaskEntityIdentityCpp>(path, world, query, false), 3, false, true),
 #if ENTJOY_FIXTURE_ISPC
             ((path, world, query) => Execute<RelationMaskIspc>(path, world, query, false), 3, false, false),
             ((path, world, query) => Execute<RelationMaskIspcBits>(path, world, query, false), 3, false, false),
-            ((path, world, query) => Execute<RelationMaskEntityIspc>(path, world, query, false, entity: true), 3, false, false),
+            ((path, world, query) => Execute<RelationMaskEntityIspc>(path, world, query, false), 3, false, false),
 #endif
         };
         int comparisons = 0;
@@ -279,7 +279,7 @@ public static unsafe class RelationshipMaskFixture
                 if (count > 0) em.AddRelationship<ReadLink>(sources[0], recycled);
                 var expired = new QueryBuilder().WithAll<ReadLinkOutput>().WithRelationship<ReadLink>(a);
                 foreach (var source in sources) em.SetComponent(source, default(ReadLinkOutput));
-                Execute<RelationMaskEntityCpp>(0, world, expired, false, entity: true);
+        Execute<RelationMaskEntityCpp>(0, world, expired, false);
                 foreach (var source in sources)
                     if (em.GetComponentReadOnly<ReadLinkOutput>(source).Value != 0) throw new Exception("Expired target identity matched.");
             }
@@ -306,7 +306,7 @@ public static unsafe class RelationshipMaskFixture
                 VerifyEvents(kind: 37);
                 NativeTranspiler.Bindings.NativeExports.Schedule_RelationMaskCppEvents_DF01BD4889C6D7EC(ref cpp, query, world: world).Complete();
                 VerifyEvents(kind: 37);
-                ExecuteChunk<RelationMaskCppEvents>(1, world, query, false);
+        Execute<RelationMaskCppEvents>(1, world, query, false);
                 VerifyEvents(kind: 37);
                 NativeTranspiler.Bindings.NativeExports.Schedule_RelationMaskCppEvents_DF01BD4889C6D7EC(ref cpp,
                     new QueryBuilder().WithAll<MaskChunkVisits>(), world: world).Complete();
@@ -366,7 +366,7 @@ public static unsafe class RelationshipMaskFixture
         Console.WriteLine($"PASS: Native relationship and Enabled masks: {comparisons} entity comparisons; physical Chunk invocation counts verified");
     }
 
-    private static void Execute<T>(int path, World world, QueryBuilder query, bool visits, bool entity = false) where T : struct
+    private static void Execute<T>(int path, World world, QueryBuilder query, bool visits) where T : struct
     {
         T job = default;
         int output = ComponentTypeManager.GetComponentType(typeof(ReadLinkOutput)).Id;
@@ -377,31 +377,11 @@ public static unsafe class RelationshipMaskFixture
         else
         {
             var handle = path == 1
-                ? ChunkJobScheduler.ScheduleEntityRawWithWorkerCapAndRangeSize(ref job, world.EntityManager, query,
-                    GeneratedExports.ChunkAdapter<T>(), required, 2, 1, world: world)
-                : path == 2 || entity
-                    ? ChunkJobScheduler.ScheduleChunkRangeRaw(ref job, world.EntityManager, query,
-                        GeneratedExports.ChunkRangeAdapter<T>(), required, world: world)
-                    : RunBatch();
+                ? ChunkJobScheduler.ScheduleEntityRangeRawWithWorkerCapAndRangeSize(ref job, world.EntityManager, query,
+                    GeneratedExports.ChunkRangeAdapter<T>(), required, 2, 1, world: world)
+                : ChunkJobScheduler.ScheduleChunkRangeRaw(ref job, world.EntityManager, query,
+                    GeneratedExports.ChunkRangeAdapter<T>(), required, world: world);
             NativeJobScheduler.Complete(ref handle);
         }
-        NativeJobHandle RunBatch()
-        {
-            // IJobChunk 的紧凑批次 ABI；这里只传物理 Chunk，不切分匹配实体段。
-            ChunkJobScheduler.RunChunkImmediate(ref job, world.EntityManager, query,
-                GeneratedExports.EntityBatchAdapter<T>(), required, world);
-            return default;
-        }
-    }
-
-    private static void ExecuteChunk<T>(int path, World world, QueryBuilder query, bool visits) where T : struct, IJobChunk
-    {
-        if (path != 4) { Execute<T>(path, world, query, visits); return; }
-        var job = default(T);
-        int output = ComponentTypeManager.GetComponentType(typeof(ReadLinkOutput)).Id;
-        int[] required = visits ? new[] { output, ComponentTypeManager.GetComponentType(typeof(MaskChunkVisits)).Id } : new[] { output };
-        var handle = ChunkJobScheduler.ScheduleChunkEntityBatchRawWithWorkerCapAndRangeSize(ref job, world.EntityManager, query,
-            GeneratedExports.EntityBatchAdapter<T>(), required, 2, 1, world: world);
-        NativeJobScheduler.Complete(ref handle);
     }
 }

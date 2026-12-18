@@ -16,23 +16,6 @@ namespace NativeTranspiler.Analyzer
         private const string BatchJobParameters = "void* __job, int __startIndex, int __count";
 
         /// <summary>
-        /// 获取所有 bool 条件字段列表
-        /// 与 CppGenerator.GenerateImplementation 对静态方法的处理对齐。
-        /// </summary>
-        internal static List<IFieldSymbol> GetBoolConditionalFields(INamedTypeSymbol jobStruct, Compilation compilation)
-        {
-            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
-            if (executeMethod == null) return new List<IFieldSymbol>();
-            
-            var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
-            if (methodSyntax == null) return new List<IFieldSymbol>();
-            
-            var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
-            var conditionalFields = NativeTranspileValidator.GetBoolVariantFields(jobStruct, semanticModel);
-            return conditionalFields.Where(f => f.Type.SpecialType == SpecialType.System_Boolean).ToList();
-        }
-
-        /// <summary>
         /// 收集 Job Execute 直接/间接调用的同程序集静态方法（用于生成 #include）。
         /// </summary>
         private static HashSet<IMethodSymbol> CollectAllCalledStaticMethods(INamedTypeSymbol jobStruct, Compilation compilation)
@@ -72,7 +55,6 @@ namespace NativeTranspiler.Analyzer
             {
                 sb.AppendLine("#include \"ChunkJobData.h\"");
                 sb.AppendLine("#include \"ChunkNativeArray.h\"");
-                sb.AppendLine("#include \"EntityBatchData.h\"");
                 sb.AppendLine("#include <cstring>");
             }
             // 字段里 NativeArray<用户结构体> 的元素类型头文件：签名直接写限定名，缺头会 use of undeclared identifier。
@@ -90,20 +72,11 @@ namespace NativeTranspiler.Analyzer
             sb.AppendLine("#include \"SimdValue.h\"");
             sb.AppendLine();
 
-            // IJobChunk: 生成独立 Execute 函数
-            if (IsChunkJob(jobStruct))
-            {
-                if (autoSIMD == NativeTranspiler.AutoSIMD.Enabled)
-                    GenerateChunkFunctionSIMD(jobStruct, compilation, sb, useFastMath, simdMathPrecision);
-                else
-                    GenerateChunkFunctionStandard(jobStruct, compilation, sb, useFastMath);
-            }
-            // IJobEntity：生成独立的 Chunk 级 Execute 函数（与 IJobChunk 一致）
-            else if (IsEntityJob(jobStruct))
-            {
-                GenerateEntityChunkFunctionStandard(jobStruct, compilation, sb, useFastMath);
-            }
-            else if (IsParallelForJob(jobStruct) || IsForJob(jobStruct) || IsParallelForBatchJob(jobStruct))
+            // chunk 作业只保留范围入口；函数体随适配器一起发射。
+            if (IsChunkScheduledJob(jobStruct))
+                return sb.ToString();
+
+            if (IsRangeScheduledJob(jobStruct))
             {
                 var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
                 var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
@@ -114,39 +87,10 @@ namespace NativeTranspiler.Analyzer
                 }
 
                 var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
-                var boolFields = GetBoolConditionalFields(jobStruct, compilation);
                 // IJobParallelForBatch：Execute(startIndex, count) 自身就是一段区间，C++ 侧不再包 index 循环。
                 bool isRangeJob = IsParallelForBatchJob(jobStruct);
-
-                if (boolFields.Count > 0)
-                {
-                    // 上下文镜像结构体只发一次（文件作用域），各变体共用：省掉 2^n 份重复的成员声明与 static_assert。
-                    var ctxSlots = BuildFieldLayout(jobStruct);
-                    if (ctxSlots.Count > 0)
-                        AppendContextStruct("__Ctx_" + SymbolHelper.Sanitize(jobStruct.Name), ctxSlots, sb, atFileScope: true);
-                    // 函数体只发一次（首次迭代），其余变体只发实例化包装
-                    bool bodyEmitted = false;
-                    foreach (var (_, values) in BoolVariants.Enumerate(boolFields.Count))
-                    {
-                        var variant = new BoolVariant(boolFields, values);
-                        if (!bodyEmitted)
-                        {
-                            GenerateBatchFunction(jobStruct, semanticModel, methodSyntax, sb, new NumericSettings(useFastMath, autoSIMD, simdMathPrecision), isRangeJob, variant, hoistedContext: ctxSlots.Count > 0, emitBoolImpl: true);
-                            bodyEmitted = true;
-                        }
-                        GenerateBatchFunction(jobStruct, semanticModel, methodSyntax, sb, new NumericSettings(useFastMath, autoSIMD, simdMathPrecision), isRangeJob, variant, hoistedContext: ctxSlots.Count > 0, emitBoolImpl: false, exportVariants: false);
-                    }
-                    sb.AppendLine();
-                }
-                else
-                {
-                    GenerateBatchFunction(jobStruct, semanticModel, methodSyntax, sb, new NumericSettings(useFastMath, autoSIMD, simdMathPrecision), isRangeJob);
-                }
-            }
-            else
-            {
-                GenerateSingleFunctionStandard(jobStruct, compilation, sb, useFastMath, autoSIMD, simdMathPrecision);
-                sb.AppendLine($"EJ_CHECKED_ENTRY({GetCppJobFunctionName(jobStruct)})");
+                GenerateBatchFunction(jobStruct, semanticModel, methodSyntax, sb,
+                    new NumericSettings(useFastMath, autoSIMD, simdMathPrecision), isRangeJob);
             }
 
             return sb.ToString();

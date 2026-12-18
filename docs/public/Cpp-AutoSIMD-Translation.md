@@ -40,7 +40,7 @@ Chunk SIMD 接受单个从 0 开始、步长 1、以组件视图长度或 `chunk
 |---|---|
 | `CppJobGenerator`、`.Entries` | 后端和入口分派、各类 Job 的执行函数 |
 | `CppJobGenerator.Fields`、`.AdapterFields` | 字段用途分析、上下文与适配器字段绑定 |
-| `CppJobGenerator.Adapters`、`.RangeAdapters`、`.ChunkAdapters` | C ABI 适配器及变体分派 |
+| `CppJobGenerator.Adapters`、`.RangeAdapters`、`.ChunkAdapters` | C ABI 入口与上下文解码 |
 | `CppJobGenerator.Types`、`.ChunkSimd` | 依赖类型收集、Chunk 预处理与 SIMD 入口 |
 | `CppPointerStatementTranslator`、`CppBatchStatementTranslator` | 标量语句、符号绑定、批参数映射及整数语义 |
 | `SimdVariableAnalyzer`、`SimdVectorizability` | 值分类与向量化能力判定 |

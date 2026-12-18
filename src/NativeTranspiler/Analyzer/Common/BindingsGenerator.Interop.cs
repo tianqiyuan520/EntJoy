@@ -114,41 +114,15 @@ namespace NativeTranspiler.Analyzer
             if (facts.IsChunk) return;
             if (facts.IsRange)
             {
-                // 非 MT：批量入口只经 `s_*_BatchFuncPtr` 的函数指针直调（bool 变体由原生侧按掩码选择），
-                // 因此不再发射 `[DllImport] ..._Execute_Batch[..]`——生成代码里没有调用点。
-                // MT：`_mt` 变体是托管 thunk 的目标，必须保留声明。
+                // 非 MT：批量入口经 `s_*_BatchFuncPtr` 的函数指针直调。
+                // MT：`_mt` 入口是托管 thunk 的目标，需要 DllImport。
                 if (facts.UsesIspcMT)
                 {
-                    var batchFuncName = CppJobGenerator.GetCppJobFunctionName(jobStruct, isBatch: true);
+                    var batchFuncName = CppJobGenerator.GetCppJobFunctionName(jobStruct);
                     var batchParams = new List<string> { "IntPtr __job", "int __startIndex", "int __count" };
-
-                    var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
-                    var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
-                    var boolFields = methodSyntax == null ? new List<IFieldSymbol>()
-                        : NativeTranspileValidator.GetBoolVariantFields(jobStruct, compilation.GetSemanticModel(methodSyntax.SyntaxTree))
-                            .Where(field => field.Type.SpecialType == SpecialType.System_Boolean).ToList();
-
-                    foreach (var (_, values) in BoolVariants.Enumerate(boolFields.Count))
-                    {
-                        string suffix = BoolVariants.Suffix(values);
-                        EmitExportCall(sb, "private", "void", BindingsNames.BatchExecuteMethod(jobStruct, suffix + "_mt"),
-                            $"{batchFuncName}{suffix}_mt", batchParams, exports, checkedBatch: true, requiresIspc: true);
-                    }
+                    EmitExportCall(sb, "private", "void", BindingsNames.ExecuteMethod(jobStruct, "_mt"),
+                        $"{batchFuncName}_mt", batchParams, exports, checkedBatch: true, requiresIspc: true);
                 }
-                else if (facts.IsFor)
-                {
-                    // `IJobFor` 的 index 形 adapter getter
-                    //（`void(void*, int)`，供 `ScheduleFor` 的单线程串行语义直调）。
-                    string export = CppJobGenerator.GetIndexAdapterFunctionName(jobStruct);
-                    exports.Add(export);
-                    EmitAdapterGetter(sb, BindingsNames.IndexAdapterGetter(jobStruct), export);
-                }
-            }
-            else
-            {
-                var singleFuncName = CppJobGenerator.GetCppJobFunctionName(jobStruct);
-                var singleParams = BuildJobDllImportParams(jobStruct);
-                EmitExportCall(sb, "public", "void", BindingsNames.ExecuteMethod(jobStruct), singleFuncName, singleParams, exports, requiresIspc: facts.IsIspc);
             }
             sb.AppendLine();
         }

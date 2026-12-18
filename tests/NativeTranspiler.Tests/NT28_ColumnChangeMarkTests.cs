@@ -93,7 +93,7 @@ public struct MarkEntityJob : IJobEntity
             Assert.DoesNotContain("__changedCol1", text);
         }
         [Fact]
-        public void EntityBatchAdapterUsesRangeChangeTracking()
+        public void ChunkRangeAdapterUsesRangeChangeTracking()
         {
             const string source = @"
 using NativeTranspiler;
@@ -117,12 +117,9 @@ public struct BatchMarkJob : IJobChunk
             var result = GeneratorHarness.EmitFor(source);
             string text = result.Cpp;
 
-            int batchStart = text.IndexOf("EntityBatchData* batches", StringComparison.Ordinal);
-            Assert.True(batchStart > 0, GeneratorHarness.Fail(result, "没有生成 EntityBatch 适配器"));
-            string batchText = text.Substring(batchStart);
-            Assert.Contains("chunk.changedColumnMask = batch.changedColumnMask;", batchText);
-            Assert.Contains("chunk.requiredColumnIndices = batch.requiredColumnIndices;", batchText);
-            Assert.Contains("_RangeAdapter(context, &chunk, 0, 1);", batchText);
+            Assert.Contains("_Execute(", text);
+            Assert.Contains("__chunkJobData->changedColumnMask", text);
+            Assert.DoesNotContain("_EntityBatchAdapter", text);
             Assert.Contains("__changedCol0", text);
             Assert.DoesNotContain("__changedCol1", text);
         }

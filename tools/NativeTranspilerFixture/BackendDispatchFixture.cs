@@ -36,7 +36,6 @@ internal static class BackendDispatchFixture
         NativeExports.ScheduleWithWorkerCapAndRangeSize_ChunkMaskJob_ED86F1CB0AB658C8(ref chunkJob, chunkQuery, 1, 2, world: world).Complete();
         CheckChunk("IJobChunk.ScheduleWithWorkerCapAndRangeSize");
         CheckEmptyChunkDependency(world, chunkJob);
-        if (actual == "generated") CheckEmptyChunkDependency(world, chunkJob, compact: true);
 
         using var output = new NativeArray<int>(9, Allocator.Persistent);
         using var visits = new NativeArray<int>(9, Allocator.Persistent);
@@ -79,7 +78,7 @@ internal static class BackendDispatchFixture
         if (expected != actual) throw new InvalidOperationException($"{operation}: expected {expected}, got {actual}.");
     }
 
-    private static void CheckEmptyChunkDependency(World world, ChunkMaskJob job, bool compact = false)
+    private static void CheckEmptyChunkDependency(World world, ChunkMaskJob job)
     {
         using var started = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
@@ -90,11 +89,7 @@ internal static class BackendDispatchFixture
         {
             if (!started.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("Dependency did not start.");
             var empty = new QueryBuilder().WithAll<MaskValue, ReadLinkOutput>();
-            output = compact
-                ? new JobHandle(ChunkJobScheduler.ScheduleChunkEntityBatchRawWithWorkerCapAndRangeSize(
-                    ref job, world.EntityManager, empty, GeneratedExports.EntityBatchAdapter<ChunkMaskJob>(),
-                    [ComponentTypeManager.GetComponentType(typeof(MaskValue)).Id], 1, 1, input._nativeHandle, world))
-                : NativeExports.Schedule_ChunkMaskJob_ED86F1CB0AB658C8(ref job, empty, input, world);
+            output = NativeExports.Schedule_ChunkMaskJob_ED86F1CB0AB658C8(ref job, empty, input, world);
             if (output.IsCompleted) throw new InvalidOperationException("An empty chunk job lost its pending dependency.");
         }
         finally

@@ -5,18 +5,14 @@ using NativeTranspiler.Analyzer.Common;
 
 namespace NativeTranspiler.Analyzer
 {
-    /// <summary>
-    /// CppJobGenerator 的纯命名/类型判断部分：导出函数名、适配器名、Job 接口判别、
-    /// bool 变体后缀、C++ 元素类型名。拆分自 CppJobGenerator，行为完全不变。
-    /// </summary>
+    /// <summary>Job 导出名、接口判别和 C++ 元素类型名。</summary>
     public static partial class CppJobGenerator
     {
-        public static string GetCppJobFunctionName(INamedTypeSymbol jobStruct, bool isBatch = false)
+        public static string GetCppJobFunctionName(INamedTypeSymbol jobStruct)
         {
             var safeNamespace = SymbolHelper.NamespaceToken(jobStruct.ContainingNamespace);
             var safeTypePath = SymbolHelper.Sanitize(SymbolHelper.BuildFullTypePath(jobStruct));
-            string suffix = isBatch ? "_Batch" : "";
-            return SymbolHelper.CollapseUnderscores($"SharpNative_Job_{safeNamespace}_{safeTypePath}_Execute{suffix}");
+            return SymbolHelper.CollapseUnderscores($"SharpNative_Job_{safeNamespace}_{safeTypePath}_Execute");
         }
 
         public static bool IsParallelForJob(INamedTypeSymbol jobStruct) =>
@@ -56,30 +52,10 @@ namespace NativeTranspiler.Analyzer
             return "void";
         }
 
-        /// <summary>
-        /// 获取适配函数的导出函数名（用于 C# 侧 DllImport）
-        /// </summary>
-        public static string GetAdapterFunctionName(INamedTypeSymbol jobStruct)
-        {
-            return GetCppJobFunctionName(jobStruct) + "_Adapter";
-        }
-
-        public static string GetRangeAdapterFunctionName(INamedTypeSymbol jobStruct)
-        {
-            return GetCppJobFunctionName(jobStruct) + "_RangeAdapter";
-        }
-
         public static string GetEntityBatchAdapterFunctionName(INamedTypeSymbol jobStruct)
         {
             return GetCppJobFunctionName(jobStruct) + "_EntityBatchAdapter";
         }
 
-        /// <summary>
-        /// `IJobFor` 专用的 index 形 adapter 名
-        /// `void(void* context, int index)`，对应原生 `IndexJobFunc`。
-        /// </summary>
-        public static string GetIndexAdapterFunctionName(INamedTypeSymbol jobStruct)
-            => GetAdapterFunctionName(jobStruct) + "_Index";
-
-}
+    }
 }

@@ -57,7 +57,7 @@ public struct WarnOnlyJob : IJobParallelFor
                 GeneratorHarness.Fail(result, "job 不应被排除出绑定生成（NT028）"));
 
             Assert.Contains("Schedule_WarnOnlyJob", result.Bindings);
-            Assert.Contains("SharpNative_Job_g_WarnOnlyJob_Execute_Batch", result.Cpp);
+            Assert.Contains("SharpNative_Job_g_WarnOnlyJob_Execute", result.Cpp);
         }
 
         /// <summary>NT-05 原守卫（改用仍是 warning 的 NT032）：warning 不阻断生成、不排除 job。</summary>

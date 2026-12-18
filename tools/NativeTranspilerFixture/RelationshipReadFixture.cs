@@ -300,8 +300,8 @@ public static class RelationshipReadFixture
     {
         int[] required = { ComponentTypeManager.GetComponentType(typeof(ReadLink)).Id, ComponentTypeManager.GetComponentType(typeof(ReadLinkOutput)).Id };
         var handle = path == 2
-            ? ChunkJobScheduler.ScheduleEntityRawWithWorkerCapAndRangeSize(ref job, world.EntityManager, query,
-                GeneratedExports.ChunkAdapter<T>(), required, 1, 1, world: world)
+            ? ChunkJobScheduler.ScheduleEntityRangeRawWithWorkerCapAndRangeSize(ref job, world.EntityManager, query,
+                GeneratedExports.ChunkRangeAdapter<T>(), required, 1, 1, world: world)
             : ChunkJobScheduler.ScheduleChunkRangeRaw(ref job, world.EntityManager, query,
                 GeneratedExports.ChunkRangeAdapter<T>(), required, world: world);
         NativeJobScheduler.Complete(ref handle);

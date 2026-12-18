@@ -18,12 +18,12 @@ namespace NativeTranspiler.Analyzer
         public bool UsesSerialChunkLoop { get; private set; }
 
         public IspcChunkStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct, bool useUniformVars = false)
-            : base(semanticModel, jobStruct, null, false, useUniformVars)
+            : base(semanticModel, jobStruct, useUniformVars)
         {
         }
 
         public IspcChunkStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct, string foreachStartName, string foreachEndName, bool useUniformVars = false)
-            : base(semanticModel, jobStruct, null, false, useUniformVars)
+            : base(semanticModel, jobStruct, useUniformVars)
         {
             _foreachStartName = foreachStartName;
             _foreachEndName = foreachEndName;

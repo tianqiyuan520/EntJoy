@@ -78,10 +78,10 @@
 
 ### 2.1 适配器与任务粒度
 
-- 每个 chunk 类 job 生成单块入口 `_Adapter` 与块区间入口 `_RangeAdapter`；`IJobEntity` 的单块入口只是转调区间入口的 4 行壳。实体内核生成顺序遍历 + 逐实体 `IsEnabled` 判定，掩码快路径不再在生成物里展开。
-- 范围 job 在没有 bool 条件字段时不再生成同签名转发壳：绑定直接指向 `_Execute_Batch`；只有需要按 bool 值选变体时才保留 `_Adapter` 作为分发器。变体只在“循环体内条件”的 bool 上发射，最多 2 个；非 MT 时各组合包装是 TU 内 static，对外仍只有 `_Adapter` 一个入口。
+- 每个 job 只有一个导出入口 `..._Execute`，参数按形态分别为 `(void*)`、`(void*, int, int)` 或 `(void*, const ChunkJobData*, int, int)`。实体内核生成顺序遍历 + 逐实体 `IsEnabled` 判定，掩码快路径不在生成物里展开。
+- bool 字段按普通字段读取，不再按取值组合生成多份入口或模板。`IJobFor` 直接使用同一批入口，以 `(context, 0, length)` 保持单线程串行语义。
 - 托管回退的 `IJobEntity` 适配器是同一个顺序循环：取列、`for` 遍历、`if (!mask.IsEnabled(i)) continue;`、用户体各出现一次。原生路径直接传 `ref job`，不再为取指针构造适配器实例。
-- 上下文镜像结构体在 chunk/entity 文件里只在文件作用域发一次，三个 adapter 共用；成员偏移合成一条 `static_assert`。
+- 上下文镜像结构体在各自的入口函数内声明；成员偏移合成一条 `static_assert`。
 
 ## 3. `IJobParallelForBatch` 的支持范围
 
@@ -131,9 +131,7 @@ lane 可调用的 ISPC 帮助函数保留完整的循环迭代。固定或 unifo
 
 ISPC 的入口执行模型、模块职责、Chunk 支持条件及扩展流程见 [ISPC 转译](ISPC-Translation.md)。
 
-`IJobFor` 的单索引入口通过批适配器执行一个元素，共用上下文 ABI 和布尔变体选择。
-
-普通批入口与 bool 特化入口共用签名、区间和循环发射；稳定数组与 SIMD bool 常量表保留各自的适用条件。布局计算和字段写入使用既有公共路径。
+`IJobFor` 与范围 job 共用批量入口和上下文 ABI。bool 字段保留为运行时条件；稳定数组与 SIMD 分析保留各自的适用条件。布局计算和字段写入使用既有公共路径。
 
 标量逐元素批次保留 Execute 体内条件及前后语句。整个体仅为一个无 else 的 if、首个合取项为 `index < 稳定 int 字段` 时，循环终点可取该字段与原终点的较小值；边界字段被修改、取地址或通过未知 Job 实例操作逃逸时保持完整区间。生成器保留原始 if 条件，由 C++ 编译器处理重复比较。
 
@@ -574,20 +572,20 @@ Job 翻译的 CPU 分布（117 个 job，累加）：实现体 1565 ms、adapter
 | 每 job 的 include / 依赖收集 | `CollectJobStructIncludes` + `CollectAllCalledStaticMethods` 合计 **342 ms CPU** | 不到三成 |
 
 ⇒ 余下约 **1.2 s 摊在"包住体的那层发射代码"**：形参列表、局部变量声明、掩码与字段绑定、包装函数。
-下一步是把函数级发射（`GenerateBatchFunction` / `GenerateChunkFunctionStandard` / `GenerateSingleFunctionStandard`）
+下一步是把函数级发射（`GenerateBatchFunction` / `GenerateChunkFunctionStandard` / `AppendSingleBody`）
 按段打点，而不是重写 translator —— 在拿不到单点大头之前，重写只会换一种方式分摊同样的成本。
 
 **函数级发射的分摊**（同一轮的累计 CPU，两种机器负载下占比一致）：
 
 | 发射器 | 占 impl CPU |
 |---|---|
-| `GenerateBatchFunction`（含 bool 变体） | **最大**，约为 chunk 两条路径之和 |
+| `GenerateBatchFunction` | **最大**，约为 chunk 两条路径之和 |
 | `GenerateChunkFunctionSIMD` / `GenerateChunkFunctionStandard` | 次之 |
-| `GenerateSingleFunctionStandard` / `GenerateEntityChunkFunctionStandard` | 各约一成 |
+| `AppendSingleBody` / `GenerateEntityChunkFunctionStandard` | 各约一成 |
 
 再往下拆 `GenerateBatchFunction`：**`SimdControlFlowGenerator.Generate(scalarBody)` 占它的 72–73%**，
-体翻译只占 7–8%。也就是说 AutoSIMD 的**文本级向量化**才是 Job 翻译里最大的单点，
-bool 变体现在只跑一遍：每个 job 发一份 `template<bool __b_<Field>…>` 实现体，各组合是实例化包装（不再按 2^n 份重复发射）。入选条件是 bool 位于循环体内的条件（循环外不特化），且最多 2 个；非 MT 的包装为 TU 内 static。
+体翻译只占 7–8%。也就是说 AutoSIMD 的**文本级向量化**才是 Job 翻译里最大的单点。
+bool 字段按普通字段读取，不再按取值组合生成模板或包装。
 
 ⇒ 优化目标改为 `SimdControlFlowGenerator`，不是 translator。
 
@@ -600,7 +598,7 @@ bool 变体现在只跑一遍：每个 job 发一份 `template<bool __b_<Field>�
 | `EmitOverlapTail`（重叠尾块） | 44 | 12% |
 | `RemainderLoop` / `GeneratePerLane` | 0（样本里 0 次回退） | — |
 
-变量分析只要 9 ms，说明"分析一次缓存给所有 bool 变体"没有价值；
+变量分析只要 9 ms，说明"缓存一份变量分析结果"没有价值；
 成本落在**向量代码生成**本身（`SimdControlFlowGenerator` + `SimdExpressionTranslator` 系列）。
 
 跨切面的公共助手也量过：`MapCSharpTypeToCpp` 在整次生成里被调用 **3792 次、合计 18 ms**，
@@ -1025,4 +1023,3 @@ bindings 用**字符串名**调 `GetNativeExportPtr`，名字写错在编译期�
 
 死代码扫描（Common 目录，方法级）：9 个方法在声明文件之外零引用，其中 7 个在同文件内有调用；
 `ReturnStatementRewriter.IsInsideLoop` 全仓只出现一次（声明本身）。
-

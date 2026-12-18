@@ -183,7 +183,7 @@ public static unsafe class ChunkLoopBindingsFixture
                     else new ChunkLoopSnapshotJob().Execute(view, default);
                 }
                 var expected = Read(world);
-                for (int path = 0; path < 4; path++)
+                for (int path = 0; path < 3; path++)
                 {
                     Fill(world);
                     if (scenario < 6)
@@ -191,21 +191,21 @@ public static unsafe class ChunkLoopBindingsFixture
                         var job = new ChunkLoopJob { Mode = scenario, Iterations = 12 };
                         if (path == 0) NativeTranspiler.Bindings.NativeExports.RunImmediate_ChunkLoopJob_F01A619737E3BC3A(ref job, query, world);
                         else if (path == 1) NativeTranspiler.Bindings.NativeExports.Schedule_ChunkLoopJob_F01A619737E3BC3A(ref job, query, default, world).Complete();
-                        else RunRaw(ref job, path, world, query, required);
+                        else RunRaw(ref job, world, query, required);
                     }
                     else if (scenario == 6)
                     {
                         var job = new ChunkLoopReturnJob();
                         if (path == 0) NativeTranspiler.Bindings.NativeExports.RunImmediate_ChunkLoopReturnJob_336C878115307878(ref job, query, world);
                         else if (path == 1) NativeTranspiler.Bindings.NativeExports.Schedule_ChunkLoopReturnJob_336C878115307878(ref job, query, default, world).Complete();
-                        else RunRaw(ref job, path, world, query, required);
+                        else RunRaw(ref job, world, query, required);
                     }
                     else
                     {
                         var job = new ChunkLoopSnapshotJob();
                         if (path == 0) NativeTranspiler.Bindings.NativeExports.RunImmediate_ChunkLoopSnapshotJob_3B702621364280FA(ref job, query, world);
                         else if (path == 1) NativeTranspiler.Bindings.NativeExports.Schedule_ChunkLoopSnapshotJob_3B702621364280FA(ref job, query, default, world).Complete();
-                        else RunRaw(ref job, path, world, query, required);
+                        else RunRaw(ref job, world, query, required);
                     }
                     var actual = Read(world);
                     for (int i = 0; i < length; i++)
@@ -218,11 +218,11 @@ public static unsafe class ChunkLoopBindingsFixture
             }
         }
         CheckScalarRangeReturn();
-        CheckBatchColumnChangeMark();
+        CheckColumnChangeMark();
         Console.WriteLine($"PASS: Chunk loop bindings: {comparisons} native/managed-source comparisons");
     }
 
-    private static void CheckBatchColumnChangeMark()
+    private static void CheckColumnChangeMark()
     {
         using var world = new World("ChunkBatchColumnChangeMark");
         var manager = world.EntityManager;
@@ -237,17 +237,6 @@ public static unsafe class ChunkLoopBindingsFixture
         manager.ClearAllChangedBitMasks();
         NativeTranspiler.Bindings.NativeExports.Schedule_ChunkPostIncrementJob_0966D74EDC69B557(ref job, query, default, world).Complete();
         CheckBatchResult(2);
-        var batchAdapter = GeneratedExports.EntityBatchAdapter<ChunkPostIncrementJob>();
-        int[] required = { ComponentTypeManager.GetComponentType(typeof(ChunkLoopValue)).Id };
-        manager.ClearAllChangedBitMasks();
-        ChunkJobScheduler.RunChunkImmediate(ref job, manager, query, batchAdapter, required, world);
-        CheckBatchResult(3);
-        manager.ClearAllChangedBitMasks();
-        var handle = ChunkJobScheduler.ScheduleChunkEntityBatchRawWithWorkerCapAndRangeSize(
-            ref job, manager, query, batchAdapter, required, 1, 1, world: world);
-        NativeJobScheduler.Complete(ref handle);
-        CheckBatchResult(4);
-
         void CheckBatchResult(int expected)
         {
             foreach (var value in Read(world))
@@ -277,7 +266,7 @@ public static unsafe class ChunkLoopBindingsFixture
             GeneratedExports.ChunkRangeAdapter<ScalarChunkReturnJob>(), required, world);
         Check(2);
         manager.ClearAllChangedBitMasks();
-        RunRaw(ref job, 2, world, query, required);
+        RunRaw(ref job, world, query, required);
         Check(3);
 
         void Check(int expected)
@@ -290,13 +279,10 @@ public static unsafe class ChunkLoopBindingsFixture
         }
     }
 
-    private static void RunRaw<T>(ref T job, int path, World world, QueryBuilder query, int[] required) where T : struct, IJobChunk
+    private static void RunRaw<T>(ref T job, World world, QueryBuilder query, int[] required) where T : struct, IJobChunk
     {
-        var handle = path == 2
-            ? ChunkJobScheduler.ScheduleChunkRawWithWorkerCap(ref job, world.EntityManager, query,
-                GeneratedExports.ChunkAdapter<T>(), required, 1, world: world)
-            : ChunkJobScheduler.ScheduleChunkRangeRaw(ref job, world.EntityManager, query,
-                GeneratedExports.ChunkRangeAdapter<T>(), required, world: world);
+        var handle = ChunkJobScheduler.ScheduleChunkRangeRaw(ref job, world.EntityManager, query,
+            GeneratedExports.ChunkRangeAdapter<T>(), required, world: world);
         NativeJobScheduler.Complete(ref handle);
     }
 

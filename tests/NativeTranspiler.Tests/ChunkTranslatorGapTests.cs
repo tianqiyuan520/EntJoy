@@ -17,8 +17,8 @@ namespace NativeTranspiler.Tests
         public ChunkTranslatorGapTests(ITestOutputHelper output) => _out = output;
 
         /// <summary>
-        /// 从产物里取某个 job 的**函数体**：必须先定位 `<name>.cpp` 文件段（同一份产物里
-        /// 头文件/适配器也含函数名，直接 IndexOf 会命中声明行，导致窗口切错而假通过/假失败）。
+        /// 从产物里取某个 job 的**函数体**：从该 job 文件段中的唯一调度入口开始截取，
+        /// 避免命中其他文件的同名声明。
         /// </summary>
         private static string CppFunctionBody(string cpp, string jobFunctionName)
         {
@@ -26,12 +26,10 @@ namespace NativeTranspiler.Tests
             string marker = "// ===== " + jobFunctionName + ".cpp =====";
             int fileStart = text.IndexOf(marker, System.StringComparison.Ordinal);
             if (fileStart < 0) return "";
-            string signature = "static void " + jobFunctionName + "_Matched(";
+            string signature = jobFunctionName + "(";
             int fn = text.IndexOf(signature, fileStart, System.StringComparison.Ordinal);
-            if (fn >= 0) fn = text.IndexOf(signature, fn + signature.Length, System.StringComparison.Ordinal);
             if (fn < 0) return "";
-            int end = text.IndexOf("\n}", fn, System.StringComparison.Ordinal);
-            return end > fn ? text.Substring(fn, end - fn) : text.Substring(fn);
+            return text.Substring(fn);
         }
 
         [Fact]

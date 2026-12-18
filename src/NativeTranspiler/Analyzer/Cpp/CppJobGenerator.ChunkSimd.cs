@@ -407,12 +407,12 @@ namespace NativeTranspiler.Analyzer
         /// 3. SimdControlFlowGenerator on 修改后的 body（无 for-loop 头）
         /// 4. 标量 remainder 循环
         /// </summary>
-        private static void GenerateChunkFunctionSIMD(
+        private static void AppendChunkBodySIMD(
             INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb,
             bool useFastMath, NativeTranspiler.SimdMathPrecision simdMathPrecision)
         {
             bool usesSendEvent = JobUsesSendEvent(jobStruct, compilation);
-            AppendChunkEntryPrologue(jobStruct, compilation, sb, usesSendEvent);
+            AppendLocalVariableDeclarations(jobStruct, sb, compilation: compilation);
 
                 var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
                 var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
@@ -431,8 +431,6 @@ namespace NativeTranspiler.Analyzer
                     //   必须用 CppChunkStatementTranslator 标量路径，它完整支持 SendEvent 拦截）
                     var translator = CreateChunkTranslator(semanticModel, jobStruct, compilation, useFastMath);
                     sb.Append(translator.Translate(methodSyntax.Body));
-                    // 闭合函数体（fallback 提前 return，需手动补结尾括号）
-                    sb.AppendLine("}");
                     return;
                 }
 
@@ -449,7 +447,6 @@ namespace NativeTranspiler.Analyzer
                 if (TryEmitFlattenedSlotLoop(sb, methodSyntax, entityLoopIv, chunkArrays,
                         useFastMath, jobStruct, compilation, semanticModel))
                 {
-                    sb.AppendLine("}");
                     return;
                 }
 
@@ -496,7 +493,6 @@ namespace NativeTranspiler.Analyzer
             // 7. Scalar remainder loop
             GenerateChunkFunctionRemainder(jobStruct, compilation, sb, useFastMath, chunkArrays, entityLoopIv);
 
-            sb.AppendLine("}");
         }
 
 

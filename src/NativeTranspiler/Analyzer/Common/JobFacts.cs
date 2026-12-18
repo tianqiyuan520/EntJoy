@@ -41,8 +41,6 @@ namespace NativeTranspiler.Analyzer.Common
         /// <summary>带 shared 组件。shared 值是 per-chunk 的，EntityBatch adapter 因此不存在。</summary>
         internal bool HasShared { get; }
 
-        internal bool UsesChunkRange => IsChunk || IsEntity || IsIspc || HasShared;
-
         /// <summary>shared 组件类型列表（<see cref="HasShared"/> 为 false 时为空集合）。</summary>
         internal List<INamedTypeSymbol> SharedTypes { get; }
 

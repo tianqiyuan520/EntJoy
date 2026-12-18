@@ -28,7 +28,7 @@ public struct RelationshipEnableDependency : IJobChunk
 
 public static class RelationshipDependencyFixture
 {
-    private static IntPtr Reader => NativeJobScheduler.GetNativeExportPtr("SharpNative_Job_NativeTranspilerFixture_RelationMaskEntityCpp_Execute_Adapter");
+    private static IntPtr Reader => NativeJobScheduler.GetNativeExportPtr("SharpNative_Job_NativeTranspilerFixture_RelationMaskEntityCpp_Execute");
     private static int[] Required => new[] { ComponentTypeManager.GetComponentType(typeof(ReadLinkOutput)).Id };
 
     public static void Run()
@@ -56,7 +56,7 @@ public static class RelationshipDependencyFixture
             {
                 var query = new QueryBuilder().WithAll<ReadLinkOutput>().WithRelationship<ReadLink>(a);
                 var job = new RelationMaskEntityCpp();
-                reader = ChunkJobScheduler.ScheduleEntityRawWithWorkerCapAndRangeSize(ref job, em, query, Reader, Required, 2, 1, parent._nativeHandle, world);
+                reader = ChunkJobScheduler.ScheduleEntityRangeRawWithWorkerCapAndRangeSize(ref job, em, query, Reader, Required, 2, 1, parent._nativeHandle, world);
                 scheduled.Set();
                 if (mutation == "retarget") em.AddRelationship<ReadLink>(source, b);
                 else if (mutation == "delete") em.DestroyEntity(a);
@@ -88,7 +88,7 @@ public static class RelationshipDependencyFixture
             {
                 var query = all.WithEnabled<MaskEnabled>().WithRelationship<ReadLink>(target);
                 var job = new RelationMaskEntityCpp();
-                reader = ChunkJobScheduler.ScheduleEntityRawWithWorkerCapAndRangeSize(ref job, em, query, Reader, Required, 2, 1, parent._nativeHandle, world);
+                reader = ChunkJobScheduler.ScheduleEntityRangeRawWithWorkerCapAndRangeSize(ref job, em, query, Reader, Required, 2, 1, parent._nativeHandle, world);
                 release.Set();
                 NativeJobScheduler.Complete(ref reader);
                 for (int i = 0; i < sources.Length; i++)
@@ -98,12 +98,12 @@ public static class RelationshipDependencyFixture
             finally { release.Set(); NativeJobScheduler.Complete(ref reader); parent.Complete(); }
         }
         Console.WriteLine("PASS: Native relationship lifecycle waits and dependency-written Enabled masks: 4 scenarios");
-        RunCompactBatch();
+        RunRangeEnabledDependency();
     }
 
-    private static void RunCompactBatch()
+    private static void RunRangeEnabledDependency()
     {
-        using var world = new World("NativeBatchEnabledDependency");
+        using var world = new World("NativeRangeEnabledDependency");
         using var release = new ManualResetEventSlim(false);
         var em = world.EntityManager;
         var sources = new Entity[65];
@@ -116,18 +116,18 @@ public static class RelationshipDependencyFixture
         var all = new QueryBuilder().WithAll<ReadLinkOutput>().WithAll<MaskEnabled>();
         var query = all.WithEnabled<MaskEnabled>();
         var job = new RelationMaskCppScalar();
-        var adapter = GeneratedExports.EntityBatchAdapter<RelationMaskCppScalar>();
+        var adapter = GeneratedExports.ChunkRangeAdapter<RelationMaskCppScalar>();
         int[] required = Required;
-        ChunkJobScheduler.RunChunkImmediate(ref job, em, query, adapter, required, world);
+        ChunkJobScheduler.RunChunkRangeImmediate(ref job, em, query, adapter, required, world);
         em.SetComponentEnabled<MaskEnabled>(sources[0], true);
         em.SetComponentEnabled<MaskEnabled>(sources[^1], true);
-        ChunkJobScheduler.RunChunkImmediate(ref job, em, query, adapter, required, world);
+        ChunkJobScheduler.RunChunkRangeImmediate(ref job, em, query, adapter, required, world);
 
         var parent = new RelationshipEnableDependency { Release = release }.Schedule(all, world);
         NativeJobHandle reader = default;
         try
         {
-            reader = ChunkJobScheduler.ScheduleChunkEntityBatchRawWithWorkerCapAndRangeSize(
+            reader = ChunkJobScheduler.ScheduleEntityRangeRawWithWorkerCapAndRangeSize(
                 ref job, em, query, adapter, required, 2, 1, parent._nativeHandle, world);
             release.Set();
             NativeJobScheduler.Complete(ref reader);
@@ -136,15 +136,15 @@ public static class RelationshipDependencyFixture
 
         var added = em.NewEntity(typeof(ReadLinkOutput), typeof(MaskEnabled));
         em.SetComponentEnabled<MaskEnabled>(added, true);
-        ChunkJobScheduler.RunChunkImmediate(ref job, em, query, adapter, required, world);
+        ChunkJobScheduler.RunChunkRangeImmediate(ref job, em, query, adapter, required, world);
         for (int i = 0; i < sources.Length; i++)
         {
             int expected = (i % 2 == 0 ? 2 : 0) + (i == 0 || i == sources.Length - 1 ? 1 : 0);
             if (em.GetComponentReadOnly<ReadLinkOutput>(sources[i]).Value != expected)
-                throw new Exception($"Compact batch read stale Enabled bits at entity {i}.");
+                throw new Exception($"Chunk range read stale Enabled bits at entity {i}.");
         }
         if (em.GetComponentReadOnly<ReadLinkOutput>(added).Value != 1)
-            throw new Exception("Compact batch did not include the new entity after a structural change.");
-        Console.WriteLine("PASS: Compact batches read current Enabled bits and refresh after structural changes");
+            throw new Exception("Chunk range did not include the new entity after a structural change.");
+        Console.WriteLine("PASS: Chunk ranges read current Enabled bits and refresh after structural changes");
     }
 }

@@ -154,7 +154,7 @@ namespace NativeTranspiler.Analyzer.Common
             private readonly HashSet<string> _refParamNames;
 
             public HelperIspcTranslator(SemanticModel semanticModel, IMethodSymbol method)
-                : base(semanticModel, method, null, false, false)
+                : base(semanticModel, method)
             {
                 _refParamNames = new HashSet<string>(method.Parameters
                     .Where(p => p.RefKind == RefKind.Ref || p.RefKind == RefKind.Out)

@@ -114,7 +114,7 @@ src/NativeDll/
 
 - 隐式批 `ImplicitBatch` 已删除：收集层、`SetImplicitBatchEnabled`/`EndFrame`、`Complete`/`IsCompleted` 两处 flush、原生 `JobSystem_SetImplicitBatchEnabled` 与 `JobSystem_FlushPendingSubmits` 的绑定与**导出本身**一并移除（DLL 里已无这两个符号）；原生调度器内部的 pending 收集机制（`g_implicitBatchEnabled`、`g_pendingBatches`、`SubmitOrPending`、`FlushPendingSubmits` 及 7 处调用点）与 `ImplicitBatchTests`、两个 bug 阶段一并删除，`SubmitOrPending` 的 3 个调用点改回直接 `SubmitBatch`。`BatchScope` 保留（显式成批，仍有用例）。
 - 两套 `Initialize` 收敛：唯一序列在 `NativeJobScheduler.Initialize`，失败策略由 `SchedulerInitPolicy` 参数决定——`AllowFallback`（`JobScheduler.Initialize` 用，静默回退托管）与 `RequireNativeIfPresent`（原生入口默认，文件在就必须装载成功）。`JobScheduler` 里重复的 30 行序列已删。
-- `BoolVariants` 不再按组合发 2^n 份函数体：每个 job 发一份 `template<bool __b_<Field>...>` 实现体 + 每个变体一个实例化包装，变体名与 adapter 运行时分发不变（`ClosestPoint.cpp` 1287 → 669 行）。
+- bool 字段按普通字段读取，不再按取值组合生成模板或入口；所有 Job 的主入口统一为 `_Execute`。
 - 命中原型列表只剩一份真相：调度路径复用 `EntityQuery` 的缓存（按 `ArchetypeSetVersion` 刷新），旧的第二套字典与 256 条清空策略已删。
 - chunk 扫描收敛一份：`ChunkJobCollector.CollectMatchingChunks` + 线程本地复用缓冲，调度路径不再每次提交分配 `List<Chunk>(128)`。
 - 原生直调快路径已删除：提交统一经 `AllocContextFor`，同会话交替配对 `GridSearch-BuildWall-Cold` p50 中位 1.062 → 1.042 ms，无回退。
@@ -126,4 +126,3 @@ src/NativeDll/
 - lambda 参数与 `Execute` 参数同名被误替换：内联重写改为按作用域处理遮蔽。
 - 删除 `ImplicitBatch` 后，下游战场工程 `ComputeShaderBattleSimulation` 的 NP-4g 探针仍在调 `NativeJobScheduler.SetImplicitBatchEnabled` / `EndFrame` / `ImplicitBatch.SetEnabled`，编译失败；该臂已从探针移除，保留 ①逐 job、②Schedule×N+Complete×N、④显式批。
 - `tools/EcsComparison` 的 5 处导出名仍是旧约定 `Get_SharpNative_Job__global_namespace__*`，而生成器现发 `Get_SharpNative_Job_g_*`：基准整批返回 `NA` 而不报错，已改齐。
-

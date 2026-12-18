@@ -19,7 +19,7 @@ public unsafe struct TranslationJob : " + kind + @" {
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
         return File.ReadAllText(Path.Combine(result.OutputDir,
-            "SharpNative_Job_g_TranslationJob_Execute_Batch.ispc"));
+            "SharpNative_Job_g_TranslationJob_Execute.ispc"));
     }
 
     [Theory]
@@ -261,7 +261,7 @@ public struct OffsetChunkJob : IJobChunk {
         Assert.DoesNotContain("foreach", source);
         var cmake = File.ReadAllText(Path.Combine(result.OutputDir, "CMakeLists.txt"));
         Assert.Contains(cmake.Split('\n'), line => line.Contains("DEPENDS")
-            && line.Contains("HelperJob_Execute_Batch.ispc") && line.Contains("HelperJob_Fold_helper.ispc")
+            && line.Contains("HelperJob_Execute.ispc") && line.Contains("HelperJob_Fold_helper.ispc")
             && line.Contains("EntJoyCommon.ispc"));
     }
 }

@@ -160,6 +160,8 @@ namespace EntJoy.JobSystem
                 Console.Error.WriteLine("[NativeJobScheduler] ClaimPolicy API: NOT present in this NativeDll (claim parameters ignored)");
             _jobSystem_ScheduleFor = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, IntPtr, IntPtr>)
                 NativeLibrary.GetExport(dllHandle, "JobSystem_ScheduleFor");
+            _jobSystem_ScheduleForBatch = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, IntPtr, IntPtr>)
+                NativeLibrary.GetExport(dllHandle, "JobSystem_ScheduleForBatch");
             _jobSystem_Complete = (delegate* unmanaged[Cdecl]<IntPtr, void>)
                 NativeLibrary.GetExport(dllHandle, "JobSystem_Complete");
             _jobSystem_CompleteChecked = NativeLibrary.TryGetExport(dllHandle, "JobSystem_CompleteChecked", out var completeChecked)
@@ -172,6 +174,8 @@ namespace EntJoy.JobSystem
                 ? (delegate* unmanaged[Cdecl]<IntPtr, int>)hasCompletedError : null;
             _jobSystem_RunBatchChecked = NativeLibrary.TryGetExport(dllHandle, "JobSystem_RunBatchChecked", out var runBatchChecked)
                 ? (delegate* unmanaged[Cdecl]<IntPtr, void*, int, int, byte*>)runBatchChecked : null;
+            _jobSystem_RunSingleChecked = NativeLibrary.TryGetExport(dllHandle, "JobSystem_RunSingleChecked", out var runSingleChecked)
+                ? (delegate* unmanaged[Cdecl]<IntPtr, void*, byte*>)runSingleChecked : null;
             if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_ScheduleBatch", out IntPtr scheduleBatchPtr))
                 _jobSystem_ScheduleBatch = (delegate* unmanaged[Cdecl]<NativeJobBatchDesc*, int, IntPtr*, int>)scheduleBatchPtr;
             if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_ScheduleBatchSingle", out IntPtr singlePtr))

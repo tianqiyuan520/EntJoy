@@ -42,11 +42,8 @@ namespace NativeTranspiler.Analyzer
             if (facts.IsChunk)
             {
                 var sharedTypes = facts.SharedTypes;
-                // 两种 chunk 形态都要这两个指针，差别只在是否额外声明 EntityBatch。
-                EmitRefreshablePtrField(sb, $"{BindingsNames.ChunkFuncPtr(jobStruct)}", CppJobGenerator.GetAdapterFunctionName(jobStruct), exports);
-                EmitRefreshablePtrField(sb, $"{BindingsNames.ChunkRangeFuncPtr(jobStruct)}", CppJobGenerator.GetRangeAdapterFunctionName(jobStruct), exports);
-                if (!facts.UsesChunkRange)
-                    EmitRefreshablePtrField(sb, BindingsNames.ChunkEntityBatchFuncPtr(jobStruct), CppJobGenerator.GetEntityBatchAdapterFunctionName(jobStruct), exports);
+                // chunk 形态只有一个调度入口：范围 adapter。
+                    EmitRefreshablePtrField(sb, $"{BindingsNames.ChunkRangeFuncPtr(jobStruct)}", CppJobGenerator.GetCppJobFunctionName(jobStruct), exports);
                 var requiredTypes = CppJobGenerator.CollectChunkNativeArrayTypes(jobStruct, compilation);
                 string requiredIds = BuildRequiredComponentTypeIdsInitializer(requiredTypes);
                 AppendAt(sb, 2, $"private static readonly int[] {BindingsNames.RequiredComponentTypeIds(jobStruct)} = {requiredIds};");
@@ -67,11 +64,8 @@ namespace NativeTranspiler.Analyzer
                 }
                 else
                 {
-                    // 非 MT 走原生入口直调。没有 bool 条件字段时原生不发转发壳，直接绑批量入口。
-                    bool hasBoolVariants = CppJobGenerator.GetBoolConditionalFields(jobStruct, compilation).Count > 0;
-                    string entryPoint = hasBoolVariants
-                        ? CppJobGenerator.GetAdapterFunctionName(jobStruct)
-                        : CppJobGenerator.GetCppJobFunctionName(jobStruct, isBatch: true);
+                    // 所有范围作业只有一个批量入口；bool 字段的分发在这个入口内部完成。
+                    string entryPoint = CppJobGenerator.GetCppJobFunctionName(jobStruct);
                     EmitRefreshablePtrField(sb, $"{BindingsNames.BatchFuncPtr(jobStruct)}", entryPoint, exports);
                 }
             }
@@ -79,7 +73,7 @@ namespace NativeTranspiler.Analyzer
             {
                 // 单任务 job 走原生 adapter 直调 ⇒ 不需要托管
                 // `JobFuncDelegate` 字段（顺带消掉 CS0169）。只保留指针（可按代次刷新的属性）。
-                EmitRefreshablePtrField(sb, $"{BindingsNames.JobFuncPtr(jobStruct)}", CppJobGenerator.GetAdapterFunctionName(jobStruct), exports);
+                EmitRefreshablePtrField(sb, $"{BindingsNames.JobFuncPtr(jobStruct)}", CppJobGenerator.GetCppJobFunctionName(jobStruct), exports);
             }
             // per-job 的 cleanup 字段不发射：统一使用框架池化上下文的 cleanup。
             sb.AppendLine();
@@ -106,21 +100,8 @@ namespace NativeTranspiler.Analyzer
 
             int lenBefore = sb.Length;
 
-            var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
-            var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
-            bool hasMultiVersion = false;
-            List<IFieldSymbol> boolFields = new List<IFieldSymbol>();
-
             var attrSymbol = compilation.GetTypeByMetadataName("NativeTranspiler.NativeTranspileAttribute");
             bool useMT = AttributeHelper.UsesIspcTasks(jobStruct, attrSymbol, compilation);
-
-            if (methodSyntax != null)
-            {
-                var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
-                var conditionalFields = NativeTranspileValidator.GetBoolVariantFields(jobStruct, semanticModel);
-                boolFields = conditionalFields.Where(f => f.Type.SpecialType == SpecialType.System_Boolean).ToList();
-                hasMultiVersion = boolFields.Count > 0;
-            }
 
             if (isChunk)
             {
@@ -135,42 +116,7 @@ namespace NativeTranspiler.Analyzer
 
                 AppendAt(sb, 3, $"{BindingsNames.BatchFuncDelegate(jobStruct)} = (IntPtr context, int startIndex, int count) =>");
                 AppendAt(sb, 3, "{");
-                if (hasMultiVersion)
-                {
-                    var offsets = JobFacts.FieldOffsets(jobStruct).ToDictionary(field => field.Field.Name, field => field.Offset);
-                    foreach (var field in boolFields)
-                        AppendAt(sb, 4, $"bool __{field.Name} = *((byte*)context + {offsets[field.Name]}) != 0;");
-                    // 生成所有 2^n 个 bool 组合的 if-else 链，与 C++ 端命名一致。
-                    int totalVariants = 1 << boolFields.Count;
-
-                    foreach (var (mask, values) in BoolVariants.Enumerate(boolFields.Count))
-                    {
-
-                        string suffix = BoolVariants.Suffix(values);
-
-                        bool isLast = (mask == totalVariants - 1);
-                        if (mask == 0)
-                        {
-                            string condition = string.Join(" && ", boolFields.Select((f, i) => values[i] ? $"__{f.Name}" : $"!__{f.Name}"));
-                            AppendAt(sb, 4, $"if ({condition})");
-                        }
-                        else if (!isLast)
-                        {
-                            string condition = string.Join(" && ", boolFields.Select((f, i) => values[i] ? $"__{f.Name}" : $"!__{f.Name}"));
-                            AppendAt(sb, 4, $"else if ({condition})");
-                        }
-                        else
-                        {
-                            AppendAt(sb, 4, "else");
-                        }
-
-                        AppendAt(sb, 5, $"{BindingsNames.BatchExecuteMethod(jobStruct, suffix + mtSuffix)}(context, startIndex, count);");
-                    }
-                }
-                else
-                {
-                    AppendAt(sb, 4, $"{BindingsNames.BatchExecuteMethod(jobStruct, mtSuffix)}(context, startIndex, count);");
-                }
+                AppendAt(sb, 4, $"{BindingsNames.ExecuteMethod(jobStruct, mtSuffix)}(context, startIndex, count);");
                 AppendAt(sb, 3, "};");
                 AppendAt(sb, 3, $"{BindingsNames.ScheduledBatchFuncDelegate(jobStruct)} = (context, startIndex, count) =>");
                 AppendAt(sb, 3, "{");
@@ -179,8 +125,7 @@ namespace NativeTranspiler.Analyzer
                 AppendAt(sb, 3, "};");
                 AppendAt(sb, 3, $"{BindingsNames.BatchFuncPtr(jobStruct)} = Marshal.GetFunctionPointerForDelegate({BindingsNames.ScheduledBatchFuncDelegate(jobStruct)});");
                 }
-                // 非 MT：`s_X_BatchFuncPtr` 是可刷新属性，指针按代次从原生 getter
-                // `X_Execute_Adapter` 取 ⇒ 这里什么都不发。
+                // 非 MT：`s_X_BatchFuncPtr` 是可刷新属性，指针按代次从导出 `X_Execute` 取。
             }
             // chunk 系与单任务 IJob 同理：它们的 `s_X_*FuncPtr` 也是可刷新属性 ⇒ 本函数
             // 对这两种形态不发射任何东西（指针在首次读取时取，取的是"当前句柄"的导出）。

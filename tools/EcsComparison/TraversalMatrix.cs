@@ -156,7 +156,7 @@ public static class TraversalMatrix
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
         Console.WriteLine($"MATRIX_ENV framework=dotnet runtime={RuntimeInformation.FrameworkDescription.Replace(' ', '_')} os={RuntimeInformation.OSDescription.Replace(' ', '_')} arch_package=1.2.8.1-alpha chunk_override={Archetype.ChunkCapacityOverride} tiered_compilation={Environment.GetEnvironmentVariable("DOTNET_TieredCompilation") ?? "default"} gc_before_measure=full managed_vector_width={System.Numerics.Vector<int>.Count}");
         foreach (string name in new[] { nameof(EntChunkTwoCpp), nameof(EntChunkThreeCpp) })
-            if (NativeJobScheduler.GetNativeExportPtr($"SharpNative_Job_g_{name}_Execute_Adapter") == IntPtr.Zero)
+        if (NativeJobScheduler.GetNativeExportPtr($"SharpNative_Job_g_{name}_Execute") == IntPtr.Zero)
                 throw new InvalidOperationException("Native chunk job export missing: " + name);
 
         int rounds = verifyOnly ? 1 : TraversalProtocol.Rounds;

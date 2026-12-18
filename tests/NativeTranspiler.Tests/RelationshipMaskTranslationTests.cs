@@ -89,15 +89,16 @@ public struct SelectedEntity : IJobEntity { public void Execute(ref Value value)
             Assert.DoesNotContain(emitted.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
             var source = File.ReadAllText(Assert.Single(Directory.GetFiles(
                 emitted.OutputDir, "*SelectedEntity*_Execute.cpp", SearchOption.AllDirectories)));
-            int adapterStart = source.LastIndexOf("_RangeAdapter(", System.StringComparison.Ordinal);
+            int adapterStart = source.LastIndexOf("_Execute(", System.StringComparison.Ordinal);
             Assert.True(adapterStart > 0, "RangeAdapter 未生成");
             var adapters = source.Substring(adapterStart);
             const string mask = "EntityMatchMask __queryMask";
             Assert.Equal(1, adapters.Split(new[] { mask }, System.StringSplitOptions.None).Length - 1);
             int guard = adapters.IndexOf("if (!__queryMask.HasMatches()) continue;", System.StringComparison.Ordinal);
             int mark = adapters.IndexOf("changedColumnMask", System.StringComparison.Ordinal);
-            int call = adapters.IndexOf("_Execute_Matched(__queryMask, &__chunkDataLite)", System.StringComparison.Ordinal);
-            Assert.True(guard >= 0 && guard < mark && mark < call);
+            int lite = adapters.IndexOf("ChunkData __chunkDataLite", System.StringComparison.Ordinal);
+            int body = adapters.IndexOf("for (int __entity_index", System.StringComparison.Ordinal);
+            Assert.True(guard >= 0 && guard < mark && mark < lite && lite < body);
         }
     }
 }

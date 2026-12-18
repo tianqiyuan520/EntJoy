@@ -89,6 +89,7 @@ JOB_API uint64_t JobSystem_GetEcsLayout(int index);
 
     JOB_API void* JobSystem_Schedule(JobFunc func, void* context, ContextCleanupFunc cleanup, void* dependency);
     JOB_API void* JobSystem_ScheduleFor(IndexJobFunc func, void* context, ContextCleanupFunc cleanup, int length, void* dependency);
+    JOB_API void* JobSystem_ScheduleForBatch(BatchJobFunc func, void* context, ContextCleanupFunc cleanup, int length, void* dependency);
     JOB_API void* JobSystem_ScheduleParallelForBatch(BatchJobFunc func, void* context, ContextCleanupFunc cleanup, int length, int batchSize, void* dependency);
     // 同 `JobSystem_ScheduleParallelForBatch`，但带调用点声明的认领几何
     //   （claimGeom：0=Auto 1=Spread 2=Adjacent，与 C# `ClaimPolicy` 同值）。旧导出保留 ⇒ 老绑定不受影响；
@@ -133,6 +134,7 @@ JOB_API int JobSystem_TakeLastError(char* buffer, int capacity);
     JOB_API const char* JobSystem_TakeCompletedError(void* handle);
     JOB_API int JobSystem_HasCompletedError(void* handle);
     JOB_API const char* JobSystem_RunBatchChecked(BatchJobFunc func, void* context, int start, int count);
+    JOB_API const char* JobSystem_RunSingleChecked(JobFunc func, void* context);
 
     // ── 提交窗口延迟唤醒（deferNotify）：批提交期 Bump 打开 defer（SubmitBatch 跳过逐批
     //    notify），Flush 关闭并统一唤醒一次。支持嵌套（深度计数）；Flush 在归零时广播。 ──

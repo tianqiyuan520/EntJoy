@@ -484,9 +484,11 @@ namespace EntJoy.JobSystem
         // 可选导出（老 DLL 没有 ⇒ null ⇒ 退回上面那个，claim 被忽略）。
         private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, int, int, IntPtr, IntPtr> _jobSystem_ScheduleParallelForBatchEx;
         private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, IntPtr, IntPtr> _jobSystem_ScheduleFor;
+        private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, IntPtr, IntPtr> _jobSystem_ScheduleForBatch;
         private static delegate* unmanaged[Cdecl]<IntPtr, void> _jobSystem_Complete;
         private static delegate* unmanaged[Cdecl]<IntPtr, byte*> _jobSystem_CompleteChecked;
         private static delegate* unmanaged[Cdecl]<IntPtr, void*, int, int, byte*> _jobSystem_RunBatchChecked;
+        private static delegate* unmanaged[Cdecl]<IntPtr, void*, byte*> _jobSystem_RunSingleChecked;
         private static delegate* unmanaged[Cdecl]<IntPtr, int*, byte*> _jobSystem_CompleteWithPendingErrors;
         private static delegate* unmanaged[Cdecl]<IntPtr, byte*> _jobSystem_TakeCompletedError;
         private static delegate* unmanaged[Cdecl]<IntPtr, int> _jobSystem_HasCompletedError;
@@ -1136,6 +1138,18 @@ namespace EntJoy.JobSystem
             {
                 using var dependencyLease = RetainedNativeDependency.RequireForSchedule(dependsOn);
                 handle = JobSystem_ScheduleFor(funcPtr, contextPtr, cleanupPtr, length, dependencyLease.Handle);
+            }
+            catch { CleanupUnsubmittedContext(contextPtr, cleanupPtr); throw; }
+            return NativeHandleStorage.Create(RequireScheduledHandle(handle));
+        }
+
+        internal static NativeJobHandle ScheduleForBatchRaw(IntPtr funcPtr, IntPtr contextPtr, IntPtr cleanupPtr, int length, NativeJobHandle? dependsOn = null)
+        {
+            IntPtr handle;
+            try
+            {
+                using var dependencyLease = RetainedNativeDependency.RequireForSchedule(dependsOn);
+                handle = JobSystem_ScheduleForBatch(funcPtr, contextPtr, cleanupPtr, length, dependencyLease.Handle);
             }
             catch { CleanupUnsubmittedContext(contextPtr, cleanupPtr); throw; }
             return NativeHandleStorage.Create(RequireScheduledHandle(handle));

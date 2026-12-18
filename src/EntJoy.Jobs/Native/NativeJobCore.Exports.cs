@@ -142,6 +142,13 @@ namespace EntJoy.JobSystem
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static IntPtr JobSystem_ScheduleForBatch(IntPtr funcPtr, IntPtr context, IntPtr cleanupPtr, int length, IntPtr dependency)
+        {
+            EnsureNativeLoaded();
+            return _jobSystem_ScheduleForBatch(funcPtr, context, cleanupPtr, length, dependency);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static Exception JobSystem_Complete(IntPtr handle, out bool pendingErrors)
         {
             EnsureNativeLoaded();
@@ -178,6 +185,17 @@ namespace EntJoy.JobSystem
                 return;
             }
             Exception error = ReadExecutionError(_jobSystem_RunBatchChecked(function, context, start, count));
+            if (error != null) throw error;
+        }
+
+        internal static void RunNativeSingleChecked(IntPtr function, void* context)
+        {
+            if (_jobSystem_RunSingleChecked == null)
+            {
+                ((delegate* unmanaged[Cdecl]<void*, void>)function)(context);
+                return;
+            }
+            Exception error = ReadExecutionError(_jobSystem_RunSingleChecked(function, context));
             if (error != null) throw error;
         }
 

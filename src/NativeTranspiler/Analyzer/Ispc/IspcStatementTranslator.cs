@@ -15,7 +15,6 @@ namespace NativeTranspiler.Analyzer
         // 整数回绕由 ISPC 的 --wrap-signed-int 保证，表达式使用 ISPC 原生形式。
         protected override bool EnableWrapSafeIntArithmetic => false;
 
-        private readonly Dictionary<string, string> _constBoolFields = new();
         protected bool _useUniformVars;
         private readonly List<string> _argumentDeclarations = new();
         private int _argumentSlot;
@@ -89,56 +88,18 @@ namespace NativeTranspiler.Analyzer
                     _semanticModel.GetSymbolInfo(identifier).Symbol, _batchIndexParam);
 
         public IspcStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
-            string? constBoolFieldName, bool constBoolValue, bool useUniformVars = false)
+            bool useUniformVars = false)
             : base(semanticModel, jobStruct)
         {
-            if (constBoolFieldName != null)
-                _constBoolFields[constBoolFieldName] = constBoolValue ? "true" : "false";
             _useUniformVars = useUniformVars;
         }
 
         public IspcStatementTranslator(SemanticModel semanticModel, IMethodSymbol method,
-            string? constBoolFieldName, bool constBoolValue, bool useUniformVars = false)
+            bool useUniformVars = false)
             : base(semanticModel, method)
         {
-            if (constBoolFieldName != null)
-                _constBoolFields[constBoolFieldName] = constBoolValue ? "true" : "false";
             _useUniformVars = useUniformVars;
         }
-
-        /// <summary>
-        /// 支持多个 bool 条件字段的构造函数
-        /// </summary>
-        public IspcStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
-            BoolVariant? constBool, bool useUniformVars = false)
-            : base(semanticModel, jobStruct)
-        {
-            constBool?.BindText(_constBoolFields);
-            _useUniformVars = useUniformVars;
-        }
-
-        public IspcStatementTranslator(SemanticModel semanticModel, IMethodSymbol method,
-            BoolVariant? constBool, bool useUniformVars = false)
-            : base(semanticModel, method)
-        {
-            constBool?.BindText(_constBoolFields);
-            _useUniformVars = useUniformVars;
-        }
-
-        // 共享体专用：bool 字段绑定成形参名（`__b_<Field>`）而非字面量。私有 + 工厂，避免与 `(string?, bool, bool)` 那条重载在派生类里产生二义。
-        private IspcStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
-            BoolVariant? constBool, bool useUniformVars, bool templateNames)
-            : base(semanticModel, jobStruct)
-        {
-            if (templateNames) constBool?.BindTemplateNames(_constBoolFields);
-            else constBool?.BindText(_constBoolFields);
-            _useUniformVars = useUniformVars;
-        }
-
-        /// <summary>共享 `static inline` 体：bool 字段渲染成形参名。</summary>
-        internal static IspcStatementTranslator ForSharedBody(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
-            BoolVariant fieldList, bool useUniformVars = false)
-            => new IspcStatementTranslator(semanticModel, jobStruct, fieldList, useUniformVars, templateNames: true);
 
 
         /// <summary>将表达式翻译为 ISPC 文本并返回，不影响 _builder 的当前状态。</summary>

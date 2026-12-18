@@ -56,9 +56,7 @@ namespace NativeTranspiler.Analyzer
             AppendAt(sb, 3, $"if (!{nativeAvailable}) return {fallback};");
             if (!facts.IsIspc) AppendAt(sb, 3, "using var __exports = NativeJobScheduler.EnterNativeExports();");
             AppendAt(sb, 3, "ApplyRegistrations();");
-            string function = facts.IsFor
-                ? BindingsNames.IndexAdapterGetter(jobStruct) + "()"
-                : hasRange ? BindingsNames.BatchFuncPtr(jobStruct) : BindingsNames.JobFuncPtr(jobStruct);
+            string function = hasRange ? BindingsNames.BatchFuncPtr(jobStruct) : BindingsNames.JobFuncPtr(jobStruct);
             AppendAt(sb, 3, $"IntPtr execute = {function};");
             bool copiedContext = false;
             var (_, explicitOk, totalSize) = ComputeJobFieldMarshal(jobStruct);
@@ -98,16 +96,8 @@ namespace NativeTranspiler.Analyzer
 
             if (facts.IsFor)
             {
-                if (copiedContext)
-                {
-                    AppendAt(sb, 3, "NativeJobHandle nativeHandle = NativeJobScheduler.ScheduleForCopiedRaw(");
-                    AppendAt(sb, 4, $"execute, nativePtr, size, arrayLength, dependsOn._nativeHandle);");
-                }
-                else
-                {
-                    AppendAt(sb, 3, "NativeJobHandle nativeHandle = NativeJobScheduler.ScheduleForRaw(");
-                    AppendAt(sb, 4, $"execute, nativePtr, NativeJobScheduler.PooledJobContextCleanupPtr, arrayLength, dependsOn._nativeHandle);");
-                }
+                AppendAt(sb, 3, "NativeJobHandle nativeHandle = NativeJobScheduler.ScheduleForBatchRaw(");
+                AppendAt(sb, 4, $"execute, nativePtr, NativeJobScheduler.PooledJobContextCleanupPtr, arrayLength, dependsOn._nativeHandle);");
             }
             else if (hasRange)
             {
@@ -256,7 +246,7 @@ namespace NativeTranspiler.Analyzer
                 // ImmediateNative：主线程同步执行，零 worker 唤醒、无 handle 往返
             AppendAt(sb, 2, $"NativeTranspiler.Bindings.NativeExports.RunImmediate_{BindingsNames.Token(jobStruct)}(ref job, query);");
             }
-            else if (isParallelFor || isFor)
+            else
             {
                 // 与派发同一条缓存指针：`Run` 不再每次做一次字符串查找，
                 // 换 DLL 后的代次刷新也与调度路径一致（同一份 `__NativeExportSlot`）。
@@ -267,8 +257,10 @@ namespace NativeTranspiler.Analyzer
                 var (_, explicitOk, size) = ComputeJobFieldMarshal(jobStruct);
                 const string exports = "NativeTranspiler.Bindings.NativeExports";
                 string call = facts.UsesIspcMT
-                ? $"{exports}.{BindingsNames.BatchFuncDelegate(jobStruct)}((IntPtr)jobPtr, 0, arrayLength);"
-                    : $"NativeJobScheduler.RunNativeBatch({exports}.{BindingsNames.BatchFuncPtr(jobStruct)}, jobPtr, arrayLength);";
+                    ? $"{exports}.{BindingsNames.BatchFuncDelegate(jobStruct)}((IntPtr)jobPtr, 0, arrayLength);"
+                    : isParallelFor || isFor
+                        ? $"NativeJobScheduler.RunNativeBatch({exports}.{BindingsNames.BatchFuncPtr(jobStruct)}, jobPtr, arrayLength);"
+                        : $"NativeJobScheduler.RunNativeSingleChecked({exports}.{BindingsNames.JobFuncPtr(jobStruct)}, jobPtr);";
                 if (explicitOk && size <= MaxCopiedContextStackBytes)
                 {
             AppendAt(sb, 3, $"const int size = {exports}.{BindingsNames.ContextSize(jobStruct)};");
@@ -292,17 +284,6 @@ namespace NativeTranspiler.Analyzer
                     AppendAt(sb, 3, call);
                 }
                 AppendAt(sb, 2, "}");
-            }
-            else
-            {
-                AppendAt(sb, 2, $"unsafe");
-                AppendAt(sb, 2, $"{{");
-                AppendAt(sb, 3, $"{jobTypeName}* jobPtr = &job;");
-                AppendAt(sb, 3, $"{{");
-                var args = BuildJobExecuteArgsForFixed(jobStruct);
-            AppendAt(sb, 4, $"NativeTranspiler.Bindings.NativeExports.{BindingsNames.ExecuteMethod(jobStruct)}({string.Join(", ", args)});");
-                AppendAt(sb, 3, $"}}");
-                AppendAt(sb, 2, $"}}");
             }
             AppendAt(sb, 1, "}");
             sb.AppendLine();
@@ -358,8 +339,7 @@ namespace NativeTranspiler.Analyzer
             string extensions = jobStruct.ContainingNamespace.IsGlobalNamespace
                 ? "global::JobExtensions"
                 : $"global::{jobStruct.ContainingNamespace.ToDisplayString()}.JobExtensions";
-            bool usesChunkRange = facts.UsesChunkRange;
-            string function = usesChunkRange ? BindingsNames.ChunkRangeFuncPtr(jobStruct) : BindingsNames.ChunkEntityBatchFuncPtr(jobStruct);
+            string function = BindingsNames.ChunkRangeFuncPtr(jobStruct);
             string requiredTypes = BindingsNames.RequiredComponentTypeIds(jobStruct);
 
             AppendAt(sb, 2, $"private static JobHandle {dispatch}({queryParameters}, int workerCap, int rangeSize, JobHandle dependsOn, World world)");
@@ -377,9 +357,7 @@ namespace NativeTranspiler.Analyzer
                 AppendAt(sb, 3, $"if (!{nativeScheduleAvailable}) return {scheduleFallback};");
                 if (!facts.IsIspc) AppendAt(sb, 3, "using var __exports = NativeJobScheduler.EnterNativeExports();");
                 AppendAt(sb, 3, "ApplyRegistrations();");
-                string schedule = usesChunkRange ? "ScheduleEntityRangeRawWithWorkerCapAndRangeSize"
-                    : "ScheduleChunkEntityBatchRawWithWorkerCapAndRangeSize";
-                AppendAt(sb, 3, $"return new JobHandle(ChunkJobScheduler.{schedule}(");
+                AppendAt(sb, 3, "return new JobHandle(ChunkJobScheduler.ScheduleEntityRangeRawWithWorkerCapAndRangeSize(");
                 AppendAt(sb, 4, $"ref job, world.EntityManager, query, {function}, {requiredTypes}, workerCap, rangeSize, dependsOn._nativeHandle, world));");
             }
             AppendAt(sb, 2, "}");
@@ -403,8 +381,7 @@ namespace NativeTranspiler.Analyzer
             AppendAt(sb, 3, "}");
             if (!facts.IsIspc) AppendAt(sb, 3, "using var __exports = NativeJobScheduler.EnterNativeExports();");
             AppendAt(sb, 3, "ApplyRegistrations();");
-            string run = usesChunkRange ? "RunChunkRangeImmediate" : "RunChunkImmediate";
-            AppendAt(sb, 3, $"ChunkJobScheduler.{run}(ref job, world.EntityManager, query, {function}, {requiredTypes}, world);");
+            AppendAt(sb, 3, $"ChunkJobScheduler.RunChunkRangeImmediate(ref job, world.EntityManager, query, {function}, {requiredTypes}, world);");
             AppendAt(sb, 2, "}");
             sb.AppendLine();
         }

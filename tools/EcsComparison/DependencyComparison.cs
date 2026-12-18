@@ -21,7 +21,7 @@ public static class DependencyComparison
     public static void Run()
     {
         const int count = 100_000;
-        if (NativeJobScheduler.GetNativeExportPtr("SharpNative_Job_g_EntDependencyCpp_Execute_Adapter") == IntPtr.Zero)
+        if (NativeJobScheduler.GetNativeExportPtr("SharpNative_Job_g_EntDependencyCpp_Execute") == IntPtr.Zero)
             throw new InvalidOperationException("Native dependency job export missing");
         using var world = new EntJoy.ECS.World("dependency-comparison");
         for (int i = 0; i < count; i++)

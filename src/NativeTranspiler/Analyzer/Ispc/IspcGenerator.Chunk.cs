@@ -87,8 +87,8 @@ namespace NativeTranspiler.Analyzer.Common
             var ispcBase = GetIspcBaseName(jobStruct);
             string ispcImplName = ispcBase + "_impl";
             string ispcHeaderBase = ispcBase;
-            var adapterFuncName = CppJobGenerator.GetAdapterFunctionName(jobStruct);
-            var rangeAdapterFuncName = CppJobGenerator.GetRangeAdapterFunctionName(jobStruct);
+            string chunkFuncName = ispcBase + "_Chunk";
+            var executeFuncName = CppJobGenerator.GetCppJobFunctionName(jobStruct);
             // IJobEntity + ISPC: 用 Execute 参数的组件类型构建 component array 列表
             // IJobChunk: 用 ChunkNativeArray locals
             List<(INamedTypeSymbol type, string name)> chunkArrays;
@@ -127,7 +127,7 @@ namespace NativeTranspiler.Analyzer.Common
             sb.AppendLine("#include \"NativeGeneratedSupport.h\"");
             sb.AppendLine();
             sb.AppendLine();
-            sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {adapterFuncName}(void* context, const ChunkJobData* __chunkData)");
+            sb.AppendLine($"static void CALLINGCONVENTION {chunkFuncName}(void* context, const ChunkJobData* __chunkData)");
             sb.AppendLine("{");
             AppendAt(sb, 1, "EntityMatchMask __queryMask(__chunkData->filter, __chunkData->entityCount);");
             AppendAt(sb, 1, "if (!__queryMask.HasMatches()) return;");
@@ -235,12 +235,12 @@ namespace NativeTranspiler.Analyzer.Common
 
             sb.AppendLine("}");
             sb.AppendLine();
-            sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {rangeAdapterFuncName}(void* context, const ChunkJobData* __chunks, int __startIndex, int __count)");
+            sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {executeFuncName}(void* context, const ChunkJobData* __chunks, int __startIndex, int __count)");
             sb.AppendLine("{");
             AppendAt(sb, 1, "const int __endIndex = __startIndex + __count;");
             AppendAt(sb, 1, "for (int __chunkIndex = __startIndex; __chunkIndex < __endIndex; ++__chunkIndex)");
             AppendAt(sb, 1, "{");
-            AppendAt(sb, 2, $"{adapterFuncName}(context, &__chunks[__chunkIndex]);");
+            AppendAt(sb, 2, $"{chunkFuncName}(context, &__chunks[__chunkIndex]);");
             AppendAt(sb, 1, "}");
             sb.AppendLine("}");
             sb.AppendLine();
@@ -311,7 +311,7 @@ namespace NativeTranspiler.Analyzer.Common
                 var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
                 bool scalar = HasMutableValueFields(jobStruct, semanticModel, methodSyntax);
                 if (scalar) sb.AppendLine($"{Indent}if (programIndex != 0) return;");
-                var entityTranslator = new IspcStatementTranslator(semanticModel, jobStruct, null, false, useUniformVars: scalar);
+            var entityTranslator = new IspcStatementTranslator(semanticModel, jobStruct, useUniformVars: scalar);
                 foreach (var parameter in executeMethod.Parameters)
                     if (!NativeTranspiler.IsEntityType(parameter.Type)
                         && !(NativeTranspileValidator.IsRelationComponentType(parameter.Type) && parameter.RefKind == RefKind.None))

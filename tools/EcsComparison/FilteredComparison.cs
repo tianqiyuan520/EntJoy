@@ -18,8 +18,8 @@ public static class FilteredComparison
     private static void Measure(int components, int blockSize, int run)
     {
         string entry = components == 2
-            ? "SharpNative_Job_g_EntUpdateTwoCpp_Execute_Adapter"
-            : "SharpNative_Job_g_EntUpdateThreeCpp_Execute_Adapter";
+        ? "SharpNative_Job_g_EntUpdateTwoCpp_Execute"
+        : "SharpNative_Job_g_EntUpdateThreeCpp_Execute";
         if (NativeJobScheduler.GetNativeExportPtr(entry) == IntPtr.Zero)
             throw new InvalidOperationException("Native job export missing: " + entry);
 

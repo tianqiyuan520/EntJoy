@@ -21,6 +21,9 @@ namespace EntJoy.JobSystem
     public static void RunNativeBatch(IntPtr function, void* context, int count, int start = 0)
         => NativeJobCore.RunNativeBatch(function, context, start, count);
 
+    public static void RunNativeSingleChecked(IntPtr function, void* context)
+        => NativeJobCore.RunNativeSingleChecked(function, context);
+
     public static void ThrowNativeExecutionError(byte* error)
     {
         if (error != null) throw NativeJobCore.ReadExecutionError(error);

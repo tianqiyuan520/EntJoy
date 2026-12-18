@@ -5,7 +5,7 @@ using NativeTranspiler;
 namespace NativeTranspilerFixture
 {
     /// <summary>
-    /// bool 变体测量用 job：循环内的 if 由 bool 字段控制，是 bool 特化唯一有意义的形态。
+/// bool 字段测量用 job：循环内的 if 由 bool 字段控制。
     /// </summary>
     [NativeTranspile(Target = BackendTarget.Cpp)]
     public struct BoolVariantBenchJob : IJobParallelFor

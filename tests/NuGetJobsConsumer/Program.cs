@@ -123,7 +123,7 @@ public static class Program
             if (NativeJobScheduler.UseFallback != noNative || NativeJobScheduler.CanUseTranspiledJobs == noNative)
                 throw new InvalidOperationException("Unexpected native JobSystem or transpiled module state.");
             if (!noNative)
-                NativeJobScheduler.GetNativeExportPtr("SharpNative_Job_g_PkgParallelForJob_Execute_Batch");
+    NativeJobScheduler.GetNativeExportPtr("SharpNative_Job_g_PkgParallelForJob_Execute");
             Init(single); Init(forJob); Init(parallelFor); Init(batch);
             Init(managedSingle); Init(managedParallelFor);
 

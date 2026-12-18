@@ -152,7 +152,7 @@ CMake 编译目标、以及把 `NativeDll.dll`/`NativeTranspiled.dll` 复制到�
 ```
 <项目>/
 ├─ obj/<Cfg>/<TFM>/n<hash>/             # 默认 MSBuild 生成目录，随中间产物重建
-│  ├─ SharpNative_Job_*.cpp             # 每个 job 一个 TU：实现 + adapter + Get_*Ptr 导出
+│  ├─ SharpNative_Job_*.cpp             # 每个 job 一个 TU：唯一 *_Execute 入口，局部上下文镜像
 │  ├─ SharpNative_*.h / *.cpp           # 静态方法入口（dllexport）与内联 helper（static inline）
 │  ├─ <类型>.h / *.ispc                 # 用户结构体定义（ISPC 侧仅 Target=Ispc）
 │  ├─ *.ispc (+ *_ispc.h)               # 仅 Target=Ispc：job 的 ISPC 源与 wrapper
@@ -218,7 +218,7 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
   4. **`[ModuleInitializer]` 是可选增强**：它在目标框架存在时才发射，且**手动入口始终存在** ⇒ AOT/裁剪场景不依赖它。
 - **上下文复用**：转译数组 Job 的上下文使用原生线程本地缓存与共享池，超出池范围时使用原生分配。长度头占两个指针宽度，返回地址保留分配器对齐；原生内核和上下文归还均通过原生函数指针执行。
 - **任务描述符复用**：单任务描述符随原生完成状态持有；并行令牌描述符随批次存储持有，在全部令牌退役后复用。普通单任务与单区间提交直接保存函数指针、上下文和完成状态。
-- **逐索引与显式批次**：`IJobParallelFor` 的 adapter 可合并连续认领区间，保持每个 `Execute(index)` 恰好执行一次；`IJobParallelForBatch` 保留每批的起点与长度。
+- **逐索引与显式批次**：`IJobParallelFor` 的入口可合并连续认领区间，保持每个 `Execute(index)` 恰好执行一次；`IJobParallelForBatch` 保留每批的起点与长度。
 - **完成状态**：阻塞等待、异常和多重延续数据按需创建并随状态池复用；普通完成只通知实际存在的等待结构。
 - **句柄回收**：Native 句柄使用固定地址的所有权槽位和代次。显式 `Complete` 或 `Release` 回收所有权；预热后的原生调度、复用输入数组的合并及完成路径保持零托管堆分配。
 - **上下文池**：总请求按 64 字节容量档取满足请求的最小桶，1–4096 字节可池化，较大请求直接分配。Job 上下文的 `2×IntPtr.Size` 前缀计入总请求；原生与 C# 回退使用相同分类。这些数值是池容量参数。
@@ -252,7 +252,7 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 | ECS + native（chunk / entity / 数组） | `tests/NuGetConsumer`（`PackageReference EntJoy.ECS`，原生 vs 托管成对断言） |
 | 生成器回归夹具（含负向门控） | `tools/NativeTranspilerFixture`（`dotnet run` + `negative-check.ps1`） |
 | ISPC / AutoSIMD / 性能对比 | `samples/EntJoySample/03_NativeTranspiler`、`02_IJobChunkECS/IJobChunkMoveCompareTest` |
-| 带依赖的 `IJobEntity` 与原生定位 | [调度示例](../../samples/EntJoySample/18_IJobEntityScheduling/IJobEntitySchedulingSample.cs) · [定位示例](../../samples/EntJoySample/12_EntityNativeLookup/EntityLookupExample.cs) |
+| 全部原生 Job 形态的调度与原生定位 | [调度示例](../../samples/EntJoySample/18_NativeJobScheduling/NativeJobSchedulingSample.cs) · [定位示例](../../samples/EntJoySample/12_EntityNativeLookup/EntityLookupExample.cs) |
 | 一键验证包消费链路 | `powershell -File tests\NuGetConsumer\run.ps1` |
 
 ## 提交与执行的当前约定

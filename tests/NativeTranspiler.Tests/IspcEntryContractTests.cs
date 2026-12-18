@@ -214,7 +214,7 @@ public struct Value { public int Number; }
  public void Execute(int index) { Output[index]=Fold(index); }
  private static int Fold(int value) { for(int i=0;i<3;i++) value+=i; return value; }
 }");
-        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_MtJob_Execute_Batch_mt.ispc"));
+        var source = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_MtJob_Execute_mt.ispc"));
         Assert.Contains("#include \"SharpNative_g_MtJob_Fold_helper.ispc\"", source);
         Assert.Contains("launch[max(1, numTasks)]", source);
     }

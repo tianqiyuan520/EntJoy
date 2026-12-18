@@ -2,7 +2,7 @@
 
 [中文](README.md) · **English**
 
-The `IJobEntity` scheduling example is enabled by default. To switch examples, comment out the current `Main`, uncomment the target example's `Main`, and rebuild. Each example verifies its own result.
+The scheduling example covering every native-supported job shape is enabled by default. To switch examples, comment out the current `Main`, uncomment the target example's `Main`, and rebuild. Each example verifies its own result.
 
 ## Build and run
 
@@ -37,7 +37,7 @@ The scheduling example prints a `Scheduler:` line with the scheduler and transpi
 | [13 Enable Bitmap](13_EnableBitMapNative) · [14 AutoSIMD](14_AutoSimdChunkWriteback) | Enabled bitmaps and component writeback |
 | [13 Hot Reload](13_HotReload) | Reference host and kernel for native module reloads |
 | [16 Native Execution](16_NativeExecution/README.en.md) · [17 Relationship](17_Relationship/README.md) | References for native execution and relationship modeling |
-| [18 IJobEntity scheduling](18_IJobEntityScheduling/README.md) | `JobConfig`, dependencies, column changes and managed fallback |
+| [18 Native job scheduling](18_NativeJobScheduling/README.md) | Run/Schedule, dependencies and managed fallback for `IJob`, `IJobFor`, `IJobParallelFor`, `IJobParallelForBatch`, `IJobChunk`, and `IJobEntity` |
 
 See the [example index](../../docs/public/EntJoySample-Examples.md) for runnable entry points and source files. Other directories contain reference or benchmark source.
 

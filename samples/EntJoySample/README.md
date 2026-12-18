@@ -2,7 +2,7 @@
 
 **中文** · [English](README.en.md)
 
-默认入口是 `IJobEntity` 调度示例。运行其他示例时，注释当前 `Main`，取消注释目标示例的 `Main`，然后重新构建。每个示例独立验证结果。
+默认入口是覆盖全部原生 Job 形态的调度示例。运行其他示例时，注释当前 `Main`，取消注释目标示例的 `Main`，然后重新构建。每个示例独立验证结果。
 
 ## 构建与运行
 
@@ -39,7 +39,7 @@ dotnet artifacts/entjoy-sample/managed/EntJoySample.dll
 | [13 Enable Bitmap](13_EnableBitMapNative) · [14 AutoSIMD](14_AutoSimdChunkWriteback) | 启用位图与列写回 |
 | [13 Hot Reload](13_HotReload) | 原生模块热重载的宿主与内核源码 |
 | [16 Native Execution](16_NativeExecution/README.md) · [17 Relationship](17_Relationship/README.md) | 原生执行和关系建模参考 |
-| [18 IJobEntity 调度](18_IJobEntityScheduling/README.md) | `JobConfig`、依赖、列变更与无原生库回退 |
+| [18 Native Job 调度](18_NativeJobScheduling/README.md) | `IJob`、`IJobFor`、`IJobParallelFor`、`IJobParallelForBatch`、`IJobChunk`、`IJobEntity` 的 Run/Schedule、依赖与无原生库回退 |
 
 各可运行场景和源码对应见 [示例目录](../../docs/public/EntJoySample-Examples.md)。其余目录提供专题参考和基准源码，只有编入入口的场景会随命令执行。
 

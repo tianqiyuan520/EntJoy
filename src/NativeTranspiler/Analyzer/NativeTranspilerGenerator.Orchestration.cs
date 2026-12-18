@@ -173,7 +173,8 @@ namespace NativeTranspiler.Analyzer
                         {
                             var (adapterCode, evtTypes, adapterDiagnostics) = CppJobGenerator.GenerateJobAdapter(job, ctx.Compilation);
                             emit.Diagnostics.AddRange(adapterDiagnostics);
-                            cppWrapper += adapterCode;
+                            if (!AttributeHelper.UsesIspc(job, attrSymbol, ctx.Compilation))
+                                cppWrapper += adapterCode;
                             if (evtTypes.Count > 0)
                                 emit.EventTypes.Add(new KeyValuePair<string, List<string>>(job.ToDisplayString(), evtTypes));
                         }

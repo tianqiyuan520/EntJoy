@@ -52,38 +52,14 @@ namespace NativeTranspiler.Analyzer
         }
 
         private static void GenerateBatchFunction(INamedTypeSymbol jobStruct, SemanticModel semanticModel,
-            MethodDeclarationSyntax methodSyntax, StringBuilder sb, NumericSettings numeric,
-            bool isRangeJob, BoolVariant? constBool = null, bool hoistedContext = false, bool emitBoolImpl = false, bool exportVariants = true)
+            MethodDeclarationSyntax methodSyntax, StringBuilder sb, NumericSettings numeric, bool isRangeJob)
         {
-            bool isVariant = constBool != null;
-            string baseName = GetCppJobFunctionName(jobStruct, isBatch: true);
-            string funcName = baseName + (isVariant ? BoolVariants.Suffix(constBool!.Values) : "");
-
-            // bool 变体：函数体只发一份模板，各变体是实例化它的薄包装 ⇒ 机器码与逐份生成一致，
-            // 命名（`..._Batch_<suffix>`）与 adapter 的运行时分发都不变。
-            if (isVariant && !emitBoolImpl)
-            {
-                // 非 MT 场景下变体是内部实现细节：对外只暴露 _Adapter 一个入口。
-                string variantLinkage = exportVariants ? "GENERATED_API " : "static ";
-                sb.AppendLine($"{variantLinkage}void CALLINGCONVENTION {funcName}({BatchJobParameters})");
-                sb.AppendLine("{");
-                AppendAt(sb, 1, $"__impl_{baseName}<{constBool!.TemplateArguments()}>(__job, __startIndex, __count);");
-                sb.AppendLine("}");
-                sb.AppendLine();
-                return;
-            }
-            if (isVariant && emitBoolImpl)
-                sb.AppendLine($"template<{constBool!.TemplateParamList()}>");
-            string paramsStr = BatchJobParameters;
-            var stableArrays = isVariant ? null : FindStableArrayFields(jobStruct, semanticModel, methodSyntax);
-            // 普通和 bool 特化批次共用签名与内联约定（宏定义在 NativeGeneratedSupport.h）。
-            string linkage = "GENERATED_API";
-            string bodyName = funcName;
-            if (isVariant && emitBoolImpl) { bodyName = "__impl_" + baseName; linkage = "static"; }
-            sb.AppendLine($"{linkage} EJ_BATCH_FORCEINLINE_PRE void CALLINGCONVENTION {bodyName}({paramsStr}) EJ_BATCH_ALWAYS_INLINE");
+            string funcName = GetCppJobFunctionName(jobStruct);
+            var stableArrays = FindStableArrayFields(jobStruct, semanticModel, methodSyntax);
+            sb.AppendLine($"GENERATED_API EJ_BATCH_FORCEINLINE_PRE void CALLINGCONVENTION {funcName}({BatchJobParameters}) EJ_BATCH_ALWAYS_INLINE");
             sb.AppendLine("{");
             AppendLocalVariableDeclarations(jobStruct, sb, semanticModel: semanticModel, contextAbi: true,
-                stableArrays: stableArrays, hoistedContext: hoistedContext);
+                stableArrays: stableArrays);
             var indexParamName = methodSyntax.ParameterList.Parameters[0].Identifier.Text;
 
             // IJobParallelForBatch：Execute(startIndex, count) 就是一次区间调用 ⇒ 不生成 index 循环，
@@ -108,14 +84,7 @@ namespace NativeTranspiler.Analyzer
 
             if (numeric.AutoSimd == NativeTranspiler.AutoSIMD.Enabled)
             {
-                Dictionary<string, string>? boolFieldValues = null;
-                if (isVariant)
-                {
-                    boolFieldValues = new Dictionary<string, string>();
-                    if (emitBoolImpl) constBool!.BindTemplateNames(boolFieldValues);
-                    else constBool!.BindText(boolFieldValues);
-                }
-                var simdGen = new OuterSimdGenerator(methodSyntax, semanticModel, indexParamName, boolFieldValues, jobStruct, numeric.SimdMathPrecision);
+                var simdGen = new OuterSimdGenerator(methodSyntax, semanticModel, indexParamName, null, jobStruct, numeric.SimdMathPrecision);
                 var simdCode = simdGen.Generate(scalarBody);
                 sb.Append(simdCode);
                 sb.AppendLine("}");
@@ -128,17 +97,12 @@ namespace NativeTranspiler.Analyzer
             EmitElementLoop(sb, indexParamName, GetElementLoopEnd(jobStruct, semanticModel, methodSyntax, indexParamName), scalarBody, bodyHasReturn);
             sb.AppendLine("}");
             sb.AppendLine();
-            if (isVariant) sb.AppendLine();
         }
 
-        private static void GenerateSingleFunctionStandard(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath,
+        private static void AppendSingleBody(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath,
             NativeTranspiler.AutoSIMD autoSIMD = NativeTranspiler.AutoSIMD.Disabled,
             NativeTranspiler.SimdMathPrecision simdMathPrecision = NativeTranspiler.SimdMathPrecision.Fastest)
         {
-            var singleParams = BuildJobParameters(jobStruct);
-            var singleFuncName = GetCppJobFunctionName(jobStruct);
-            sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {singleFuncName}({singleParams})");
-            sb.AppendLine("{");
             AppendLocalVariableDeclarations(jobStruct, sb, compilation: compilation);
             var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
@@ -156,43 +120,17 @@ namespace NativeTranspiler.Analyzer
             {
                 AppendAt(sb, 1, "// (empty Execute body)");
             }
-            sb.AppendLine("}");
         }
 
-        private static string GetMatchedChunkFunctionName(INamedTypeSymbol jobStruct) =>
-            GetCppJobFunctionName(jobStruct) + "_Matched";
-
-        private static void AppendChunkMatchGuard(StringBuilder sb, int indent, string onEmpty)
+        private static void AppendChunkMatchGuard(StringBuilder sb, int indent, string onEmpty,
+            string chunkVariable = "__chunkData")
         {
-            AppendAt(sb, indent, "EntityMatchMask __queryMask(__chunkData->filter, __chunkData->entityCount);");
+            AppendAt(sb, indent, $"EntityMatchMask __queryMask({chunkVariable}->filter, {chunkVariable}->entityCount);");
             AppendAt(sb, indent, $"if (!__queryMask.HasMatches()) {onEmpty};");
         }
-
-        private static void AppendChunkEntryPrologue(INamedTypeSymbol jobStruct, Compilation compilation,
-            StringBuilder sb, bool usesSendEvent, bool preserveFieldReferences = false)
+        private static void AppendChunkBodyStandard(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath)
         {
-            bool isEntity = IsEntityJob(jobStruct);
-            string parameters = BuildChunkJobParameters(jobStruct, includeTypeIds: !isEntity, includeHeader: usesSendEvent);
-            string matchedParameters = preserveFieldReferences
-                ? BuildChunkJobParameters(jobStruct, includeTypeIds: true, includeHeader: usesSendEvent, preserveFieldReferences: true)
-                : parameters;
-            string matched = GetMatchedChunkFunctionName(jobStruct);
-            string signature = $"static void {matched}(const EntityMatchMask& __queryMask, {matchedParameters})";
-            string args = BuildChunkCallArguments("__chunkData", BuildFieldArguments(BuildFieldLayout(jobStruct)), isEntity, usesSendEvent);
-            sb.AppendLine(signature + ";");
-            sb.AppendLine($"GENERATED_API void CALLINGCONVENTION {GetCppJobFunctionName(jobStruct)}({parameters})");
-            sb.AppendLine("{");
-            AppendChunkMatchGuard(sb, 1, "return");
-            AppendAt(sb, 1, $"{matched}(__queryMask, {args});");
-            sb.AppendLine("}");
-            sb.AppendLine(signature);
-            sb.AppendLine("{");
-            AppendLocalVariableDeclarations(jobStruct, sb, compilation: compilation, snapshotScalars: !preserveFieldReferences);
-        }
-        private static void GenerateChunkFunctionStandard(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath)
-        {
-            bool usesSendEvent = JobUsesSendEvent(jobStruct, compilation);
-            AppendChunkEntryPrologue(jobStruct, compilation, sb, usesSendEvent, preserveFieldReferences: true);
+            AppendLocalVariableDeclarations(jobStruct, sb, compilation: compilation, snapshotScalars: false);
             var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
             if (methodSyntax?.Body != null)
@@ -206,20 +144,14 @@ namespace NativeTranspiler.Analyzer
             {
                 AppendAt(sb, 1, "// (empty IJobChunk Execute body)");
             }
-            sb.AppendLine("}");
         }
 
 
 
-        /// <summary>
-        /// 生成 IJobEntity 的独立 C++ 函数（对标 GenerateChunkFunctionStandard）。
-        /// 函数签名：
-        /// void Execute(const ChunkData* __chunkData, ... field_ptrs ...)
-        /// 使用 ChunkData 轻量结构（不含 __requiredComponentTypeIds），componentArrays 直接索引。
-        /// </summary>
-        private static void GenerateEntityChunkFunctionStandard(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath)
+        /// <summary>追加 IJobEntity 的 chunk 级函数体（缩进一级），由 chunk 入口内联。</summary>
+        private static void AppendEntityChunkBody(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath)
         {
-            AppendChunkEntryPrologue(jobStruct, compilation, sb, usesSendEvent: false);
+            AppendLocalVariableDeclarations(jobStruct, sb, compilation: compilation);
 
             var executeMethod = SymbolHelper.FindExecuteMethod(jobStruct);
             var methodSyntax = SymbolHelper.GetMethodSyntax(executeMethod);
@@ -304,7 +236,6 @@ namespace NativeTranspiler.Analyzer
             AppendBody(3, 12);
             AppendAt(sb, 2, "}");
             AppendAt(sb, 1, "}");
-            sb.AppendLine("}");
             sb.AppendLine();
         }
         private static void AppendEntityParameterLocal(StringBuilder sb, IParameterSymbol parameter, int index, string indent)

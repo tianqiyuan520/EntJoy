@@ -51,7 +51,7 @@ public struct FastJob : IJob { public void Execute() { } }");
         var precise = System.Text.RegularExpressions.Regex.Match(cmake, @"set\(PRECISE_CPP_SOURCES([\s\S]*?)\)").Groups[1].Value;
         // 适配函数与实现同 TU：精确编译单元里只有这一个 job 文件，没有独立 adapter。
         Assert.Contains("PreciseChunk_Execute.cpp", precise);
-        Assert.DoesNotContain("PreciseChunk_Execute_Adapter.cpp", precise);
+        Assert.DoesNotContain("PreciseChunk_Execute_Adapter", precise);
         Assert.Contains("add_library(NativeTranspiledPrecise OBJECT", cmake);
         Assert.Contains("DefaultJob_Execute.cpp", precise);
         Assert.Contains("FastJob_Execute.cpp", cmake);
@@ -63,7 +63,7 @@ public struct FastJob : IJob { public void Execute() { } }");
     [InlineData("Cpp", "Enabled", false)]
     [InlineData("Ispc", "Disabled", false)]
     [InlineData("Ispc", "Disabled", true)]
-    public void BooleanVariantNamesMatchAcrossSourcesWrappersAndBindings(string backend, string simd, bool tasks)
+        public void BooleanFieldsShareOneExecuteEntry(string backend, string simd, bool tasks)
     {
         var result = GeneratorHarness.EmitFor(@"using NativeTranspiler; using EntJoy.JobSystem; using EntJoy.Collections;
 [NativeTranspile(Target = BackendTarget." + backend + ", AutoSIMD = AutoSIMD." + simd
@@ -80,22 +80,12 @@ public struct VariantJob : IJobParallelFor {
         Output[index] = value;
     }
 }");
-        foreach (string suffix in new[] { "_false_false", "_true_false", "_false_true", "_true_true" })
-        {
-            Assert.Contains("VariantJob_Execute_Batch" + suffix, result.Cpp);
-            if (tasks)
-            {
-                // MT：`_mt` 变体是托管 thunk 的目标，bindings 必须声明。
-                Assert.Contains(suffix + "_mt_impl", result.Cpp);
-            Assert.Contains("_Execute_Batch" + suffix + "_mt", result.Bindings);
-            }
-            else
-            {
-                // 非 MT：变体是内部实现，只发 static 包装；对外入口是 _Adapter。
-                if (backend == "Cpp") Assert.Matches("static void CALLINGCONVENTION \\w*VariantJob_Execute_Batch" + suffix, result.Cpp);
-                Assert.DoesNotContain("VariantJob_Execute_Batch" + suffix, result.Bindings);
-            }
-        }
+        string entry = tasks ? "VariantJob_Execute_mt" : "VariantJob_Execute";
+        Assert.Contains(entry + "(void* __job, int __startIndex, int __count)", result.Cpp);
+        if (tasks) Assert.Contains(entry, result.Bindings);
+        Assert.DoesNotContain("VariantJob_Execute_false", result.Cpp);
+        Assert.DoesNotContain("VariantJob_Execute_true", result.Cpp);
+        Assert.DoesNotContain("VariantJob_Execute_Batch", result.Cpp);
         Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", result.Cpp);
     }
 
@@ -111,7 +101,7 @@ public struct OutsideLoopVariantJob : IJobParallelFor {
         if (Flag) value += 1;
         Output[index] = value;
     }");
-        Assert.DoesNotContain("OutsideLoopVariantJob_Execute_Batch_", result.Cpp);
+        Assert.DoesNotContain("OutsideLoopVariantJob_Execute_", result.Cpp);
     }
     [Theory]
     [InlineData("end--;")]

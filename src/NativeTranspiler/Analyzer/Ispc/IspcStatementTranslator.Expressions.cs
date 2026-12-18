@@ -76,11 +76,6 @@ namespace NativeTranspiler.Analyzer
         protected override void TranslateIdentifier(IdentifierNameSyntax identifier)
         {
             string name = identifier.Identifier.Text;
-            if (_constBoolFields.TryGetValue(name, out string constValue))
-            {
-                _builder.Append(constValue);
-                return;
-            }
             if (_nativeListNames.Contains(name))
             {
                 _builder.Append(name);

@@ -335,6 +335,14 @@ extern "C"
         });
     }
 
+    void* JobSystem_ScheduleForBatch(BatchJobFunc func, void* context, ContextCleanupFunc cleanup,
+        int length, void* dependency)
+    {
+        return ScheduleOwnedContext("JobSystem_ScheduleForBatch", context, cleanup, dependency, [&](const JobSystem::JobHandle& dep) {
+            return JobSystem::Scheduler::ScheduleForBatch(func, context, length, cleanup, dep);
+        });
+    }
+
     void* JobSystem_ScheduleParallelForBatch(BatchJobFunc func, void* context, ContextCleanupFunc cleanup,
         int length, int batchSize, void* dependency)
     {
@@ -610,6 +618,18 @@ extern "C"
         {
             JobSystem::EnterExecutionScope();
             try { func(context, start, count); }
+            catch (...) { JobSystem::ExitExecutionScope(); throw; }
+            JobSystem::ExitExecutionScope();
+        });
+    }
+
+    const char* JobSystem_RunSingleChecked(JobFunc func, void* context)
+    {
+        if (!func) return "Native job function is missing.";
+        return CaptureExecutionError([&]
+        {
+            JobSystem::EnterExecutionScope();
+            try { func(context); }
             catch (...) { JobSystem::ExitExecutionScope(); throw; }
             JobSystem::ExitExecutionScope();
         });

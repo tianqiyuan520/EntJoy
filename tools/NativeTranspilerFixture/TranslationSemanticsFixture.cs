@@ -198,12 +198,11 @@ public static unsafe class TranslationSemanticsFixture
                 kernel(context, start, Math.Min(chunk, length - start));
     }
 
-    // 范围 job 的入口名取决于是否有 bool 变体：无变体时绑定直连批量入口，否则走 _Adapter 分发。
+    // 所有 job 的生成入口统一为 _Execute。
     private static nint GetKernel<T>(nint library)
     {
         string entry = $"SharpNative_Job_NativeTranspilerFixture_{typeof(T).Name}_Execute";
-        if (NativeLibrary.TryGetExport(library, entry + "_Adapter", out nint adapter)) return adapter;
-        return NativeLibrary.GetExport(library, entry + "_Batch");
+        return NativeLibrary.GetExport(library, entry);
     }
 
     private static void Equal(int actual, int expected, string context)
