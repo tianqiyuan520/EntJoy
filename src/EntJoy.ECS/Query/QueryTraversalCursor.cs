@@ -62,9 +62,15 @@ namespace EntJoy.ECS
                 Archetype = archetype;
                 Offsets = new int[columns.Length];
                 var enabled = filter.AllEnabled ?? Array.Empty<ComponentType>();
-                EnabledColumns = new int[enabled.Length];
+                var disabled = filter.Disabled ?? Array.Empty<ComponentType>();
+                EnabledColumns = new int[enabled.Length + disabled.Length];
                 for (int i = 0; i < enabled.Length; i++)
                     EnabledColumns[i] = archetype.GetComponentTypeIndex(enabled[i]);
+                for (int i = 0; i < disabled.Length; i++)
+                {
+                    int column = archetype.GetComponentTypeIndex(disabled[i]);
+                    EnabledColumns[enabled.Length + i] = column < 0 ? -1 : -(column + 2);
+                }
 
                 bool listRelation = hasListRelationshipFilter;
                 for (int i = 0; i < columns.Length; i++)
@@ -190,6 +196,10 @@ namespace EntJoy.ECS
         private readonly ComponentType[] _changedColumns;
         private readonly bool _hasChangedSince;
         private readonly ulong _changedSinceVersion;
+        private readonly ComponentType[] _addedTypes;
+        private readonly ComponentType[] _removedTypes;
+        private readonly bool _hasStructuralEventFilter;
+        private readonly int _disabledCount;
         private int _chunkIndex;
         private int _baseIndex;
         private int _slot;
@@ -198,6 +208,9 @@ namespace EntJoy.ECS
         private int _cachedRelationshipChunk;
         private int _cachedRelationshipWord;
         private ulong _cachedRelationshipMask;
+        private int _cachedEventChunk;
+        private int _cachedEventWord;
+        private ulong _cachedEventMask;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public QueryTraversalCursor(EntityManager manager, QueryBuilder builder, ComponentType[] columns)
@@ -216,7 +229,12 @@ namespace EntJoy.ECS
             _sharedValue = builder.SharedFilterValue;
             _target = builder.RelationshipFilterTarget;
             _relationshipTargetAlive = !builder.HasRelationshipFilter || manager.IsRelationshipTargetAlive(_target);
-            _requiresEntityFiltering = builder.HasRelationshipFilter || builder.AllEnabled is { Length: > 0 };
+            _addedTypes = builder.Added ?? Array.Empty<ComponentType>();
+            _removedTypes = builder.Removed ?? Array.Empty<ComponentType>();
+            _hasStructuralEventFilter = _addedTypes.Length > 0 || _removedTypes.Length > 0;
+            _disabledCount = builder.Disabled?.Length ?? 0;
+            _requiresEntityFiltering = builder.HasRelationshipFilter || builder.AllEnabled is { Length: > 0 }
+                || _disabledCount > 0 || _hasStructuralEventFilter;
             _hasSharedFilter = builder.HasSharedFilter && builder.HasSharedFilterValue;
             _requiresChanged = builder.RequiresChanged;
             _changedColumns = builder.ChangedColumns;
@@ -232,6 +250,9 @@ namespace EntJoy.ECS
             _cachedRelationshipChunk = -1;
             _cachedRelationshipWord = -1;
             _cachedRelationshipMask = 0;
+            _cachedEventChunk = -1;
+            _cachedEventWord = -1;
+            _cachedEventMask = 0;
         }
 
         public readonly bool HasChunk
@@ -383,17 +404,30 @@ namespace EntJoy.ECS
                 if (!_relationshipTargetAlive) return 0;
 
                 if (_cachedRelationshipChunk == _chunkIndex && _cachedRelationshipWord == wordIndex)
-                    return mask & _cachedRelationshipMask;
+                    mask &= _cachedRelationshipMask;
+                else
+                {
+                    ulong relationshipMask = RelationshipMatchMask.Compute(_plan.Manager, chunk,
+                        _plan.HasListRelationshipFilter ? 0 : _snapshot.RelationshipBases[_chunkIndex],
+                        wordStart, validBits, validBits == 64 ? ulong.MaxValue : (1UL << validBits) - 1,
+                        _plan.Filter.RelationshipFilterType, _target);
 
-                ulong relationshipMask = RelationshipMatchMask.Compute(_plan.Manager, chunk,
-                    _plan.HasListRelationshipFilter ? 0 : _snapshot.RelationshipBases[_chunkIndex],
-                    wordStart, validBits, validBits == 64 ? ulong.MaxValue : (1UL << validBits) - 1,
-                    _plan.Filter.RelationshipFilterType, _target);
+                    _cachedRelationshipChunk = _chunkIndex;
+                    _cachedRelationshipWord = wordIndex;
+                    _cachedRelationshipMask = relationshipMask;
+                    mask &= relationshipMask;
+                }
+            }
 
-                _cachedRelationshipChunk = _chunkIndex;
-                _cachedRelationshipWord = wordIndex;
-                _cachedRelationshipMask = relationshipMask;
-                mask &= relationshipMask;
+            if (_hasStructuralEventFilter)
+            {
+                if (_cachedEventChunk != _chunkIndex || _cachedEventWord != wordIndex)
+                {
+                    _cachedEventChunk = _chunkIndex;
+                    _cachedEventWord = wordIndex;
+                    _cachedEventMask = _plan.Manager.ComponentEventWord(chunk, wordIndex, _addedTypes, _removedTypes);
+                }
+                mask &= _cachedEventMask;
             }
 
             return mask;

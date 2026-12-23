@@ -67,6 +67,16 @@ public struct ReadLink : IJobChunk {
             Assert.Contains("reinterpret_cast<const Link*>", emitted.Cpp);
         }
 
+        [Fact]
+        public void NativeArrayReadOnlyNestedStructFieldVectorizesWithGather()
+        {
+            var emitted = EmitChunk("GetComponentReadOnlyDataNativeArray", simd: "Enabled");
+            Assert.DoesNotContain(emitted.Diagnostics, value => value.Severity == DiagnosticSeverity.Error);
+            Assert.Contains("n_gather_epi32", emitted.Cpp);
+            Assert.Contains("Target.TargetId", emitted.Cpp);
+            Assert.Contains("simd_value<int> autosimdIndex", emitted.Cpp);
+        }
+
         [Theory]
         [InlineData("GetComponentReadOnlyDataSpan")]
         [InlineData("GetComponentReadOnlyDataNativeArray")]
@@ -140,10 +150,10 @@ public struct Duplicate : IJobEntity {
             Assert.DoesNotContain(emitted.Diagnostics, value => value.Severity == DiagnosticSeverity.Error);
             if (backend == "Cpp")
             {
-                Assert.Contains("__entity_param_0_ptr", emitted.Cpp);
-                Assert.Contains("__entity_param_0_ptr = reinterpret_cast<const Value*>(__chunkData->componentArrays[0])", emitted.Cpp);
-                Assert.Contains("__entity_param_1_ptr = reinterpret_cast<Value*>(__chunkData->componentArrays[0])", emitted.Cpp);
-                Assert.Contains("__entity_param_2_ptr = reinterpret_cast<Output*>(__chunkData->componentArrays[1])", emitted.Cpp);
+                Assert.Contains("__ej_view_entity_param_0", emitted.Cpp);
+                Assert.Contains("__ej_view_entity_param_0 = EntJoy::Collections::NativeArrayView<const Value>{ reinterpret_cast<const Value*>(__chunkData->componentArrays[0])", emitted.Cpp);
+                Assert.Contains("__ej_view_entity_param_1 = EntJoy::Collections::NativeArrayView<Value>{ reinterpret_cast<Value*>(__chunkData->componentArrays[0])", emitted.Cpp);
+                Assert.Contains("__ej_view_entity_param_2 = EntJoy::Collections::NativeArrayView<Output>{ reinterpret_cast<Output*>(__chunkData->componentArrays[1])", emitted.Cpp);
             }
             else
             {

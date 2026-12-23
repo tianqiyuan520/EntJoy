@@ -11,6 +11,10 @@ namespace EntJoy.ECS
     /// </summary>
     public unsafe partial class EntityManager
     {
+        // 关系存储所有权：反向索引按 target 查 sources，多实例正向列表保存 source→targets。
+        private RelationIndex _relationIndex = new();
+        private RelationListStore _relationListStore = new();
+
         // 遍历 API 复用下面这几个容器，避免每次调用都分配 List/HashSet。约束：主线程单线程使用、不可重入
         // （遍历中不得再调用遍历 API——当前 API 无回调，天然满足）；返回值数组独立 new，调用方可安全持有。
 

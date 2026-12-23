@@ -348,6 +348,7 @@ namespace EntJoy.ECS.JobSystem
                     // 所有分段都结束后撤销该上下文的读写声明。
                     SafetyHandleManager.ReleaseJobDeclarations(contextBlock);
                     if (header->chunkArrayHandle != IntPtr.Zero) ChunkJobScheduler.ChunkArrayTable.TryRemove(contextBlock, out _);
+                    ChunkJobScheduler.ManagedChunkMaskTable.TryRemove(contextBlock, out _);
                     ReleaseJobBoxHandle(header, contextBlock);
                 }
                 finally

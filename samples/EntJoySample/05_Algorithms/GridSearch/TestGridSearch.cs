@@ -1,4 +1,4 @@
-﻿//using EntJoy.JobSystem;
+//using EntJoy.JobSystem;
 //using System.Diagnostics;
 //using Vector3 = System.Numerics.Vector3;
 //using EntJoy.Collections;
@@ -205,5 +205,5 @@
 //        Console.WriteLine("\n测试完成。");
 //        //Console.Read();
 //    }
-//}
 
+//}

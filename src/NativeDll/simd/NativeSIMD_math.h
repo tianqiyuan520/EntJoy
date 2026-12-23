@@ -1653,7 +1653,7 @@ static N_FORCEINLINE n_float _n_atan2_ps(n_float a, n_float b);
 static N_FORCEINLINE void _n_sincos_ps(n_float a, n_float* s, n_float* c);
 #endif
 
-namespace entjoy_simd_math {
+namespace EntJoy::Mathematics::Simd {
 template<auto Function>
 static N_FORCEINLINE n_float map_lanes(n_float a) {
   float lanes[NSIMD_WIDTH];
@@ -1803,13 +1803,13 @@ static N_FORCEINLINE float scalar(Args... args) {
   n_store_ps(lanes, Function(n_set1_ps(args)...));
   return lanes[0];
 }
-} // namespace entjoy_simd_math
+} // namespace EntJoy::Mathematics::Simd
 
 #if defined(NSIMD_AVX2) && !defined(NSIMD_AVX512)
 // ================================================================
 
 static N_FORCEINLINE n_float _n_tan_ps(n_float a) {
-  return n_div_ps(entjoy_simd_math::Fastest::sin(a), entjoy_simd_math::Fastest::cos(a));
+  return n_div_ps(EntJoy::Mathematics::Simd::Fastest::sin(a), EntJoy::Mathematics::Simd::Fastest::cos(a));
 }
 
 static N_FORCEINLINE n_float _n_atan_ps(n_float a);
@@ -1855,8 +1855,8 @@ static N_FORCEINLINE n_float _n_acos_ps(n_float a) {
   return n_blendv_ps(n_sub_ps(n_set1_ps(0.0f), r), r, n_cmp_gt_ps(a, n_set1_ps(0.0f)));
 }
 static N_FORCEINLINE n_float _n_sinh_ps(n_float a) {
-  n_float e = entjoy_simd_math::Fastest::exp(a);
-  n_float wide = n_mul_ps(n_set1_ps(0.5f), n_sub_ps(e, entjoy_simd_math::Fastest::exp(n_mul_ps(n_set1_ps(-1.0f), a))));
+  n_float e = EntJoy::Mathematics::Simd::Fastest::exp(a);
+  n_float wide = n_mul_ps(n_set1_ps(0.5f), n_sub_ps(e, EntJoy::Mathematics::Simd::Fastest::exp(n_mul_ps(n_set1_ps(-1.0f), a))));
   n_float x2 = n_mul_ps(a, a);
   n_float s = n_fmadd_ps(x2, n_set1_ps(1.0f / 5040.0f), n_set1_ps(1.0f / 120.0f));
   s = n_fmadd_ps(x2, s, n_set1_ps(1.0f / 6.0f));
@@ -1864,8 +1864,8 @@ static N_FORCEINLINE n_float _n_sinh_ps(n_float a) {
   return n_blendv_ps(wide, series, n_cmp_lt_ps(n_fabs_ps(a), n_set1_ps(0.25f)));
 }
 static N_FORCEINLINE n_float _n_cosh_ps(n_float a) {
-  n_float e = entjoy_simd_math::Fastest::exp(a);
-  n_float wide = n_mul_ps(n_set1_ps(0.5f), n_add_ps(e, entjoy_simd_math::Fastest::exp(n_mul_ps(n_set1_ps(-1.0f), a))));
+  n_float e = EntJoy::Mathematics::Simd::Fastest::exp(a);
+  n_float wide = n_mul_ps(n_set1_ps(0.5f), n_add_ps(e, EntJoy::Mathematics::Simd::Fastest::exp(n_mul_ps(n_set1_ps(-1.0f), a))));
   n_float x2 = n_mul_ps(a, a);
   n_float s = n_fmadd_ps(x2, n_set1_ps(1.0f / 720.0f), n_set1_ps(1.0f / 24.0f));
   s = n_fmadd_ps(x2, s, n_set1_ps(0.5f));
@@ -1876,7 +1876,7 @@ static N_FORCEINLINE n_float _n_cosh_ps(n_float a) {
   n_float t2 = n_mul_ps(n_set1_ps(2.0f), a);
   t2 = n_blendv_ps(t2, _mm256_or_ps(n_set1_ps(88.0f), _mm256_and_ps(a, n_set1_ps(-0.0f))),
                    n_cmp_gt_ps(_n256_abs(a), n_set1_ps(44.0f)));
-  n_float e2 = entjoy_simd_math::Fastest::exp(t2);
+  n_float e2 = EntJoy::Mathematics::Simd::Fastest::exp(t2);
   n_float wide = n_div_ps(n_sub_ps(e2, n_set1_ps(1.0f)), n_add_ps(e2, n_set1_ps(1.0f)));
   n_float x2 = n_mul_ps(a, a);
   n_float s = n_set1_ps(62.0f / 2835.0f);
@@ -1886,8 +1886,8 @@ static N_FORCEINLINE n_float _n_cosh_ps(n_float a) {
   n_float series = n_mul_ps(a, n_fmadd_ps(x2, s, n_set1_ps(1.0f)));
   return n_blendv_ps(wide, series, n_cmp_lt_ps(n_fabs_ps(a), n_set1_ps(0.25f)));
 }static N_FORCEINLINE void _n_sincos_ps(n_float a, n_float* s, n_float* c) {
-  *s = entjoy_simd_math::Fastest::sin(a);
-  *c = entjoy_simd_math::Fastest::cos(a);
+  *s = EntJoy::Mathematics::Simd::Fastest::sin(a);
+  *c = EntJoy::Mathematics::Simd::Fastest::cos(a);
 }
 
 
@@ -1904,3 +1904,20 @@ static N_FORCEINLINE n_double n_apply_libm_pd(n_double value) {
 
 static N_FORCEINLINE n_double n_sin_pd(n_double value) { return n_apply_libm_pd<::sin>(value); }
 static N_FORCEINLINE n_double n_cos_pd(n_double value) { return n_apply_libm_pd<::cos>(value); }
+static N_FORCEINLINE n_double n_tan_pd(n_double value) { return n_apply_libm_pd<::tan>(value); }
+static N_FORCEINLINE n_double n_log_pd(n_double value) { return n_apply_libm_pd<::log>(value); }
+static N_FORCEINLINE n_double n_log10_pd(n_double value) { return n_apply_libm_pd<::log10>(value); }
+static N_FORCEINLINE n_double n_exp_pd(n_double value) { return n_apply_libm_pd<::exp>(value); }
+
+template<double (*Function)(double, double)>
+static N_FORCEINLINE n_double n_apply_libm2_pd(n_double a, n_double b) {
+    double left[sizeof(n_double) / sizeof(double)];
+    double right[sizeof(n_double) / sizeof(double)];
+    double result[sizeof(n_double) / sizeof(double)];
+    n_store_pd(left, a);
+    n_store_pd(right, b);
+    for (size_t i = 0; i < sizeof(n_double) / sizeof(double); ++i) result[i] = Function(left[i], right[i]);
+    return n_load_pd(result);
+}
+static N_FORCEINLINE n_double n_pow_pd(n_double a, n_double b) { return n_apply_libm2_pd<::pow>(a, b); }
+static N_FORCEINLINE n_double n_atan2_pd(n_double a, n_double b) { return n_apply_libm2_pd<::atan2>(a, b); }

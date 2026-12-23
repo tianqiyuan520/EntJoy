@@ -8,14 +8,14 @@ namespace NativeTranspiler.Tests
     /// NT-07（High）：体内**循环里**的 `return;` 在 C++/SIMD 路径被翻成 `break;`，
     /// 而 break 只跳出那个内层循环 ⇒ 该实体的剩余语句照跑（静默错值）。
     ///
-    /// ISPC 侧已有先例：Analyzer/Ispc/IspcStatementTranslator.cs:398 写
+    /// ISPC 侧已有先例：Analyzer/Ispc/Statements/IspcStatementTranslator.cs:398 写
     /// `__ENTJOY_UNSUPPORTED_STMT__ISPC_ReturnInsideNestedLoopInBatch`，
     /// 由 NativeCompileTask.CheckGeneratedMarkers（认 `__ENTJOY_UNSUPPORTED` 前缀）让构建失败。
     /// C++/SIMD 侧必须同构地写标记，而不是静默错执行。
     /// </summary>
     public class NT07_ReturnInsideNestedLoopTests
     {
-        // 与 Analyzer/Common/UnsupportedMarkers.cs 的 Stmt 前缀一致：__ENTJOY_UNSUPPORTED_STMT__<构造>
+        // 与 Analyzer/Common/Codegen/UnsupportedMarkers.cs 的 Stmt 前缀一致：__ENTJOY_UNSUPPORTED_STMT__<构造>
         private const string Marker = "__ENTJOY_UNSUPPORTED_STMT__Cpp_ReturnInsideNestedLoop";
 
         private readonly ITestOutputHelper _out;
@@ -54,9 +54,8 @@ public struct EntityNestedReturnJob : IJobEntity
         }
 
         [Fact]
-        public void PerLaneSimd_NestedLoopReturn_EmitsUnsupportedMarker()
+        public void NestedLoopReturn_StraightLineUsesFinishedLaneMask()
         {
-            // IJobParallelFor + AutoSIMD.Enabled，体内"varying 边界循环"⇒ GeneratePerLaneFullBody
             var result = GeneratorHarness.EmitFor(@"
 using NativeTranspiler;
 using EntJoy.JobSystem;
@@ -77,8 +76,17 @@ public struct PerLaneNestedReturnJob : IJobParallelFor
 }
 ");
             _out.WriteLine(result.Cpp);
-            Assert.True(result.Cpp.Contains(Marker),
-                GeneratorHarness.Fail(result, "per-lane SIMD 路径的嵌套循环 return; 也必须写标记"));
+            Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+            Assert.Contains("SharpNative_Job_g_PerLaneNestedReturnJob_Execute", result.Cpp);
+            Assert.Contains("// SIMD mask-loop: step 1", result.Cpp);
+            Assert.Contains("simd_mask __autosimd_guard_0 = ", result.Cpp);
+            Assert.Contains("__autosimd_finished_lanes = __autosimd_finished_lanes |", result.Cpp);
+            Assert.Contains("__autosimd_active = (__autosimd_active & ~", result.Cpp);
+            Assert.Contains("~__autosimd_skipped", result.Cpp);
+            Assert.DoesNotContain("[&]() {", result.Cpp);
+            Assert.Contains("for (int k = 0; k < index; k = k + 1)", result.Cpp);
+            Assert.Contains("if (__ej_view_Out.Data[index] < 0.0f)", result.Cpp);
+            Assert.DoesNotContain(Marker, result.Cpp);
         }
 
         [Fact]

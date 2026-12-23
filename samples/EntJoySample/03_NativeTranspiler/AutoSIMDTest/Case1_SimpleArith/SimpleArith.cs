@@ -136,8 +136,8 @@
 
     // IJobChunk variants
     // IJobChunk with Cpp/scalar path: validates that the transpiler generates valid C++.
-    // SIMD variant not included: SimdControlFlowGenerator has limitations with
-    // struct field access on gathered values (works best with primitive NativeArray<float>).
+    // SIMD variant not included: AutoSIMD applies to IJobParallelFor kernels;
+    // IJobChunk jobs emit scalar C++.
 
 //     [NativeTranspiler.NativeTranspile]
 //     public struct SimpleArith_Cpp_Chunk : IJobChunk

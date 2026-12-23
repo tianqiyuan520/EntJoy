@@ -9,7 +9,10 @@ namespace EntJoy.ECS
             QueryBuilder query, Span<ulong> scratch)
         {
             // 无过滤时返回"整块参与"，不返回 default——否则"无过滤"和"空块"都表现为长度 0。
-            if ((enabledTypes == null || enabledTypes.Length == 0) && !query.HasRelationshipFilter)
+            bool hasEvents = query.HasStructuralEventFilter;
+            bool hasDisabled = query.Disabled is { Length: > 0 };
+            if ((enabledTypes == null || enabledTypes.Length == 0) && !query.HasRelationshipFilter
+                && !hasEvents && !hasDisabled)
                 return ChunkEnabledMask.All(chunk.EntityCount);
 
             var archetype = chunk.Archetype;
@@ -25,6 +28,27 @@ namespace EntJoy.ECS
                 ulong* bitmap = chunk.GetEnableBitMapPointer(column);
                 if (bitmap == null) continue;
                 for (int word = 0; word < wordCount; word++) combined[word] &= bitmap[word];
+            }
+
+            if (hasDisabled)
+            {
+                var disabled = query.Disabled;
+                for (int i = 0; i < disabled.Length; i++)
+                {
+                    int column = archetype.GetComponentTypeIndex(disabled[i]);
+                    if (column < 0) { combined.Clear(); break; }
+                    ulong* bitmap = chunk.GetEnableBitMapPointer(column);
+                    if (bitmap == null) continue;
+                    for (int word = 0; word < wordCount; word++) combined[word] &= ~bitmap[word];
+                }
+            }
+
+            if (hasEvents)
+            {
+                var added = query.Added ?? Array.Empty<ComponentType>();
+                var removed = query.Removed ?? Array.Empty<ComponentType>();
+                for (int word = 0; word < wordCount; word++)
+                    combined[word] &= archetype.Owner.ComponentEventWord(chunk, word, added, removed);
             }
 
             if (query.HasRelationshipFilter)

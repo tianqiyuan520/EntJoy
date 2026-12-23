@@ -1,4 +1,5 @@
 using System;
+using NativeTranspiler.Analyzer.Common;
 
 namespace NativeTranspiler.Analyzer
 {
@@ -23,7 +24,7 @@ namespace NativeTranspiler.Analyzer
 
         /// <summary>只读访问器会给元素类型加 `const ` 前缀。</summary>
         private static string StripConst(string cppType)
-            => cppType.StartsWith("const ", StringComparison.Ordinal) ? cppType.Substring(6) : cppType;
+            => TextScan.HasPrefix(cppType, "const ") ? cppType.Substring(6) : cppType;
 
         public static bool IsFloat2(string cppType) => StripConst(cppType) == Float2;
         public static bool IsInt2(string cppType) => StripConst(cppType) == Int2;
@@ -74,7 +75,7 @@ namespace NativeTranspiler.Analyzer
         public static string LeafName(string cppType)
         {
             string name = StripConst(cppType);
-            int sep = name.LastIndexOf("::", StringComparison.Ordinal);
+            int sep = TextScan.FindLastSubstring(name, "::");
             return sep >= 0 ? name.Substring(sep + 2) : name;
         }
 

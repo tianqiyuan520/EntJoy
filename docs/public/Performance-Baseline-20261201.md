@@ -430,7 +430,7 @@ ON 比 OFF 慢 **0.06–0.07 ms/帧（+6.5%~8%）**，两次同向。
 | 项 | 原因 |
 |---|---|
 | C++ `tejchid` 臂 | 卡在 `VERIFY coverage tejchid...` 之后（`Initialize` 或紧随的覆盖校验），**与 worker 数无关**：4 / 8 / 12 / 16 全部在 45–120 s 内无输出。官方 runner 以 20 s 超时记录为 `TIMEOUT` 并继续跑其余 8 臂。第三方库 `third_party/tejchid-job-system`（`cppJobSystem` 构造 + `Worker::start` 之后进入 park 等待）的缺陷，本轮未改第三方源码 |
-| `tools/AutoSIMDPerf` | **已删除（2026-12-02）**：被测目标已退役——`samples/EntJoySample/03_NativeTranspiler/AutoSIMDTest/` 下 18 个文件整段注释（文件头注明「禁用：从唯一入口 05_Algorithms/GridSearch 不可达」），`10_SIMD/Cases.cs` 同样，工具里的 `using EntJoySample.AutoSIMDTest;` 指向不存在的命名空间。AutoSIMD 后端的覆盖改由 `JobLibsBenchmark --codegen` 的 `Codegen-Simd` 臂承担（见 A 节 codegen 产物），删掉不损失对照能力 |
+| `tools/AutoSIMDPerf` | **已删除（2026-12-02）**：被测目标已退役——`samples/EntJoySample/03_NativeTranspiler/AutoSIMDTest/` 下 18 个文件整段注释（文件头注明「禁用：从唯一入口 05_Algorithms/GridSearch 不可达」），`09_SIMD/Cases.cs` 同样，工具里的 `using EntJoySample.AutoSIMDTest;` 指向不存在的命名空间。AutoSIMD 后端的覆盖改由 `JobLibsBenchmark --codegen` 的 `Codegen-Simd` 臂承担（见 A 节 codegen 产物），删掉不损失对照能力 |
 | 战场（`ComputeShaderBattleSimulation`） | 战场本体在另一仓库，需先用 Godot 4.7 mono 构建其工程；本轮不跑，也不引用任何战场数字 |
 
 本轮已修复并跑通的工具：`tools/SchedulerOptBenchmark`（改用 `ProjectReference`，见 N 节）、`tools/NativeEntityTileBench`（去掉指向已删类型的 `using`）、`tools/JobSystemStressTest.CSharp`（见 N 节）。

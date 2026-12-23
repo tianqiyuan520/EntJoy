@@ -34,13 +34,14 @@ namespace EntJoy.ECS.JobSystem
                     ref var job = ref ResolveJob<T>(ctx, header);
                     var query = header->jobIsBoxed != 0 ? GetJobBox<T>(ctx, header).Query : default;
                     if (!ChunkJobScheduler.ChunkArrayTable.TryGetValue(ctx, out var chunkTable)) return;
+                    ChunkJobScheduler.ManagedChunkMaskTable.TryGetValue(ctx, out var precomputedMasks);
                     // 绑定 job 所属 World：worker 线程上的 SystemAPI.SendEvent/DefaultWorld 不应串写到其它 World。
                     bool hasWorld = header->eventWorldHandle != IntPtr.Zero;
                     var prevWorld = World.DefaultWorld;
                     if (hasWorld) World.DefaultWorld = (World)GCHandle.FromIntPtr(header->eventWorldHandle).Target;
                     try
                     {
-                        RunChunkRange(chunks, chunkTable, startIndex, count, ref job, header, query);
+                        RunChunkRange(chunks, chunkTable, startIndex, count, ref job, header, query, precomputedMasks);
                     }
                     finally
                     {
@@ -63,7 +64,7 @@ namespace EntJoy.ECS.JobSystem
 
         // 逐块求启用位掩码后执行作业；掩码缓冲优先用调用方给的栈空间，超出才分配。
         private static unsafe void RunChunkRange<T>(ChunkJobData* chunks, Chunk[] chunkTable, int startIndex, int count,
-            ref T job, ChunkContextHeader* header, QueryBuilder query) where T : struct, IJobChunk
+            ref T job, ChunkContextHeader* header, QueryBuilder query, ulong[][] precomputedMasks) where T : struct, IJobChunk
         {
             int end = startIndex + count;
             Span<ulong> scratch = stackalloc ulong[64];
@@ -72,9 +73,19 @@ namespace EntJoy.ECS.JobSystem
                 var cd = chunks + index;
                 var chunk = chunkTable[cd->chunkHandle.ToInt32()];
                 if (chunk.MemoryBlock == nint.Zero) continue;
-                var enabledTypes = ChunkJobScheduler.ResolveEnabledTypes(header, chunk);
-                int words = (enabledTypes.Length > 0 || query.HasRelationshipFilter) ? ChunkEnabledMask.GetWordCount(chunk.EntityCount) : 0;
-                var mask = ChunkJobScheduler.ComputeChunkMask(chunk, enabledTypes, query, words <= scratch.Length ? scratch : new ulong[words]);
+                ChunkEnabledMask mask;
+                if (precomputedMasks != null)
+                {
+                    mask = new ChunkEnabledMask(precomputedMasks[cd->chunkHandle.ToInt32()], chunk.EntityCount);
+                }
+                else
+                {
+                    var enabledTypes = ChunkJobScheduler.ResolveEnabledTypes(header, chunk);
+                    int words = (enabledTypes.Length > 0 || query.HasRelationshipFilter) ? ChunkEnabledMask.GetWordCount(chunk.EntityCount) : 0;
+#pragma warning disable CS9080
+                    mask = ChunkJobScheduler.ComputeChunkMask(chunk, enabledTypes, query, words <= scratch.Length ? scratch : new ulong[words]);
+#pragma warning restore CS9080
+                }
                 if (!mask.HasMatches) continue;
                 job.Execute(new ArchetypeChunk(chunk), mask);
             }

@@ -199,7 +199,7 @@ namespace EntJoy.JobSystem
             if (error != null) throw error;
         }
 
-        private enum ExecutionErrorKind : byte { Argument = 1, Digits, RoundingMode, Overflow }
+        private enum ExecutionErrorKind : byte { Argument = 1, Digits, RoundingMode, Overflow, Arithmetic }
 
         internal static Exception ReadExecutionError(byte* error)
         {
@@ -209,7 +209,7 @@ namespace EntJoy.JobSystem
                 return new InvalidOperationException(Marshal.PtrToStringUTF8((IntPtr)error));
 
             var kind = (ExecutionErrorKind)error[1];
-            if (kind < ExecutionErrorKind.Argument || kind > ExecutionErrorKind.Overflow)
+            if (kind < ExecutionErrorKind.Argument || kind > ExecutionErrorKind.Arithmetic)
                 return new InvalidOperationException(Marshal.PtrToStringUTF8((IntPtr)(error[1] == executionErrorTag ? error + 1 : error)));
 
             string message = Marshal.PtrToStringUTF8((IntPtr)(error + 2));
@@ -218,6 +218,7 @@ namespace EntJoy.JobSystem
                 ExecutionErrorKind.Argument => new ArgumentException(message),
                 ExecutionErrorKind.Digits => new ArgumentOutOfRangeException("digits", message),
                 ExecutionErrorKind.RoundingMode => new ArgumentException(message, "mode"),
+                ExecutionErrorKind.Arithmetic => new ArithmeticException(message),
                 _ => new OverflowException(message)
             };
         }
@@ -432,15 +433,24 @@ namespace EntJoy.JobSystem
             _jobSystem_EndDirectCall(id);
         }
 
-        internal static void Profiler_SetEnabled(int enabled) => _profiler_SetEnabled(enabled);
-        internal static int Profiler_IsEnabled() => _profiler_IsEnabled();
+        internal static void Profiler_SetEnabled(int enabled)
+        {
+            if (_nativeDll == IntPtr.Zero || _profiler_SetEnabled == null) return;
+            _profiler_SetEnabled(enabled);
+        }
+        internal static int Profiler_IsEnabled() =>
+            _nativeDll == IntPtr.Zero || _profiler_IsEnabled == null ? 0 : _profiler_IsEnabled();
         internal static unsafe int Profiler_ReadAll(ProfilerEntry[] buffer, int maxCount)
         {
-            if (buffer == null || buffer.Length == 0) return 0;
+            if (buffer == null || buffer.Length == 0 || _nativeDll == IntPtr.Zero || _profiler_ReadAll == null) return 0;
             int count = Math.Min(maxCount, buffer.Length);
             fixed (ProfilerEntry* ptr = buffer) return _profiler_ReadAll(ptr, count);
         }
-        internal static void Profiler_Clear() => _profiler_Clear();
+        internal static void Profiler_Clear()
+        {
+            if (_nativeDll == IntPtr.Zero || _profiler_Clear == null) return;
+            _profiler_Clear();
+        }
 
         internal static void Trace_SetEnabled(bool enabled) => _trace_SetEnabled(enabled ? 1 : 0);
         internal static bool Trace_IsEnabled() => _trace_IsEnabled() != 0;

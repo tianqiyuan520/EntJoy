@@ -180,7 +180,10 @@ namespace EntJoy.ECS
         public WorldSnapshot TakeSnapshot() => _entityManager.TakeSnapshot();
 
         /// <summary>在临时状态装载并校验完整快照，再切换当前存储。</summary>
-        public void Restore(WorldSnapshot snapshot) => _entityManager.Restore(snapshot);
+        public void Restore(WorldSnapshot snapshot)
+        {
+            _entityManager.Restore(snapshot);
+        }
 
         /// <summary>实体级查询选择器（双组件），支持链式附加过滤条件（WithRelationship/WithEnabled）。</summary>
         /// <example>

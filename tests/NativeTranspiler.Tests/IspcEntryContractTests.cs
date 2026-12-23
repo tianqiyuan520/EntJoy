@@ -141,6 +141,23 @@ public struct Value { public int Number; }
         Assert.DoesNotContain("uniform void", source);
     }
 
+    [Fact]
+    public void StatelessChunkJobDoesNotEmitAnUndefinedContextCast()
+    {
+        var result = GeneratorHarness.EmitForJob(@"using NativeTranspiler; using EntJoy.ECS;
+public struct Value { public int Number; }
+[NativeTranspile(Target=BackendTarget.Ispc)] public struct StatelessChunk : IJobChunk {
+ public void Execute(ArchetypeChunk chunk,in ChunkEnabledMask mask) {
+  var values=chunk.GetComponentDataNativeArray<Value>();
+  for(int i=0;i<values.Length;i++) { var value=values[i]; value.Number=1; values[i]=value; }
+ }
+}");
+        var wrapper = Directory.GetFiles(result.OutputDir, "*StatelessChunk*_wrapper.cpp", SearchOption.AllDirectories).Single();
+        var source = File.ReadAllText(wrapper);
+        Assert.DoesNotContain("reinterpret_cast<__Ctx_", source);
+        Assert.Contains("__chunkData->entityCount", source);
+    }
+
     [Theory]
     [InlineData("2", "++i")]
     [InlineData("0", "i+=2")]

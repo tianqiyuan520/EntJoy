@@ -370,6 +370,8 @@ namespace EntJoy.JobSystem.Managed
         {
             // 空描述符不执行。
             if (task.Runner == null) return;
+            bool profile = task.ProfilerNameHash != 0 && JobProfiler.Enabled;
+            long profileStart = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             // 对齐 Native 回调：设置执行深度，使 EntityManager 的 IsExecutingJob 检测
             // 在 Managed fallback 下同样生效——否则 job 内结构变更会自等待自 → 死锁。
             NativeJobCore.EnterJobExecution();
@@ -387,6 +389,9 @@ namespace EntJoy.JobSystem.Managed
             }
             finally
             {
+                if (profile)
+                    ProfilerRecorder.Record(task.ProfilerNameHash, profileStart, System.Diagnostics.Stopwatch.GetTimestamp(),
+                        Environment.CurrentManagedThreadId, task.ProfilerJobKind);
                 NativeJobCore.ExitJobExecution();
                 // 写声明不在此（tile 级）释放：tile 级释放会与仍在运行的同 ctx tile 竞争，导致 _writerCtx 残留该 ctx
                 // → Complete() 后主线程被误拦。由完成点 ManagedJobHandle.Signal 统一释放（与 Native 侧 Cleanup 一致）。
@@ -432,7 +437,8 @@ namespace EntJoy.JobSystem.Managed
             WakeWorkers(count);
         }
 
-        private static ManagedJobHandle ScheduleDirect<T>(ref T job, JobRunner runner, int count, ManagedJobHandle dependsOn)
+        private static ManagedJobHandle ScheduleDirect<T>(ref T job, JobRunner runner, int count, ManagedJobHandle dependsOn,
+            int profilerKind = 0)
             where T : struct
         {
             var completion = RentCompletion();
@@ -444,7 +450,11 @@ namespace EntJoy.JobSystem.Managed
                 throw;
             }
             completion.HostCtx = NextCtx();
-            var task = new ManagedTileTask(box, runner, JobBoxPool<T>.Release, completion, 0, count);
+            var task = new ManagedTileTask(box, runner, JobBoxPool<T>.Release, completion, 0, count)
+            {
+                ProfilerNameHash = RegisterProfilerName<T>(),
+                ProfilerJobKind = profilerKind
+            };
             Submit(dependsOn, task, 1);
             return new ManagedJobHandle(completion);
         }
@@ -459,7 +469,7 @@ namespace EntJoy.JobSystem.Managed
             long targetTiles = (long)_workerCount * 16;
             int batch = innerBatchCount > 0 ? innerBatchCount : Math.Max(16, (int)((length + targetTiles - 1) / targetTiles));
             int tiles = 1 + (length - 1) / batch;
-            if (tiles == 1) return ScheduleDirect(ref job, ParallelRunner<T>.Run, length, dependsOn);
+            if (tiles == 1) return ScheduleDirect(ref job, ParallelRunner<T>.Run, length, dependsOn, 2);
 
             var completion = RentCompletion();
             int tokens = Math.Min(tiles, executors);
@@ -479,12 +489,26 @@ namespace EntJoy.JobSystem.Managed
                 ReturnCompletion(completion, completion.Generation);
                 throw;
             }
-            var task = new ManagedTileTask(work, ManagedParallelBatchRunner, null, completion, 0, 1);
+            var task = new ManagedTileTask(work, ManagedParallelBatchRunner, null, completion, 0, 1)
+            {
+                ProfilerNameHash = RegisterProfilerName<T>(),
+                ProfilerJobKind = 2
+            };
             Submit(dependsOn, task, tokens);
             return new ManagedJobHandle(completion);
         }
 
         internal delegate void JobRunner(object boxed, int start, int count);
+
+        private static ulong RegisterProfilerName<T>() where T : struct
+        {
+            if (!JobProfiler.Enabled) return 0;
+            Type type = typeof(T);
+            string name = type.FullName ?? type.Name;
+            ulong hash = StableHash.Compute(name);
+            JobProfiler.RegisterJobName(hash, name);
+            return hash;
+        }
 
         private static class JobBoxPool<T> where T : struct
         {

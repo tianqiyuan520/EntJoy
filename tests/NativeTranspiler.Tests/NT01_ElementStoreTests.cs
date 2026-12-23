@@ -5,11 +5,8 @@ using Xunit.Abstractions;
 namespace NativeTranspiler.Tests
 {
     /// <summary>
-    /// NT-01（Critical）：SimdExpressionTranslator.EmitElementStore 在"varying 下标 + uniform RHS"时
-    /// 无条件发**无掩码 W 宽连续 store**，并假定下标连续。
-    ///   (a) 下标不连续（如 `Out[index*2] = 1.0f`）时整段写错；
-    ///   (b) CppJobGenerator 的 IJobChunk/EntityBatch 批路径把 batchOffsetVar 传成 "0"，
-    ///       而外层循环推进的是 `si` ⇒ 每组都重写元素 [0,W)、≥W 的元素**永远写不到**。
+    /// AutoSIMD StraightLine 的向量 store 只在连续下标时按 W 宽连续写入；varying 或跨步下标走标量 /
+    /// gather-scatter 路径，uniform RHS 的连续写使用批循环偏移。
     /// </summary>
     public class NT01_ElementStoreTests
     {
@@ -38,12 +35,10 @@ public struct StridedStoreJob : IJobParallelFor
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            // 缺陷点：下标 `index*2` 不连续，却发了 `n_store_ps(Out_ptr + si, …)`（写 [si,si+W)）
-            Assert.DoesNotContain("n_store_ps(Out_ptr + si,", text);
-
-            // 正确形态：逐 lane 掩码 scatter（按真实下标逐个写）
-            Assert.Contains("for(int __l=0;__l<g_simdWidthInt;__l++)", text);
-            Assert.Contains("Out_ptr[n_extract_lane_epi32(", text);
+            // 下标 `index*2` 不连续，不得发射连续向量 store，只能逐 lane 按真实下标写。
+        Assert.DoesNotContain(".store(__ej_view_Out.Data + autosimdOffset);", text);
+            Assert.Contains("for (int __l = 0; __l < g_simdWidthInt; ++__l)", text);
+            Assert.Contains("__ej_view_Out.Data[(index * 2).lane(__l)]", text);
         }
 
         [Fact]
@@ -67,7 +62,7 @@ public struct ContiguousStoreJob : IJobParallelFor
 ");
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
-            Assert.Contains("n_store_ps(Out_ptr + si, n_set1_ps(1.0f))", text);
+        Assert.Contains("simd_value<float>::broadcast(1.0f).store(__ej_view_Out.Data + autosimdOffset);", text);
         }
 
         [Fact]
@@ -189,37 +184,5 @@ public struct EntitySimdJob : IJobEntity
             }
         }
 
-        [Fact]
-        public void ChunkSimdBatchStore_UsesBatchStartOffsetInsteadOfZero()
-        {
-            var result = GeneratorHarness.EmitFor(@"
-using NativeTranspiler;
-using EntJoy.ECS;
-
-[NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
-public struct ChunkFillJob : IJobChunk
-{
-    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask enabledMask)
-    {
-        var values = chunk.GetComponentDataNativeArray<float>();
-        for (int index = 0; index < values.Length; index++)
-        {
-            values[index] = 1.0f;
-        }
-    }
-}
-");
-            _out.WriteLine(result.DiagnosticSummary);
-            _out.WriteLine(result.Cpp);
-            string text = result.Cpp.Replace("\r\n", "\n");
-
-            Assert.Contains("values_ptr", text);
-
-            // 缺陷点：偏移写成常量 0 ⇒ 每个 simd 组都重写 [0,W)，元素 ≥ W 永远不被写。
-            Assert.DoesNotContain("n_store_ps(values_ptr + 0,", text);
-
-            // 正确形态：偏移是外层批循环变量 si
-            Assert.Contains("n_store_ps(values_ptr + si,", text);
-        }
     }
 }

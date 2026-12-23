@@ -4,9 +4,9 @@ namespace NativeTranspiler.Tests;
 public class SimdReductionMaskTests
 {
     [Theory]
-    [InlineData("<", false)]
-    [InlineData("<=", true)]
-    public void VaryingReductionRetainsEntryMaskAndSafeTripCount(string comparison, bool inclusive)
+    [InlineData("<")]
+    [InlineData("<=")]
+    public void VaryingReductionRetainsEntryMaskAndSafeTripCount(string comparison)
     {
         var result = GeneratorHarness.EmitFor(@"using NativeTranspiler; using EntJoy.JobSystem; using EntJoy.Collections;
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
@@ -28,20 +28,10 @@ public struct MaskedReductionJob : IJobParallelFor {
         Output[index] = best;
     }
 }");
-        if (inclusive)
-        {
-            Assert.Contains("SIMD mask-loop", result.Cpp);
-            Assert.Contains("n_cmp_le_epi32", result.Cpp);
-            Assert.DoesNotContain("maxIter", result.Cpp);
-        }
-        else
-        {
-            Assert.Contains("Varying-bound reduction", result.Cpp);
-            Assert.Matches(@"v_count_\d+ = blend\(simd_value<int>\(0\), simd_end_i - simd_i", result.Cpp);
-            Assert.Matches(@"unsigned maxIter_\d+ = .*hmax\(v_count_\d+ \^ .*0x80000000u", result.Cpp);
-            Assert.Contains("for (unsigned iter", result.Cpp);
-            Assert.Matches(@"__saved_\d+ = __saved_\d+ & simd_mask", result.Cpp);
-        }
+        Assert.Contains("// SIMD mask-loop:", result.Cpp);
+        Assert.Contains($"simd_i {comparison} simd_end_i", result.Cpp);
+        Assert.Contains("simd_mask __autosimd_entry = ", result.Cpp);
+        Assert.DoesNotContain("maxIter", result.Cpp);
         Assert.DoesNotContain("simd_i = simd_max(simd_i", result.Cpp);
         Assert.DoesNotContain("goto __vr_cont_", result.Cpp);
     }
@@ -66,6 +56,7 @@ public struct NearestFallbackJob : IJobParallelFor {
         if (bestIdx != -1) Results[index] = Indices[bestIdx];
     }
 }");
-        Assert.Contains("Uniform-bound reduction", result.Cpp);
+        Assert.Contains("for (int i = 0; (i < Length); ++i)", result.Cpp);
+        Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", result.Cpp);
         Assert.DoesNotMatch(@"n_cmp_eq_epi32\(v_bestIdx\.v, n_set1_epi32\(-1\)\).*break", result.Cpp);
     }}

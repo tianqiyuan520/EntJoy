@@ -135,8 +135,8 @@ public struct LoopBodyFieldJob : IJob {
         public void LiveScalarsAtBudget_ByValue()
         {
             var cpp = Emit(LiveScalarJob(8));
-            MustContain(cpp, "const int S7 = *S7_ptr;", "8 个可按值标量 = 寄存器预算上限 ⇒ 全部按值");
-            MustNotContain(cpp, "const int& S7 = *S7_ptr;", "预算内不得按引用绑定");
+            MustContain(cpp, "const int S7 = __ctx.S7;", "8 个可按值标量 = 寄存器预算上限 ⇒ 全部按值");
+            MustNotContain(cpp, "const int& S7 = __ctx.S7;", "预算内不得按引用绑定");
         }
 
         /// <summary>合格字段数超过启发式上限（9）时采用引用绑定；寄存器分配留给后端。</summary>
@@ -144,9 +144,9 @@ public struct LoopBodyFieldJob : IJob {
         public void LiveScalarsOverBudget_AllByReference()
         {
             var cpp = Emit(LiveScalarJob(9));
-            MustContain(cpp, "const int& S0 = *S0_ptr;", "超出寄存器预算 ⇒ 该 job 全部按引用（一个都不绑）");
-            MustContain(cpp, "const int& S8 = *S8_ptr;", "超出寄存器预算 ⇒ 最后一个也按引用");
-            MustNotContain(cpp, "const int S8 = *S8_ptr;", "超预算时不得部分按值绑定");
+            MustContain(cpp, "const int& S0 = __ctx.S0;", "超出寄存器预算 ⇒ 该 job 全部按引用（一个都不绑）");
+            MustContain(cpp, "const int& S8 = __ctx.S8;", "超出寄存器预算 ⇒ 最后一个也按引用");
+            MustNotContain(cpp, "const int S8 = __ctx.S8;", "超预算时不得部分按值绑定");
         }
 
         private void MustContain(string cpp, string needle, string why)
@@ -170,21 +170,21 @@ public struct LoopBodyFieldJob : IJob {
         public void SingleJob_TripCountAndReadOnlyLoopField_ByValue()
         {
             var cpp = Emit(SingleJob);
-            MustContain(cpp, "const int Length = *Length_ptr;",
+            MustContain(cpp, "const int Length = __ctx.Length;",
                 "单 IJob 路径：参与循环行程数的字段必须按值绑定（否则行程数在编译期不可知）");
-            MustContain(cpp, "const float Scale = *Scale_ptr;",
+            MustContain(cpp, "const float Scale = __ctx.Scale;",
                 "循环体内只读的字段同样按值绑定（按引用会每元素重取指针并解引用）");
-            MustNotContain(cpp, "const int& Length = *Length_ptr;", "行程数字段不得再按引用绑定");
-            MustNotContain(cpp, "const float& Scale = *Scale_ptr;", "循环内只读字段不得再按引用绑定");
+            MustNotContain(cpp, "const int& Length = __ctx.Length;", "行程数字段不得再按引用绑定");
+            MustNotContain(cpp, "const float& Scale = __ctx.Scale;", "循环内只读字段不得再按引用绑定");
         }
 
         [Fact]
         public void BatchJob_TripCountFieldByValue_NotPathBased()
         {
             var cpp = Emit(BatchJob);
-            MustContain(cpp, "const int ChunkSize = *ChunkSize_ptr;",
+            MustContain(cpp, "const int ChunkSize = __ctx.ChunkSize;",
                 "批处理路径中参与行程数的字段同样按值绑定（判据是用途，不是路径）");
-            MustContain(cpp, "const int Bias = *Bias_ptr;",
+            MustContain(cpp, "const int Bias = __ctx.Bias;",
                 "批处理路径中循环体内只读的字段同样按值绑定");
         }
 
@@ -207,13 +207,13 @@ public struct WrittenFieldJob : IJobParallelFor {
         public void BodyWrittenField_StaysByReference()
         {
             var cpp = Emit(WrittenFieldJob);
-            MustContain(cpp, "int& Accum = *Accum_ptr;",
+            MustContain(cpp, "int& Accum = __ctx.Accum;",
                 "被直接写（赋值 / ref 实参）的字段必须按可写引用绑定");
-            MustNotContain(cpp, "const int& Accum = *Accum_ptr;",
+            MustNotContain(cpp, "const int& Accum = __ctx.Accum;",
                 "被写字段的引用不得添加 const");
-            MustNotContain(cpp, "const int Accum = *Accum_ptr;",
+            MustNotContain(cpp, "const int Accum = __ctx.Accum;",
                 "被直接写的字段不得按值绑定");
-            MustContain(cpp, "const int Factor = *Factor_ptr;",
+            MustContain(cpp, "const int Factor = __ctx.Factor;",
                 "同一 job 内只读的字段仍按值绑定");
         }
 
@@ -221,7 +221,7 @@ public struct WrittenFieldJob : IJobParallelFor {
         public void ShadowedFieldName_StaysByReference()
         {
             var cpp = Emit(ShadowJob);
-            MustContain(cpp, "const int& Count = *Count_ptr;",
+            MustContain(cpp, "const int& Count = __ctx.Count;",
                 "被同名局部屏蔽的字段必须保守地保持引用绑定");
         }
 
@@ -242,8 +242,8 @@ public struct WrittenFieldJob : IJobParallelFor {
         public void Gap1_StructTripCountField_StaysByReference()
         {
             var cpp = Emit(StructTripJob);
-            MustContain(cpp, "const NtOpt& Opt = *Opt_ptr;", "超出类型判据的结构体行程数字段保持引用绑定");
-            MustNotContain(cpp, "const NtOpt Opt = *Opt_ptr;", "不得对超出类型判据的结构体按值绑定");
+            MustContain(cpp, "const NtOpt& Opt = __ctx.Opt;", "超出类型判据的结构体行程数字段保持引用绑定");
+            MustNotContain(cpp, "const NtOpt Opt = __ctx.Opt;", "不得对超出类型判据的结构体按值绑定");
         }
 
         /// <summary>边界：非行程数字段的结构体仍按引用（不引入无谓拷贝）。</summary>
@@ -262,7 +262,7 @@ public struct StructNonTripJob : IJob {
 }
 public struct NtOpt { public int Count; public int Mul; public float Pad0; public float Pad1; public float Pad2; }";
             var cpp = Emit(src);
-            MustContain(cpp, "const NtOpt& Opt = *Opt_ptr;", "不参与行程数的结构体字段保持引用绑定");
+            MustContain(cpp, "const NtOpt& Opt = __ctx.Opt;", "不参与行程数的结构体字段保持引用绑定");
         }
 
         /// <summary>同名局部在别的作用域时，字段按符号解析后仍能按值绑定。</summary>
@@ -270,7 +270,7 @@ public struct NtOpt { public int Count; public int Mul; public float Pad0; publi
         public void Gap5_SameNameLocalInOtherScope_DoesNotHideField()
         {
             var cpp = Emit(ScopedShadowJob);
-            MustContain(cpp, "const int Length = *Length_ptr;",
+            MustContain(cpp, "const int Length = __ctx.Length;",
                 "循环条件里的 Length 解析到字段 ⇒ 必须按值绑定（按名字兜底会因嵌套局部而漏掉）");
         }
 
@@ -297,8 +297,10 @@ public struct NtOpt { public int Count; public int Mul; public float Pad0; publi
         public void Gap6_ScalarRestrict_DefaultIsLoopOnly()
         {
             var dflt = Emit(LoopBodyFieldJob);
-            MustContain(dflt, "float* __restrict Scale_ptr", "默认档：循环内字段应加 __restrict");
-            MustNotContain(dflt, "float* __restrict Bias_ptr", "默认档：循环外字段不应加");
+            MustContain(dflt, "const float Scale = __ctx.Scale;", "循环内只读字段直接绑定上下文引用");
+            MustContain(dflt, "const float Bias = __ctx.Bias;", "循环外只读字段同样直接绑定");
+            MustNotContain(dflt, "Scale_ptr", "标量字段不应再生成指针中转");
+            MustNotContain(dflt, "Bias_ptr", "标量字段不应再生成指针中转");
         }
     }
 }

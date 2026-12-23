@@ -5,7 +5,7 @@ namespace NativeTranspiler.Tests
 {
     /// <summary>
     /// NT-11（Critical）：CppChunkStatementTranslator 把 `var e = arr[i];`（arr = chunk 数组）在
-    /// "看起来只读"时**别名**成 `arr_ptr[i]`（省一次拷贝）。但只读判定 `BlockWritesChunkArray`
+    /// "看起来只读"时**别名**成 `__ej_view_arr.Data[i]`（省一次拷贝）。但只读判定 `BlockWritesChunkArray`
     /// 只看 `block.Statements`（直接语句）⇒ 写在 if/for 体内时看不见。
     /// C# 里 `var e = arr[i];` 是**值拷贝**；别名后读的是被改写过的数组（静默错值）。
     ///
@@ -46,8 +46,8 @@ public struct ReassignedIndexJob : IJobChunk
 ");
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
-            Assert.DoesNotContain("arr_ptr[i].V", text);
-            Assert.Contains("e = arr_ptr[i];", text);
+            Assert.DoesNotContain("__ej_view_arr.Data[i].V", text);
+            Assert.Contains("e = __ej_view_arr.Data[i];", text);
         }
 
         [Fact]
@@ -82,9 +82,9 @@ public struct WriteBackAliasJob : IJobChunk
             string text = result.Cpp.Replace("\r\n", "\n");
 
             // 真拷贝不得出现；写回语句必须被省略（否则别名下是自赋值）
-            Assert.DoesNotContain("auto e = arr_ptr[i];", text);
-            Assert.DoesNotContain("arr_ptr[i] = e;", text);
-            Assert.Contains("arr_ptr[i].V", text);
+            Assert.DoesNotContain("auto e = __ej_view_arr.Data[i];", text);
+            Assert.DoesNotContain("__ej_view_arr.Data[i] = e;", text);
+            Assert.Contains("__ej_view_arr.Data[i].V", text);
         }
 
         [Fact]
@@ -123,8 +123,8 @@ public struct AliasTwoLocalsJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            Assert.Contains("e = arr_ptr[k];", text);
-            Assert.Contains("Result_ptr[k] = e.V;", text);
+            Assert.Contains("e = __ej_view_arr.Data[k];", text);
+            Assert.Contains("__ej_view_Result.Data[k] = e.V;", text);
         }
 
         [Fact]
@@ -161,8 +161,8 @@ public struct AliasThenBindJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            Assert.Contains("e = arr_ptr[k];", text);
-            Assert.Contains("Result_ptr[k] = e.V;", text);
+            Assert.Contains("e = __ej_view_arr.Data[k];", text);
+            Assert.Contains("__ej_view_Result.Data[k] = e.V;", text);
         }
 
         [Fact]
@@ -201,8 +201,8 @@ public struct AliasNestedBindJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            Assert.Contains("e = arr_ptr[k];", text);
-            Assert.Contains("Result_ptr[k] = e.V;", text);
+            Assert.Contains("e = __ej_view_arr.Data[k];", text);
+            Assert.Contains("__ej_view_Result.Data[k] = e.V;", text);
         }
 
         [Fact]
@@ -236,8 +236,8 @@ public struct AliasFieldWriteJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            Assert.Contains("e = arr_ptr[k];", text);
-            Assert.Contains("Result_ptr[k] = e.V;", text);
+            Assert.Contains("e = __ej_view_arr.Data[k];", text);
+            Assert.Contains("__ej_view_Result.Data[k] = e.V;", text);
         }
 
         [Fact]
@@ -290,9 +290,9 @@ public struct LExprCtxJob : IJobChunk
                 string text = result.Cpp.Replace("\r\n", "\n");
                 Assert.True(text.Contains("LExprCtxJob_Execute"),
                     GeneratorHarness.Fail(result, $"[{name}] 形状没有被生成 ⇒ 断言是空跑"));
-                Assert.True(text.Contains("float e = arr_ptr[k];"),
+                Assert.True(text.Contains("float e = __ej_view_arr.Data[k];"),
                     GeneratorHarness.Fail(result, $"[{name}] 同一列在表达式里被写 ⇒ 必须是真拷贝：{body}"));
-                Assert.True(text.Contains("Result_ptr[k] = e + sum;"),
+                Assert.True(text.Contains("__ej_view_Result.Data[k] = e + sum;"),
                     GeneratorHarness.Fail(result, $"[{name}] 必须读拷贝 e：{body}"));
             }
         }
@@ -331,9 +331,9 @@ public struct RefAliasJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            Assert.True(text.Contains("LRefPod e = arr_ptr[k];"),
+            Assert.True(text.Contains("LRefPod e = __ej_view_arr.Data[k];"),
                 GeneratorHarness.Fail(result, "引用别名会写到同一列 ⇒ 必须退回真拷贝"));
-            Assert.Contains("Result_ptr[k] = e.V;", text);
+            Assert.Contains("__ej_view_Result.Data[k] = e.V;", text);
         }
 
         [Fact]
@@ -369,9 +369,9 @@ public struct InvocationBaseJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            Assert.True(text.Contains("LInvPod e = arr_ptr[k];"),
+            Assert.True(text.Contains("LInvPod e = __ej_view_arr.Data[k];"),
                 GeneratorHarness.Fail(result, "直接调用为基的写也改同一列 ⇒ 必须退回真拷贝"));
-            Assert.Contains("Result_ptr[k] = e.V;", text);
+            Assert.Contains("__ej_view_Result.Data[k] = e.V;", text);
         }
 
         [Fact]
@@ -439,9 +439,9 @@ public struct LMatrixJob : IJobChunk
 
                     Assert.True(text.Contains("LMatrixJob_Execute"),
                         GeneratorHarness.Fail(result, $"{label} 形状没有被生成 ⇒ 断言是空跑"));
-                    Assert.True(text.Contains("float e = arr_ptr[k];"),
+                    Assert.True(text.Contains("float e = __ej_view_arr.Data[k];"),
                         GeneratorHarness.Fail(result, $"{label} 同一列被写 ⇒ 必须是真拷贝"));
-                    Assert.True(text.Contains("Result_ptr[k] = e + sum;"),
+                    Assert.True(text.Contains("__ej_view_Result.Data[k] = e + sum;"),
                         GeneratorHarness.Fail(result, $"{label} 必须读拷贝 e"));
                 }
 
@@ -469,7 +469,7 @@ public struct LMatrixRoJob : IJobChunk
 }
 ");
                 string controlText = control.Cpp.Replace("\r\n", "\n");
-                Assert.True(controlText.Contains("Result_ptr[k] = arr_ptr[k] + 1.0f;"),
+                Assert.True(controlText.Contains("__ej_view_Result.Data[k] = __ej_view_arr.Data[k] + 1.0f;"),
                     GeneratorHarness.Fail(control, $"[{binding}] 只读形态必须保留别名（否则是无谓的性能回退）"));
             }
         }
@@ -508,11 +508,11 @@ public struct AliasInsideIfJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            // 缺陷点：`e` 被别名成 `arr_ptr[i]` ⇒ 读到的是 if 里刚写过的值（C# 是值拷贝）
-            Assert.DoesNotContain("arr_ptr[i].V", text);
+            // 缺陷点：`e` 被别名成 `__ej_view_arr.Data[i]` ⇒ 读到的是 if 里刚写过的值（C# 是值拷贝）
+            Assert.DoesNotContain("__ej_view_arr.Data[i].V", text);
 
             // 正确形态：保留真拷贝 + 后续用 e
-            Assert.Contains("e = arr_ptr[i];", text);
+            Assert.Contains("e = __ej_view_arr.Data[i];", text);
             Assert.Contains("= e.V;", text);
         }
 
@@ -548,8 +548,8 @@ public struct AliasInsideForJob : IJobChunk
 ");
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
-            Assert.DoesNotContain("arr_ptr[i].V", text);
-            Assert.Contains("e = arr_ptr[i];", text);
+            Assert.DoesNotContain("__ej_view_arr.Data[i].V", text);
+            Assert.Contains("e = __ej_view_arr.Data[i];", text);
         }
 
         [Fact]
@@ -580,7 +580,7 @@ public struct ReadOnlyAliasJob : IJobChunk
 ");
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
-            Assert.Contains("Result_ptr[i] = arr_ptr[i].V;", text);
+            Assert.Contains("__ej_view_Result.Data[i] = __ej_view_arr.Data[i].V;", text);
         }
 
         [Fact]
@@ -612,10 +612,9 @@ public struct SideEffectIndexJob : IJobChunk
             _out.WriteLine(result.Cpp);
             string text = result.Cpp.Replace("\r\n", "\n");
 
-            // 别名会把 `cursor++` 推迟到每次使用 ⇒ 副作用重复求值
-            Assert.DoesNotContain("arr_ptr[cursor++].V", text);
-            Assert.Contains("e = arr_ptr[([&]()", text);
-            Assert.Contains("auto&& __ej_target = cursor;", text);
+            // 直接按 C# 的左值/副作用顺序发出，不通过额外别名重复求值。
+            Assert.DoesNotContain("__ej_view_arr.Data[cursor++].V", text);
+            Assert.Contains("LPod4 e = __ej_view_arr.Data[cursor++];", text);
         }
     }
 }

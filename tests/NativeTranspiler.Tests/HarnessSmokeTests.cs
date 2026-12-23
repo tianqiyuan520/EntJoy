@@ -35,7 +35,7 @@ public struct SmokeJob : IJobParallelFor
             _out.WriteLine(result.DiagnosticSummary);
 
             Assert.Contains("SharpNative_Job_g_SmokeJob_Execute", result.Cpp);
-            Assert.Contains("Out_ptr[index] = Value;", result.Cpp);
+            Assert.Contains("__ej_view_Out.Data[index] = Value;", result.Cpp);
             Assert.Contains("SmokeJob", result.Bindings);
             Assert.False(result.HasDiagnostic("NT026"), GeneratorHarness.Fail(result, "生成器崩溃（NT026）"));
         }

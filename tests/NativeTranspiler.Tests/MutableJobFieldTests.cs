@@ -30,8 +30,10 @@ public static class Helpers { public static void Advance(ref int n) { n++; } }
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
         var implementation = File.ReadAllText(Path.Combine(result.OutputDir,
             "SharpNative_Job_MutationProbe_MutableJob_Execute.cpp"));
-        Assert.Contains("int& Counter = *Counter_ptr;", implementation);
-        Assert.Contains("MutationProbe::Cursor& Position = *Position_ptr;", implementation);
+        string context = "__ctx.Counter";
+        string position = "__ctx.Position";
+        Assert.Contains($"int& Counter = {context};", implementation);
+        Assert.Contains($"MutationProbe::Cursor& Position = {position};", implementation);
         Assert.DoesNotContain("const int& Counter", implementation);
         Assert.DoesNotContain("const MutationProbe::Cursor& Position", implementation);
     }

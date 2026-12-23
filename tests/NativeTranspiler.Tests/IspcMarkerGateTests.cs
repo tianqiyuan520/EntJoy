@@ -11,7 +11,7 @@ namespace NativeTranspiler.Tests
     /// 两起历史事故同类）。现必须写 `__ENTJOY_UNSUPPORTED_STMT__…` 标记，
     /// 由 NativeTranspiler.Tasks 的 NativeCompileTask.CheckGeneratedMarkers 让构建失败。
     ///
-    /// 现场：Analyzer/Ispc/IspcStatementTranslator.cs 的 GenerateSendEventIspc（非对象创建实参分支）。
+    /// 现场：Analyzer/Ispc/Statements/IspcStatementTranslator.cs 的 GenerateSendEventIspc（非对象创建实参分支）。
     /// 契约见 docs/public/NativeTranspiler-Boundaries-and-Diagnostics.md。
     /// </summary>
     public class IspcMarkerGateTests

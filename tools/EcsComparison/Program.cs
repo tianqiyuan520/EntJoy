@@ -853,6 +853,7 @@ public class SystemComparison
             var e = sharedWorld.EntityManager.NewEntity(typeof(A), typeof(B), typeof(Material), typeof(Flag));
             // 全部同值、全部启用：两条过滤臂都命中全部实体，与被测的不过滤臂工作量相同。
             sharedWorld.EntityManager.SetSharedComponent(e, new Material { Value = 1 });
+            if ((i & 4095) == 4095) sharedWorld.EntityManager.CompactChunks();
         }
         // 变更过滤两臂：changedWorld 逐实体写一次 A 把变更位点亮（全命中），cleanWorld 清掉（全不命中）。
         changedWorld = new EntWorld("changed", threadSafe: false);

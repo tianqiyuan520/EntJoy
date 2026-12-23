@@ -32,6 +32,10 @@ namespace NativeTranspiler.Analyzer.Common
         {
             // System.Math / System.MathF
             ["System.Math.Abs"] = ApiKind.SystemMath, ["System.MathF.Abs"] = ApiKind.SystemMath,
+            ["System.Math.Sign"] = ApiKind.SystemMath,
+            ["System.MathF.Sign"] = ApiKind.SystemMath,
+            ["System.Math.IEEERemainder"] = ApiKind.SystemMath,
+            ["System.MathF.IEEERemainder"] = ApiKind.SystemMath,
             ["System.Math.Acos"] = ApiKind.SystemMath, ["System.MathF.Acos"] = ApiKind.SystemMath,
             ["System.Math.Asin"] = ApiKind.SystemMath, ["System.MathF.Asin"] = ApiKind.SystemMath,
             ["System.Math.Atan"] = ApiKind.SystemMath, ["System.MathF.Atan"] = ApiKind.SystemMath,
@@ -128,6 +132,63 @@ namespace NativeTranspiler.Analyzer.Common
                || SymbolEqualityComparer.Default.Equals(method.ContainingType, compilation.GetTypeByMetadataName(Config.TypeArchetypeChunk))
                && (Config.IsChunkArrayAccess(method.Name)
                    || method.Name == Config.GetEnableBitMapPtr);
+
+        internal static bool IsNativeArrayLength(ISymbol? symbol)
+            => symbol is IPropertySymbol { Name: "Length" } property
+                && property.ContainingType != null
+                && NativeTranspiler.IsEntJoyContainerNamed(property.ContainingType, Config.NativeArray);
+
+        internal static bool IsLengthProperty(ISymbol? symbol)
+            => symbol is IPropertySymbol { Name: "Length" };
+
+        internal static bool IsSpanOrNativeContainerLength(ISymbol? symbol)
+            => symbol is IPropertySymbol { Name: "Length" } property
+                && property.ContainingType is { } owner
+                && (owner.Name is "Span" or "ReadOnlySpan"
+                    || NativeTranspiler.IsEntJoyNativeContainerType(owner));
+
+        internal static bool IsChunkCount(ISymbol? symbol)
+            => symbol is IPropertySymbol { Name: Config.Count } property
+                && property.ContainingType?.ToDisplayString() == Config.TypeArchetypeChunk;
+
+        internal static bool IsChunkMaskLength(ISymbol? symbol)
+            => symbol is IPropertySymbol { Name: "Length" } property
+                && property.ContainingType?.ToDisplayString() == Config.TypeChunkEnabledMask;
+
+        internal static bool IsChunkMaskBits(ISymbol? symbol)
+            => symbol is IPropertySymbol property
+                && property.Name == Config.Bits
+                && property.ContainingType?.ToDisplayString() == Config.TypeChunkEnabledMask;
+
+        internal static bool IsNativeArrayGetUnsafePtr(ISymbol? symbol)
+            => symbol is IMethodSymbol method
+                && method.Name == Config.GetUnsafePtr
+                && method.Parameters.Length == 0
+                && method.ContainingType != null
+                && NativeTranspiler.IsEntJoyContainerNamed(method.ContainingType, Config.NativeArray);
+
+        internal static bool IsNativeArrayPointerAccess(ISymbol? symbol)
+            => symbol is IMethodSymbol method
+                && method.Name is Config.GetUnsafePtr or "GetUnsafeReadOnlyPtr" or "AsRef" or "GetRef"
+                && method.ContainingType != null
+                && NativeTranspiler.IsEntJoyContainerNamed(method.ContainingType, Config.NativeArray);
+
+        internal static bool IsInterlockedAtomic(ISymbol? symbol)
+            => symbol is IMethodSymbol method
+                && method.ContainingType?.ToDisplayString() == "System.Threading.Interlocked"
+                && method.Name is Config.Increment or Config.Decrement or Config.Add
+                    or Config.Exchange or Config.CompareExchange;
+
+        internal static bool IsUnsafeUtilityArrayElementAsRef(ISymbol? symbol)
+            => symbol is IMethodSymbol method
+                && method.Name == Config.ArrayElementAsRef
+                && method.ContainingType?.ToDisplayString() == "EntJoy.Collections.UnsafeUtility";
+
+        internal static bool IsSendEvent(ISymbol? symbol)
+            => symbol is IMethodSymbol method
+                && method.Name == Config.SendEvent
+                && method.TypeArguments.Length == 1
+                && method.ContainingType?.ToDisplayString() is Config.TypeSystemAPI or Config.TypeWorld;
 
     }
 }

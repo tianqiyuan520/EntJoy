@@ -10,6 +10,11 @@ namespace NativeTranspiler.Analyzer.Common
         // 容器 / 数值类型名
         public const string NativeList = "NativeList";
         public const string NativeArray = "NativeArray";
+        public const string NativeReference = "NativeReference";
+        public const string NativeHashMap = "NativeHashMap";
+        public const string NativeHashSet = "NativeHashSet";
+        public const string NativeQueue = "NativeQueue";
+        public const string NativeRingQueue = "NativeRingQueue";
         public const string UnsafeList = "UnsafeList";
         public const string Span = "Span";
         // 成员名（判据 = 容器类型已由全名确定，成员按名匹配）
@@ -19,6 +24,16 @@ namespace NativeTranspiler.Analyzer.Common
         public const string Bits = "Bits";
         public const string Count = "Count";
         public const string Length = "Length";
+        public const string Value = "Value";
+        public const string Capacity = "Capacity";
+        public const string TryGetValue = "TryGetValue";
+        public const string ContainsKey = "ContainsKey";
+        public const string Contains = "Contains";
+        public const string TryPeek = "TryPeek";
+        public const string IsEmpty = "IsEmpty";
+        public const string IsFull = "IsFull";
+        public const string IsCreated = "IsCreated";
+        public const string GetUnsafeEntriesPtr = "GetUnsafeEntriesPtr";
         public const string UlongCount = "UlongCount";
         public const string Increment = "Increment";
         public const string Decrement = "Decrement";
@@ -94,7 +109,7 @@ namespace NativeTranspiler.Analyzer.Common
 
         /// <summary>把类型全名化简为生成物里实际出现的标识符（命名空间本身保持原样）。</summary>
         public static string CouplingToken(string fullName) =>
-            fullName == NamespaceEntJoyECS ? fullName : fullName.Substring(fullName.LastIndexOf('.') + 1);
+            fullName == NamespaceEntJoyECS ? fullName : fullName.Substring(TextScan.FindLastChar(fullName, '.') + 1);
 
         // Attribute 名
         public const string NativeTranspileAttribute = "NativeTranspileAttribute";

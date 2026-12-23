@@ -284,6 +284,12 @@ public static class FallibleMath
         for (int i = 0; i < count; i++) output[i] = input[i] + 1;
     }
 
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void StridedCopyAndAdd(NativeArray<int> input, NativeArray<int> output, int count)
+    {
+        for (int i = 0; i < count; i += 2) output[i] = input[i] + 1;
+    }
+
 #if ENTJOY_FIXTURE_ISPC
     [NativeTranspile(Target = BackendTarget.Ispc)]
     public static void IspcCopyAndAdd(NativeArray<int> input, NativeArray<int> output, int count)
@@ -311,6 +317,126 @@ public static class FallibleMath
             output[h] = best;
         }
     }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void FillWithScalarAbs(NativeArray<int> output, int count, int value)
+    {
+        int absolute = Math.Abs(value);
+        for (int i = 0; i < count; i++) output[i] = absolute + i;
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void FillByForEach(NativeArray<int> input, NativeArray<int> output, int count)
+    {
+        foreach (int value in input)
+        {
+            for (int i = 0; i < count; i++) output[i] = value + i;
+        }
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void FillBySwitch(NativeArray<int> output, int count, int mode)
+    {
+        switch (mode)
+        {
+            case 0:
+                for (int i = 0; i < count; i++) output[i] = i + 1;
+                break;
+            default:
+                for (int i = 0; i < count; i++) output[i] = i + 2;
+                break;
+        }
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void FillSwitchInLoop(NativeArray<int> output, int count, int mode)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            switch (mode)
+            {
+                case 0:
+                    output[i] = i + 5;
+                    break;
+                default:
+                    output[i] = i + 6;
+                    break;
+            }
+        }
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void FillUnchecked(NativeArray<int> output, int count)
+    {
+        unchecked
+        {
+            for (int i = 0; i < count; i++) output[i] = i + 3;
+        }
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static unsafe void FillUnsafe(NativeArray<int> output, int count)
+    {
+        unsafe
+        {
+            for (int i = 0; i < count; i++) output[i] = i + 4;
+        }
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void ApplySign(NativeArray<int> values, int count)
+    {
+        for (int i = 0; i < count; i++) values[i] = Math.Sign(values[i]);
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void ApplyAbsI(NativeArray<int> input, NativeArray<int> output, int count)
+    {
+        for (int i = 0; i < count; i++) output[i] = Math.Abs(input[i]);
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void RoundValues(NativeArray<float> input, NativeArray<float> output, int count, int digits)
+    {
+        for (int i = 0; i < count; i++) output[i] = MathF.Round(input[i], digits);
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void RoundValuesWithMode(NativeArray<float> input, NativeArray<float> output, int count, int mode)
+    {
+        for (int i = 0; i < count; i++) output[i] = MathF.Round(input[i], (MidpointRounding)mode);
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void ClampValues(NativeArray<int> input, NativeArray<int> output, int count, int min, int max)
+    {
+        for (int i = 0; i < count; i++) output[i] = Math.Clamp(input[i], min, max);
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void ApplySignF(NativeArray<float> input, NativeArray<int> output, int count)
+    {
+        for (int i = 0; i < count; i++) output[i] = Math.Sign(input[i]);
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void ShiftedCopy(NativeArray<int> input, NativeArray<int> output, int count)
+    {
+        for (int i = 0; i < count; i++) output[i + 1] = input[i + 1] + 1;
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void RemainderValues(NativeArray<double> input, NativeArray<double> output, int count)
+    {
+        for (int i = 0; i < count; i++) output[i] = Math.IEEERemainder(input[i], 3.0);
+    }
+
+    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
+    public static void RemainderValuesF(NativeArray<float> input, NativeArray<float> output, int count)
+    {
+        for (int i = 0; i < count; i++) output[i] = MathF.IEEERemainder(input[i], 3.0f);
+    }
+
 }
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
@@ -361,7 +487,9 @@ internal static unsafe class MathematicsParityFixture
     internal static void Run()
     {
         CheckStaticLoops();
+        CheckRemainder();
         CheckLoopAliasing();
+        CheckShiftedSameView();
         CheckFallibleMath();
         const int count = 1031;
         float negativeZero = BitConverter.Int32BitsToSingle(int.MinValue);
@@ -519,6 +647,36 @@ internal static unsafe class MathematicsParityFixture
         }
     }
 
+    private static void CheckRemainder()
+    {
+        using var nativeInput = new NativeArray<double>(17);
+        using var managedInput = new NativeArray<double>(17);
+        using var nativeOutput = new NativeArray<double>(17);
+        using var managedOutput = new NativeArray<double>(17);
+        var nativeInputValues = nativeInput.AsSpan();
+        var managedInputValues = managedInput.AsSpan();
+        for (int i = 0; i < 17; i++)
+            nativeInputValues[i] = managedInputValues[i] = (i - 8) * 0.7;
+        NativeExports.RemainderValues(nativeInput, nativeOutput, 17);
+        FallibleMath.RemainderValues(managedInput, managedOutput, 17);
+        for (int i = 0; i < 17; i++)
+            if (Math.Abs(nativeOutput[i] - managedOutput[i]) > 1e-12)
+                throw new Exception($"RemainderValues mismatch at {i}: {nativeOutput[i]}/{managedOutput[i]}.");
+        using var nativeFloatInput = new NativeArray<float>(17);
+        using var managedFloatInput = new NativeArray<float>(17);
+        using var nativeFloatOutput = new NativeArray<float>(17);
+        using var managedFloatOutput = new NativeArray<float>(17);
+        var nativeFloatValues = nativeFloatInput.AsSpan();
+        var managedFloatValues = managedFloatInput.AsSpan();
+        for (int i = 0; i < 17; i++)
+            nativeFloatValues[i] = managedFloatValues[i] = (i - 8) * 0.7f;
+        NativeExports.RemainderValuesF(nativeFloatInput, nativeFloatOutput, 17);
+        FallibleMath.RemainderValuesF(managedFloatInput, managedFloatOutput, 17);
+        for (int i = 0; i < 17; i++)
+            if (Math.Abs(nativeFloatOutput[i] - managedFloatOutput[i]) > 1e-6f)
+                throw new Exception($"RemainderValuesF mismatch at {i}: {nativeFloatOutput[i]}/{managedFloatOutput[i]}.");
+    }
+
     private static void CheckStaticLoops()
     {
         foreach (int count in new[] { -17, 0, 1, 7, 8, 9, 19 })
@@ -539,11 +697,299 @@ internal static unsafe class MathematicsParityFixture
             FallibleMath.FillRange(managed, 3, count, -31);
             if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
                 throw new Exception($"FillRange changed the loop at count {count}.");
+            NativeExports.FillWithScalarAbs(native, count, -5);
+            FallibleMath.FillWithScalarAbs(managed, count, -5);
+            if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
+                throw new Exception($"FillWithScalarAbs changed the loop at count {count}.");
+            using var nativeForEach = new NativeArray<int>(20);
+            using var managedForEach = new NativeArray<int>(20);
+            NativeExports.FillByForEach(native, nativeForEach, count);
+            FallibleMath.FillByForEach(managed, managedForEach, count);
+            if (!nativeForEach.AsSpan().SequenceEqual(managedForEach.AsSpan()))
+                throw new Exception($"FillByForEach changed the loop at count {count}.");
+            NativeExports.FillBySwitch(native, count, 0);
+            FallibleMath.FillBySwitch(managed, count, 0);
+            if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
+                throw new Exception($"FillBySwitch mode 0 changed the loop at count {count}.");
+            NativeExports.FillBySwitch(native, count, 1);
+            FallibleMath.FillBySwitch(managed, count, 1);
+            if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
+                throw new Exception($"FillBySwitch default changed the loop at count {count}.");
+            NativeExports.FillSwitchInLoop(native, count, 0);
+            FallibleMath.FillSwitchInLoop(managed, count, 0);
+            if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
+                throw new Exception($"FillSwitchInLoop mode 0 changed the loop at count {count}.");
+            NativeExports.FillSwitchInLoop(native, count, 1);
+            FallibleMath.FillSwitchInLoop(managed, count, 1);
+            if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
+                throw new Exception($"FillSwitchInLoop default changed the loop at count {count}.");
+            NativeExports.FillUnchecked(native, count);
+            FallibleMath.FillUnchecked(managed, count);
+            if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
+                throw new Exception($"FillUnchecked changed the loop at count {count}.");
+            NativeExports.FillUnsafe(native, count);
+            FallibleMath.FillUnsafe(managed, count);
+            if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
+                throw new Exception($"FillUnsafe changed the loop at count {count}.");
+            var signNative = native.AsSpan();
+            var signManaged = managed.AsSpan();
+            for (int i = 0; i < signNative.Length; i++) signNative[i] = signManaged[i] = i % 5 - 2;
+            NativeExports.ApplySign(native, count);
+            FallibleMath.ApplySign(managed, count);
+            if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
+                throw new Exception($"ApplySign changed the loop at count {count}.");
+            using var signNativeInput = new NativeArray<float>(20);
+            using var signManagedInput = new NativeArray<float>(20);
+            using var signNativeOutput = new NativeArray<int>(20);
+            using var signManagedOutput = new NativeArray<int>(20);
+            var signNativeInputValues = signNativeInput.AsSpan();
+            var signManagedInputValues = signManagedInput.AsSpan();
+            for (int i = 0; i < signNativeInputValues.Length; i++)
+                signNativeInputValues[i] = signManagedInputValues[i] = i % 5 - 2;
+            NativeExports.ApplySignF(signNativeInput, signNativeOutput, count);
+            FallibleMath.ApplySignF(signManagedInput, signManagedOutput, count);
+            if (!signNativeOutput.AsSpan().SequenceEqual(signManagedOutput.AsSpan()))
+                throw new Exception($"ApplySignF changed the loop at count {count}.");
+            using var absNativeOutput = new NativeArray<int>(20);
+            using var absManagedOutput = new NativeArray<int>(20);
+            var absNativeValues = native.AsSpan();
+            var absManagedValues = managed.AsSpan();
+            var absNativeResults = absNativeOutput.AsSpan();
+            var absManagedResults = absManagedOutput.AsSpan();
+            for (int i = 0; i < absNativeValues.Length; i++)
+            {
+                absNativeValues[i] = absManagedValues[i] = (i % 7 - 3) * 12345;
+                absNativeResults[i] = absManagedResults[i] = -777;
+            }
+            NativeExports.ApplyAbsI(native, absNativeOutput, count);
+            FallibleMath.ApplyAbsI(managed, absManagedOutput, count);
+            for (int i = 0; i < absNativeResults.Length; i++)
+            {
+                int expected = i < count ? Math.Abs(absManagedValues[i]) : -777;
+                if (absNativeResults[i] != expected || absManagedResults[i] != expected)
+                    throw new Exception($"ApplyAbsI changed the loop at count {count}, index {i}.");
+            }
+            using var roundNativeInput = new NativeArray<float>(20);
+            using var roundManagedInput = new NativeArray<float>(20);
+            using var roundNativeOutput = new NativeArray<float>(20);
+            using var roundManagedOutput = new NativeArray<float>(20);
+            var roundNativeValues = roundNativeInput.AsSpan();
+            var roundManagedValues = roundManagedInput.AsSpan();
+            var roundNativeResults = roundNativeOutput.AsSpan();
+            var roundManagedResults = roundManagedOutput.AsSpan();
+            int roundDigits = count < 0 ? 0 : count % 7;
+            for (int i = 0; i < roundNativeValues.Length; i++)
+            {
+                roundNativeValues[i] = roundManagedValues[i] = (i % 17 - 8) * 0.375f;
+                roundNativeResults[i] = roundManagedResults[i] = -777f;
+            }
+            NativeExports.RoundValues(roundNativeInput, roundNativeOutput, count, roundDigits);
+            FallibleMath.RoundValues(roundManagedInput, roundManagedOutput, count, roundDigits);
+            for (int i = 0; i < roundNativeResults.Length; i++)
+            {
+                float expected = i < count ? MathF.Round(roundManagedValues[i], roundDigits) : -777f;
+                if (roundNativeResults[i] != expected || roundManagedResults[i] != expected)
+                    throw new Exception($"RoundValues changed the loop at count {count}, digits {roundDigits}, index {i}.");
+            }
+            using var modeNativeInput = new NativeArray<float>(20);
+            using var modeManagedInput = new NativeArray<float>(20);
+            using var modeNativeOutput = new NativeArray<float>(20);
+            using var modeManagedOutput = new NativeArray<float>(20);
+            var modeNativeValues = modeNativeInput.AsSpan();
+            var modeManagedValues = modeManagedInput.AsSpan();
+            var modeNativeResults = modeNativeOutput.AsSpan();
+            var modeManagedResults = modeManagedOutput.AsSpan();
+            int roundMode = count < 0 ? 0 : count % 5;
+            for (int i = 0; i < modeNativeValues.Length; i++)
+            {
+                modeNativeValues[i] = modeManagedValues[i] = (i % 17 - 8) * 0.3125f + (i % 5 == 0 ? 0.5f : 0f);
+                modeNativeResults[i] = modeManagedResults[i] = -777f;
+            }
+            NativeExports.RoundValuesWithMode(modeNativeInput, modeNativeOutput, count, roundMode);
+            FallibleMath.RoundValuesWithMode(modeManagedInput, modeManagedOutput, count, roundMode);
+            for (int i = 0; i < modeNativeResults.Length; i++)
+            {
+                float expected = i < count ? MathF.Round(modeManagedValues[i], (MidpointRounding)roundMode) : -777f;
+                if (modeNativeResults[i] != expected || modeManagedResults[i] != expected)
+                    throw new Exception($"RoundValuesWithMode changed the loop at count {count}, mode {roundMode}, index {i}.");
+            }
+            using var clampNativeInput = new NativeArray<int>(20);
+            using var clampManagedInput = new NativeArray<int>(20);
+            using var clampNativeOutput = new NativeArray<int>(20);
+            using var clampManagedOutput = new NativeArray<int>(20);
+            var clampNativeValues = clampNativeInput.AsSpan();
+            var clampManagedValues = clampManagedInput.AsSpan();
+            var clampNativeResults = clampNativeOutput.AsSpan();
+            var clampManagedResults = clampManagedOutput.AsSpan();
+            int clampMinimum = -300 + count;
+            int clampMaximum = 300 + count;
+            for (int i = 0; i < clampNativeValues.Length; i++)
+            {
+                clampNativeValues[i] = clampManagedValues[i] = (i % 17 - 8) * 100;
+                clampNativeResults[i] = clampManagedResults[i] = -777;
+            }
+            NativeExports.ClampValues(clampNativeInput, clampNativeOutput, count, clampMinimum, clampMaximum);
+            FallibleMath.ClampValues(clampManagedInput, clampManagedOutput, count, clampMinimum, clampMaximum);
+            for (int i = 0; i < clampNativeResults.Length; i++)
+            {
+                int expected = i < count ? Math.Clamp(clampManagedValues[i], clampMinimum, clampMaximum) : -777;
+                if (clampNativeResults[i] != expected || clampManagedResults[i] != expected)
+                    throw new Exception($"ClampValues changed the loop at count {count}, index {i}.");
+            }
             NativeExports.CopyAndAdd(native.GetSubArray(0, 19), native.GetSubArray(1, 19), 19);
             FallibleMath.CopyAndAdd(managed.GetSubArray(0, 19), managed.GetSubArray(1, 19), 19);
             if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
                 throw new Exception("CopyAndAdd changed the result for overlapping views.");
         }
+
+        using var nanInput = new NativeArray<float>(1);
+        using var nanOutput = new NativeArray<int>(1);
+        nanInput.AsSpan()[0] = float.NaN;
+        bool threwArithmetic = false;
+        try
+        {
+            NativeExports.ApplySignF(nanInput, nanOutput, 1);
+        }
+        catch (ArithmeticException)
+        {
+            threwArithmetic = true;
+        }
+        if (!threwArithmetic)
+            throw new Exception("ApplySignF did not throw ArithmeticException for NaN.");
+        using var partialNanInput = new NativeArray<float>(20);
+        using var partialNanOutput = new NativeArray<int>(20);
+        var partialNanValues = partialNanInput.AsSpan();
+        var partialNanResults = partialNanOutput.AsSpan();
+        for (int i = 0; i < partialNanValues.Length; i++)
+        {
+            partialNanValues[i] = i % 5 - 2;
+            partialNanResults[i] = -777;
+        }
+        partialNanValues[9] = float.NaN;
+        bool partialThrewArithmetic = false;
+        try
+        {
+            NativeExports.ApplySignF(partialNanInput, partialNanOutput, 20);
+        }
+        catch (ArithmeticException)
+        {
+            partialThrewArithmetic = true;
+        }
+        if (!partialThrewArithmetic)
+            throw new Exception("ApplySignF did not throw ArithmeticException for a later NaN.");
+        for (int i = 0; i < partialNanResults.Length; i++)
+        {
+            int expected = i < 9 ? Math.Sign(partialNanValues[i]) : -777;
+            if (partialNanResults[i] != expected)
+                throw new Exception($"ApplySignF partial write at {i}: {partialNanResults[i]} != {expected}.");
+        }
+        using var minAbsInput = new NativeArray<int>(1);
+        using var minAbsOutput = new NativeArray<int>(1);
+        minAbsInput.AsSpan()[0] = int.MinValue;
+        minAbsOutput.AsSpan()[0] = -777;
+        bool threwOverflow = false;
+        try
+        {
+            NativeExports.ApplyAbsI(minAbsInput, minAbsOutput, 1);
+        }
+        catch (ArithmeticException)
+        {
+            threwOverflow = true;
+        }
+        if (!threwOverflow)
+            throw new Exception("ApplyAbsI did not throw ArithmeticException for int.MinValue.");
+        if (minAbsOutput.AsSpan()[0] != -777)
+            throw new Exception("ApplyAbsI wrote an output element when int.MinValue throws.");
+        using var partialAbsInput = new NativeArray<int>(20);
+        using var partialAbsOutput = new NativeArray<int>(20);
+        var partialAbsValues = partialAbsInput.AsSpan();
+        var partialAbsResults = partialAbsOutput.AsSpan();
+        for (int i = 0; i < partialAbsValues.Length; i++)
+        {
+            partialAbsValues[i] = (i % 5 - 2) * 321;
+            partialAbsResults[i] = -777;
+        }
+        partialAbsValues[9] = int.MinValue;
+        bool partialAbsThrew = false;
+        try
+        {
+            NativeExports.ApplyAbsI(partialAbsInput, partialAbsOutput, 20);
+        }
+        catch (ArithmeticException)
+        {
+            partialAbsThrew = true;
+        }
+        if (!partialAbsThrew)
+            throw new Exception("ApplyAbsI did not throw ArithmeticException for a later int.MinValue.");
+        for (int i = 0; i < partialAbsResults.Length; i++)
+        {
+            int expected = i < 9 ? Math.Abs(partialAbsValues[i]) : -777;
+            if (partialAbsResults[i] != expected)
+                throw new Exception($"ApplyAbsI partial write at {i}: {partialAbsResults[i]} != {expected}.");
+        }
+        using var invalidRoundInput = new NativeArray<float>(3);
+        using var invalidRoundOutput = new NativeArray<float>(3);
+        for (int i = 0; i < 3; i++)
+        {
+            invalidRoundInput.AsSpan()[i] = i - 1;
+            invalidRoundOutput.AsSpan()[i] = -777f;
+        }
+        bool invalidDigitsThrew = false;
+        try
+        {
+            NativeExports.RoundValues(invalidRoundInput, invalidRoundOutput, 3, 7);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            invalidDigitsThrew = true;
+        }
+        if (!invalidDigitsThrew)
+            throw new Exception("RoundValues did not throw ArgumentOutOfRangeException for digits 7.");
+        for (int i = 0; i < 3; i++)
+            if (invalidRoundOutput.AsSpan()[i] != -777f)
+                throw new Exception("RoundValues wrote output before rejecting invalid runtime digits.");
+        using var invalidClampInput = new NativeArray<int>(3);
+        using var invalidClampOutput = new NativeArray<int>(3);
+        for (int i = 0; i < 3; i++)
+        {
+            invalidClampInput.AsSpan()[i] = i - 1;
+            invalidClampOutput.AsSpan()[i] = -777;
+        }
+        bool invalidBoundsThrew = false;
+        try
+        {
+            NativeExports.ClampValues(invalidClampInput, invalidClampOutput, 3, 10, -10);
+        }
+        catch (ArgumentException)
+        {
+            invalidBoundsThrew = true;
+        }
+        if (!invalidBoundsThrew)
+            throw new Exception("ClampValues did not throw ArgumentException for min > max.");
+        for (int i = 0; i < 3; i++)
+            if (invalidClampOutput.AsSpan()[i] != -777)
+                throw new Exception("ClampValues wrote output before rejecting invalid runtime bounds.");
+        using var invalidModeInput = new NativeArray<float>(3);
+        using var invalidModeOutput = new NativeArray<float>(3);
+        for (int i = 0; i < 3; i++)
+        {
+            invalidModeInput.AsSpan()[i] = i - 1;
+            invalidModeOutput.AsSpan()[i] = -777f;
+        }
+        bool invalidModeThrew = false;
+        try
+        {
+            NativeExports.RoundValuesWithMode(invalidModeInput, invalidModeOutput, 3, 5);
+        }
+        catch (ArgumentException)
+        {
+            invalidModeThrew = true;
+        }
+        if (!invalidModeThrew)
+            throw new Exception("RoundValuesWithMode did not throw ArgumentException for mode 5.");
+        for (int i = 0; i < 3; i++)
+            if (invalidModeOutput.AsSpan()[i] != -777f)
+                throw new Exception("RoundValuesWithMode wrote output before rejecting invalid runtime mode.");
 
         using var input = new NativeArray<float>(51);
         using var nativeRows = new NativeArray<float>(3);
@@ -563,11 +1009,56 @@ internal static unsafe class MathematicsParityFixture
         if (!System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(nativeRows.AsSpan()).SequenceEqual(
             System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(managedRows.AsSpan())))
             throw new Exception("RowMinimum changed the result.");
+
+        foreach (int outputStart in new[] { 19, 20, 34 })
+        {
+            using var native = new NativeArray<float>(51);
+            using var managed = new NativeArray<float>(51);
+            var nv = native.AsSpan();
+            var mv = managed.AsSpan();
+            for (int i = 0; i < nv.Length; i++)
+            {
+                nv[i] = i % 11 - 4.25f;
+                mv[i] = nv[i];
+            }
+            NativeExports.RowMinimum(native, native.GetSubArray(outputStart, 3), 3);
+            FallibleMath.RowMinimum(managed, managed.GetSubArray(outputStart, 3), 3);
+            if (!native.AsSpan().SequenceEqual(managed.AsSpan()))
+                throw new Exception($"RowMinimum overlapping view changed the result at offset {outputStart}.");
+        }
+    }
+
+    private static void CheckShiftedSameView()
+    {
+        foreach (int count in new[] { 0, 1, 7, 8, 9, 17 })
+        {
+            using var nativeInput = new NativeArray<int>(20);
+            using var managedInput = new NativeArray<int>(20);
+            using var nativeOutput = new NativeArray<int>(20);
+            using var managedOutput = new NativeArray<int>(20);
+            var nativeValues = nativeInput.AsSpan();
+            var managedValues = managedInput.AsSpan();
+            for (int i = 0; i < nativeValues.Length; i++) nativeValues[i] = managedValues[i] = i * 3 - 7;
+            NativeExports.ShiftedCopy(nativeInput, nativeOutput, count);
+            FallibleMath.ShiftedCopy(managedInput, managedOutput, count);
+            if (!nativeOutput.AsSpan().SequenceEqual(managedOutput.AsSpan()))
+                throw new Exception($"ShiftedCopy changed the loop at count {count}.");
+        }
+        using var nativeSameView = new NativeArray<int>(20);
+        using var managedSameView = new NativeArray<int>(20);
+        var nativeSameValues = nativeSameView.AsSpan();
+        var managedSameValues = managedSameView.AsSpan();
+        for (int i = 0; i < nativeSameValues.Length; i++) nativeSameValues[i] = managedSameValues[i] = i * 3 - 7;
+        NativeExports.ShiftedCopy(nativeSameView, nativeSameView, 17);
+        FallibleMath.ShiftedCopy(managedSameView, managedSameView, 17);
+        if (!nativeSameView.AsSpan().SequenceEqual(managedSameView.AsSpan()))
+            throw new Exception("ShiftedCopy changed the same-view result.");
     }
 
     private static void CheckLoopAliasing()
     {
         Check(NativeExports.CopyAndAdd);
+        Check(NativeExports.StridedCopyAndAdd, FallibleMath.StridedCopyAndAdd);
         Check((input, output, count) => new SimdCopyAndAddJob
             { Input = input, Output = output, Count = count }.Run());
 #if ENTJOY_FIXTURE_ISPC
@@ -576,8 +1067,10 @@ internal static unsafe class MathematicsParityFixture
             { Input = input, Output = output, Count = count }.Run());
 #endif
 
-        static void Check(Action<NativeArray<int>, NativeArray<int>, int> run)
+        static void Check(Action<NativeArray<int>, NativeArray<int>, int> run,
+            Action<NativeArray<int>, NativeArray<int>, int>? managedRun = null)
         {
+            managedRun ??= FallibleMath.CopyAndAdd;
             const int viewLength = 20;
             using var native = new NativeArray<int>(48);
             using var managed = new NativeArray<int>(48);
@@ -588,7 +1081,7 @@ internal static unsafe class MathematicsParityFixture
             {
                 for (int i = 0; i < nativeValues.Length; i++) nativeValues[i] = managedValues[i] = i * 3;
                 run(native.GetSubArray(source, viewLength), native.GetSubArray(destination, viewLength), count);
-                FallibleMath.CopyAndAdd(managed.GetSubArray(source, viewLength), managed.GetSubArray(destination, viewLength), count);
+                managedRun(managed.GetSubArray(source, viewLength), managed.GetSubArray(destination, viewLength), count);
                 if (!nativeValues.SequenceEqual(managedValues))
                     throw new Exception($"{run.Method.Name} reordered {count} elements over views at {source} and {destination}.");
             }

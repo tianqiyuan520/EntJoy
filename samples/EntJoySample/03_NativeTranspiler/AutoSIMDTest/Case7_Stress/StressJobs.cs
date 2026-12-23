@@ -353,7 +353,7 @@
 //     }
 
 //     [NativeTranspiler.NativeTranspile(AutoSIMD = NativeTranspiler.AutoSIMD.Enabled)]
-//     public struct Stress10_SIMD_For : IJobFor
+//     public struct Stress09_SIMD_For : IJobFor
 //     {
 //         public NativeArray<float> Q, D, R;
 //         public NativeArray<int> Idx;

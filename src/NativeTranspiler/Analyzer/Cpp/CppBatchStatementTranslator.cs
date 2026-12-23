@@ -6,6 +6,8 @@ namespace NativeTranspiler.Analyzer
 {
     public class CppBatchStatementTranslator : CppPointerStatementTranslator
     {
+        protected override bool ContextScalarFieldsByReference => true;
+
         private readonly string _originalIndexName;
         private readonly string _newIndexName;
         private readonly string _originalCountName;

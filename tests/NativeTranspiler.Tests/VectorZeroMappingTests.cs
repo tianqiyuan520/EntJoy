@@ -21,16 +21,16 @@ public struct ZeroChunkJob : IJobChunk {
 }");
 
     [Theory]
-    [InlineData("uint2 z = uint2.zero; targets[i].Tag = (int)z.x;", "EntJoy::Mathematics::uint2(0u, 0u)")]
-    [InlineData("int2 z = int2.zero; targets[i].Tag = z.x;", "EntJoy::Mathematics::int2(0, 0)")]
-    [InlineData("float2 z = float2.zero; targets[i].Tag = (int)z.x;", "EntJoy::Mathematics::float2(0.0f, 0.0f)")]
+    [InlineData("uint2 z = uint2.zero; targets[i].Tag = (int)z.x;", "EntJoy::Mathematics::uint2(0)")]
+    [InlineData("int2 z = int2.zero; targets[i].Tag = z.x;", "EntJoy::Mathematics::int2(0)")]
+    [InlineData("float2 z = float2.zero; targets[i].Tag = (int)z.x;", "EntJoy::Mathematics::float2(0)")]
     public void ZeroConstantMapsToOwnType(string body, string expected)
     {
         var result = Emit(body);
 
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
         Assert.Contains(expected, result.Cpp);
-        // 不能退化成 `类型名.zero` 这种非法 C++。
         Assert.DoesNotContain(".zero", result.Cpp);
+        Assert.Contains("simd_value<", result.Cpp);
     }
 }

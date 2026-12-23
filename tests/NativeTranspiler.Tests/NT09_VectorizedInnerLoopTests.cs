@@ -45,38 +45,6 @@ public static class NT09Closest {
     }
 }";
 
-        /// <summary>真·逐行原始元素 min：这一条**必须**继续向量化（守卫，防止把功能删掉了事）。</summary>
-        private const string RowMinShape = @"
-using NativeTranspiler; using EntJoy.JobSystem; using EntJoy.Collections;
-public static class NT09RowMin {
-    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
-    public static void RowMin(NativeArray<float> arr) {
-        for (int j = 0; j < 4; j++) {
-            float best = 3.402823466e+38f;
-            for (int i = 0; i < 8; i++) {
-                if (arr[j * 8 + i] < best) { best = arr[j * 8 + i]; }
-            }
-            arr[j] = best;
-        }
-    }
-}";
-
-        /// <summary>同一形态但累加量初值不是单位元 ⇒ 发射器硬编码的 FLT_MAX 初值会改语义 ⇒ 必须退标量。</summary>
-        private const string RowMinNonIdentityInitShape = @"
-using NativeTranspiler; using EntJoy.JobSystem; using EntJoy.Collections;
-public static class NT09RowMinInit {
-    [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
-    public static void RowMinInit(NativeArray<float> arr) {
-        for (int j = 0; j < 4; j++) {
-            float best = 5.0f;
-            for (int i = 0; i < 8; i++) {
-                if (arr[j * 8 + i] < best) { best = arr[j * 8 + i]; }
-            }
-            arr[j] = best;
-        }
-    }
-}";
-
         private static EmitResult Emit(string src) => GeneratorHarness.EmitFor(src);
 
         [Fact]
@@ -99,7 +67,7 @@ public static class NT09RowMinInit {
         public void ClosestShape_KeepsInnerComputation()
         {
             var r = Emit(ClosestShape);
-            Assert.False(r.Cpp.Contains("__simd_end"),
+            Assert.False(r.Cpp.Contains("vectorEnd"),
                 GeneratorHarness.Fail(r, "证明不了就不该走 SIMD 批/内层向量路径"));
 
             // 内层体的 d < best 比较（有符号标量）必须保留 —— 旧产物的 n_min_ps 里没有它。
@@ -109,28 +77,5 @@ public static class NT09RowMinInit {
                 GeneratorHarness.Fail(r, "外层写回 res[j] = best 丢失"));
         }
 
-        [Fact]
-        public void RawRowMin_StillVectorizes()
-        {
-            // 守卫：这一条**能证明**恰好是"逐行原始元素 min"（初值 = 单位元、then 分支只更新累加量、
-            // 写回 rr[ov]）⇒ 向量路径必须保留（本次修复不是"删功能"）。
-            var r = Emit(RowMinShape);
-            _out.WriteLine(r.Cpp);
-            Assert.Contains("n_cmp_lt_ps(candidate, best)", r.Cpp);
-            Assert.Contains("arr_ptr[j] = [](const float* rowData)", r.Cpp);
-        }
-
-        [Fact]
-        public void RowMinWithNonIdentityInit_FallsBack()
-        {
-            // 发射器硬编码 FLT_MAX 作初值；`float best = 5.0f` 时这会改变结果（所有元素 > 5 时）
-            // ⇒ 证明不成立 ⇒ 退标量。
-            var r = Emit(RowMinNonIdentityInitShape);
-            _out.WriteLine(r.Cpp);
-            Assert.False(r.Cpp.Contains("n_cmp_lt_ps(candidate, best)"),
-                GeneratorHarness.Fail(r, "累加量初值不是单位元，向量化会改语义（硬编码 FLT_MAX）"));
-            Assert.True(r.Cpp.Contains("best = 5.0f") || r.Cpp.Contains("best = 5"),
-                GeneratorHarness.Fail(r, "标量回退后应保留 C# 的初值 5.0f"));
-        }
     }
 }

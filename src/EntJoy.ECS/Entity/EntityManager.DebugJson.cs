@@ -97,7 +97,7 @@ namespace EntJoy.ECS
                 case FieldKind.Char: json.WriteStringValue((*(char*)p).ToString()); break;
                 case FieldKind.Decimal: json.WriteNumberValue(*(decimal*)p); break;
                 case FieldKind.StringId:
-                    if (!_strings.TryResolve(new StringId(*(int*)p), out string text))
+            if (!_strings.TryGet(new StringId(*(int*)p), out string text))
                         throw new InvalidDataException("Debug export encountered a StringId that is not present in this world's string table.");
                     json.WriteStringValue(text);
                     break;

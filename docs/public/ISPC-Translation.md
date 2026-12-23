@@ -13,6 +13,8 @@ ISPC 后端保留 C# 的值拷贝、执行次数、循环顺序和无检查整�
 | lane 帮助函数 | 每个活动 lane 执行完整函数，不把函数内部迭代分配给其它 lane |
 | 显式 `UseISPC_MT` 静态方法 | 将从 0 开始、步长为 1、常量终点的顶层 int 循环分段执行；每个源循环完成后再执行下一条语句。调用者保证同一源循环的迭代可并行 |
 
+ISPC 静态方法的资源容器参数（值或 `in`）支持只读查询：`NativeReference<T>`、`NativeHashMap<K,V>`、`NativeHashSet<T>`、`NativeQueue<T>`、`NativeRingQueue<T>` 使用专用只读 ABI，`NativeList<T>` 支持索引、`Length`、`Capacity`、`Resize`。HashMap/HashSet/Queue/RingQueue 的 helper 按方法与字段唯一；`UseISPC_MT` 的 `void` 静态方法使用 `_mt` 后缀 helper，避免与普通 wrapper 重名。静态方法的容器参数以托管参数地址或容器描述符传入，wrapper 在调用前构造只读视图或句柄；五类资源容器只暴露只读 helper，`NativeList<T>` 的可变能力仅限既有索引与 `Resize` 路径。资源容器返回类型和 `ref`/`out` 容器参数报 NT049。
+
 Chunk 实体循环使用 `i = 0; i < view.Length; i++` 或等价的单位步长，长度可来自只读局部别名。视图必须来自 `chunk.GetComponentDataNativeArray<T>()` 并以该数组的 `Length` 作循环上界；元素写入按「读到局部 → 改局部 → 写回」进行。用 `GetComponentDataSpan<T>()` 或 `chunk.Count` 作上界会发射 `ISPC_ChunkLoopRequiresEntityLengthBound` 并中止构建。Chunk 视图访问使用当前实体索引；跨索引访问、退出整个实体循环的 `break`、写入外层局部状态及 Job 值字段等未证明可并行的形态明确拒绝。实体循环外仅接受已识别的纯数学及容器元数据调用，原子和其它未证明的副作用调用明确拒绝。每个实体内部的普通循环保留执行顺序。
 
 批索引层的 `return` 只结束该索引；源嵌套循环内的批返回明确拒绝。lane 帮助函数与单次入口保留函数返回。ISPC `ref` 局部使用 NT035 或不支持标记拒绝，帮助函数的 `ref/out` 参数使用现有物化槽桥接。

@@ -15,8 +15,8 @@ namespace NativeTranspiler.Tests
     /// 二阶后果：回绕后的表达式节点类型成了 `int`，随后的 `&gt;&gt;` / `%` 变成有符号语义
     /// （C# 侧是 long 上的非负值 ⇒ 逻辑位移）。
     ///
-    /// 反例（必须保持不变）：`int op int` 与 `uint op uint` 的 C# 结果**仍是 32 位**，
-    /// 回绕不是 UB ⇒ 保留 `<c>(int)((unsigned)…)</c>` 的无符号回绕写法。
+    /// 反例：`int op int` 与 `uint op uint` 的 C# 结果仍是 32 位，直接使用原生算术；
+    /// 生成目标启用 `-fwrapv` 保持回绕语义。
     /// </summary>
     public class NT10_IntUIntPromotionTests
     {
@@ -80,13 +80,13 @@ public struct NT10NegJob : IJobParallelFor {
         {
             var r = GeneratorHarness.EmitFor(MixedMulJob);
             _out.WriteLine(r.Cpp);
-            var stmt = StmtWith(r, "Out_ptr[i]");
+            var stmt = StmtWith(r, "__ej_view_Out.Data[i]");
 
             Assert.False(stmt.Contains("(int)((unsigned)"),
                 GeneratorHarness.Fail(r, "int×uint 被发成 32 位无符号回绕 ⇒ 静默错值: " + stmt));
             Assert.False(stmt.Contains("(unsigned)("),
                 GeneratorHarness.Fail(r, "int×uint 的任一操作数被 32 位无符号重解释 ⇒ C++ 侧仍是 32 位算术: " + stmt));
-            Assert.True(stmt.Contains("(unsigned long long)i") && stmt.Contains("(unsigned long long)U"),
+            Assert.True(stmt.Contains("(long long)(i)") && stmt.Contains("(long long)(U)"),
                 GeneratorHarness.Fail(r, "int×uint 未把两侧提升到 64 位: " + stmt));
             Assert.Contains("*", stmt);
         }
@@ -97,20 +97,20 @@ public struct NT10NegJob : IJobParallelFor {
         {
             var r = GeneratorHarness.EmitFor(MixedShiftJob);
             _out.WriteLine(r.Cpp);
-            var stmt = StmtWith(r, "Out_ptr[i]");
+            var stmt = StmtWith(r, "__ej_view_Out.Data[i]");
 
             Assert.False(stmt.Contains("(unsigned)("),
                 GeneratorHarness.Fail(r, ">> 的左操作数仍是 32 位回绕节点（有符号位移 / 已截断）: " + stmt));
             Assert.True(stmt.Contains(">> 3"), GeneratorHarness.Fail(r, ">> 3 丢失: " + stmt));
         }
 
-        /// <summary>反例：`int * int` 的 C# 结果是 32 位 ⇒ 必须保留无符号回绕写法（不得回归）。</summary>
+        /// <summary>反例：`int * int` 的 C# 结果是 32 位，按原生乘法直接发出。</summary>
         [Fact]
-        public void SameSignInt32_KeepsWrapSafeForm()
+        public void SameSignInt32_UsesDirectMultiplication()
         {
             var r = GeneratorHarness.EmitFor(IntIntJob);
-            var stmt = StmtWith(r, "Out_ptr[i]");
-            Assert.Contains("(int)((unsigned)i * (unsigned)U)", stmt);
+            var stmt = StmtWith(r, "__ej_view_Out.Data[i]");
+            Assert.Equal("__ej_view_Out.Data[i] = i * U;", stmt);
         }
 
         /// <summary>一元负号同族缺陷：C# `-uint` 的结果类型是 **long**（旧实现按 32 位回绕发出）。</summary>
@@ -119,7 +119,7 @@ public struct NT10NegJob : IJobParallelFor {
         {
             var r = GeneratorHarness.EmitFor(NegUIntJob);
             _out.WriteLine(r.Cpp);
-            var stmt = StmtWith(r, "Out_ptr[i]");
+            var stmt = StmtWith(r, "__ej_view_Out.Data[i]");
 
             // 反例锚点：uint.MaxValue 的取负在 C# 是 -4294967295L，32 位回绕会得到 1。
             uint umax = uint.MaxValue;                       // 用变量避免 checked 常量折叠

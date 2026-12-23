@@ -128,6 +128,7 @@ namespace EntJoy.ECS
             {
                 ChunkJobScheduler.ClearRawChunkScheduleCaches(this);
                 SwapStorageWith(prepared);
+                ClearComponentEvents();
                 InvalidateStructuralQueries();
                 archetypeSetVersion++;
                 InvalidateRelationshipQueries();

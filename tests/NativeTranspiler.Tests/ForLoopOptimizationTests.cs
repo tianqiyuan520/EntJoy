@@ -36,8 +36,20 @@ public struct GeneralLoopJob : IJobParallelFor {
     {
         var result = Emit(loop);
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-        var actual = Regex.Matches(result.Cpp, @"simd_k = simd_value<int>::broadcast\((-?\d+)\)")
-            .Select(m => m.Groups[1].Value).ToArray();
+        var autosimdBlock = Regex.Match(result.Cpp, @"// Unrolled loop: \d+ iterations\r?\n\s*int k = -?\d+;");
+        string[] actual;
+        if (autosimdBlock.Success)
+        {
+        var scalarTail = result.Cpp.IndexOf("for (int index = autosimdVectorEnd", System.StringComparison.Ordinal);
+            var blockText = scalarTail > autosimdBlock.Index
+                ? result.Cpp.Substring(autosimdBlock.Index, scalarTail - autosimdBlock.Index)
+                : result.Cpp.Substring(autosimdBlock.Index);
+            actual = Regex.Matches(blockText, @"(?m)^\s*(?:int )?k = (-?\d+);\s*$")
+                .Cast<Match>().Select(m => m.Groups[1].Value).ToArray();
+        }
+        else
+            actual = Regex.Matches(result.Cpp, @"simd_k = simd_value<int>::broadcast\((-?\d+)\)")
+                .Cast<Match>().Select(m => m.Groups[1].Value).ToArray();
         Assert.Equal(values, string.Join(",", actual));
         Assert.Contains("// Unrolled loop:", result.Cpp);
     }
@@ -76,24 +88,26 @@ public struct GeneralLoopJob : IJobParallelFor {
     [InlineData("for (int k=0; k<8; k++) { ref int alias=ref k; alias=8; }")]
     public void MutableOrAliasedCountersAreNotExpanded(string loop)
     {
-        Assert.True(Emit(loop).HasDiagnostic("NT031"));
+        var result = Emit(loop);
+        Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
+        Assert.DoesNotContain("// Unrolled loop:", result.Cpp);
         Assert.DoesNotContain("#pragma unroll", Emit(loop, "Target = BackendTarget.Ispc").Cpp);
     }
 
     [Theory]
-    [InlineData("for (int k=0; Limit>k; k+=2) sum+=k;", "k < Limit", "2u")]
-    [InlineData("for (int k=20; k>=Limit; --k) sum+=k;", "k >= Limit", "4294967295u")]
-    public void UniformRuntimeLoopsKeepDirectionAndStride(string loop, string comparison, string step)
+    [InlineData("for (int k=0; Limit>k; k+=2) sum+=k;", "k < Limit", "k += 2")]
+    [InlineData("for (int k=20; k>=Limit; --k) sum+=k;", "k >= Limit", "--k")]
+    public void UniformRuntimeLoopsKeepDirectionAndStride(string loop, string comparison, string incrementor)
     {
         var result = Emit(loop);
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
         Assert.Contains(comparison, result.Cpp);
-        Assert.Contains("(unsigned)k + " + step, result.Cpp);
+        Assert.Contains(incrementor, result.Cpp);
     }
 
     [Theory]
-    [InlineData("for (int k=Starts[index]; k<Ends[index]; k+=2) { if(k==2) continue; sum+=k; }", "n_cmp_lt_epi32", "+ 2")]
-    [InlineData("for (int k=Starts[index]; Ends[index]<=k; k-=3) { if(k==2) break; sum+=k; }", "n_cmp_ge_epi32", "+ -3")]
+    [InlineData("for (int k=Starts[index]; k<Ends[index]; k+=2) { if(k==2) continue; sum+=k; }", "simd_k < simd_end_k", "+ 2")]
+    [InlineData("for (int k=Starts[index]; Ends[index]<=k; k-=3) { if(k==2) break; sum+=k; }", "simd_k >= simd_end_k", "+ -3")]
     public void VaryingRuntimeLoopsUseLaneMasks(string loop, string comparison, string step)
     {
         var result = Emit(loop);
@@ -118,8 +132,8 @@ public struct GeneralLoopJob : IJobParallelFor {
     {
         var result = Emit("for(int k=0;k<Starts.Length;k+=2) sum+=Starts[k % Starts.Length];");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-        Assert.DoesNotContain("Starts.Length", result.Cpp);
-        Assert.Contains("Starts_length", result.Cpp);
+        Assert.Contains("auto& __ej_view_Starts = __ctx.Starts;", result.Cpp);
+        Assert.Contains("__ej_view_Starts.Length", result.Cpp);
     }
 
     [Fact]
@@ -127,7 +141,8 @@ public struct GeneralLoopJob : IJobParallelFor {
     {
         var result = Emit("for(int k=0;k<8;k+=2) { if(k==index) { Output[index]=sum; return; } sum+=k; }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-        Assert.Matches(@"\}\s+simd_mask __after_for_\d+ =", result.Cpp);
-        Assert.Contains("n_not_mask(__returned_", result.Cpp);
+        Assert.Contains("simd_mask __autosimd_finished_lanes = simd_mask::from_bool(false);", result.Cpp);
+        Assert.Contains("__autosimd_finished_lanes = __autosimd_finished_lanes | ", result.Cpp);
+        Assert.Contains("(~__autosimd_finished_lanes).test(__l)", result.Cpp);
     }
 }

@@ -45,7 +45,7 @@ public static class NT15Probe {
             new object[] { "stackalloc",      Method("Span<int> s = stackalloc int[4]; a[0] = s.Length;") },
             new object[] { "lambda/委托",     Method("Func<int> f = () => 1; a[0] = f();") },
             new object[] { "foreach 非数组",  Method("foreach (var x in new List<int> { 1, 2 }) a[0] = x;") },
-            new object[] { "switch 模式 case", Method("switch (n) { case int x when x > 0: a[0] = 1; break; default: a[0] = 2; break; }") },
+            // `switch` 的 `and` 多声明绑定 case 已由 C++ 标量模式 switch 支持，改由声明模式用例覆盖。
         };
 
         [Theory]

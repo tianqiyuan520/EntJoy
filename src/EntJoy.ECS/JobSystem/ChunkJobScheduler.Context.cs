@@ -7,6 +7,21 @@ namespace EntJoy.ECS.JobSystem
 {
     public static unsafe partial class ChunkJobScheduler
     {
+        internal static readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, ulong[][]> ManagedChunkMaskTable = new();
+
+        internal static ulong[][] PrecomputeStructuralMasks(Chunk[] chunks, QueryBuilder query)
+        {
+            var result = new ulong[chunks.Length][];
+            for (int i = 0; i < chunks.Length; i++)
+            {
+                var chunk = chunks[i];
+                int words = ChunkEnabledMask.GetWordCount(chunk.EntityCount);
+                Span<ulong> scratch = words <= 64 ? stackalloc ulong[words] : new ulong[words];
+                result[i] = ComputeChunkMask(chunk, query.AllEnabled, query, scratch).Bits.ToArray();
+            }
+            return result;
+        }
+
         private static IntPtr CreateChunkContextBlock<T>(ref T job, ChunkJobData* chunksPtr, int chunkCount,
             int[] requiredComponentTypeIds, IDisposable cacheLease, World world, Chunk[]? chunkArray = null,
             QueryBuilder query = default) where T : struct
@@ -44,6 +59,8 @@ namespace EntJoy.ECS.JobSystem
                 {
                     ChunkArrayTable[block] = chunkArray;
                     header->chunkArrayHandle = (IntPtr)1;
+                    if (query.HasStructuralEventFilter)
+                        ManagedChunkMaskTable[block] = PrecomputeStructuralMasks(chunkArray, query);
                 }
 
                 WriteEnabledTypeHashes(header, (byte*)block, headerSize, enabledTypes);
@@ -121,7 +138,8 @@ namespace EntJoy.ECS.JobSystem
 
             var parallelJob = new ManagedChunkParallelJob<T>
             {
-                Job = job, Chunks = chunkArray, ChunkCount = chunkCount, AllEnabledTypes = allEnabledTypes, World = world, Query = query
+                Job = job, Chunks = chunkArray, ChunkCount = chunkCount, AllEnabledTypes = allEnabledTypes, World = world, Query = query,
+                PrecomputedMasks = query.HasStructuralEventFilter ? PrecomputeStructuralMasks(chunkArray, query) : null
             };
             var mhandle = JobScheduler.ScheduleParallelFor(ref parallelJob, chunkCount, innerBatchCount: 1, dependsOn);
             // 托管路径也需 TrackEntityJob：用于 Selective Wait（结构变更时只等影响的 archetype 的 job）
@@ -138,6 +156,7 @@ namespace EntJoy.ECS.JobSystem
             public ComponentType[]? AllEnabledTypes;
             public World World;
             public QueryBuilder Query;
+            public ulong[][]? PrecomputedMasks;
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public void Execute(int index)
@@ -145,9 +164,19 @@ namespace EntJoy.ECS.JobSystem
                 if ((uint)index >= (uint)ChunkCount) return;
                 var chunk = Chunks[index];
                 if (chunk.EntityCount == 0) return;
-                int words = (AllEnabledTypes?.Length > 0 || Query.HasRelationshipFilter) ? ChunkEnabledMask.GetWordCount(chunk.EntityCount) : 0;
-                Span<ulong> scratch = words <= 64 ? stackalloc ulong[words] : new ulong[words];
-                var mask = ComputeChunkMask(chunk, AllEnabledTypes, Query, scratch);
+                ChunkEnabledMask mask;
+                if (PrecomputedMasks != null)
+                {
+                    mask = new ChunkEnabledMask(PrecomputedMasks[index], chunk.EntityCount);
+                }
+                else
+                {
+                    int words = (AllEnabledTypes?.Length > 0 || Query.HasRelationshipFilter) ? ChunkEnabledMask.GetWordCount(chunk.EntityCount) : 0;
+                    Span<ulong> scratch = words <= 64 ? stackalloc ulong[words] : new ulong[words];
+#pragma warning disable CS9080
+                    mask = ComputeChunkMask(chunk, AllEnabledTypes, Query, scratch);
+#pragma warning restore CS9080
+                }
                 if (!mask.HasMatches) return;
                 // 绑定 job 所属 World：worker 线程内 SystemAPI.SendEvent/DefaultWorld 访问不串写到其他 World
                 var prev = World.DefaultWorld;
@@ -171,7 +200,7 @@ namespace EntJoy.ECS.JobSystem
             ChunkJobCollector.ValidateJobQuery(query);
             var allEnabledTypes = query.AllEnabled;
             bool hasChunkFilters = query.HasSharedFilter || query.HasChangeFilter;
-            bool hasEntityFilters = allEnabledTypes?.Length > 0 || query.HasRelationshipFilter;
+            bool hasEntityFilters = allEnabledTypes?.Length > 0 || query.HasRelationshipFilter || query.HasStructuralEventFilter;
             Span<ulong> scratch = stackalloc ulong[64];
             // 读令牌按调用借用一次：逐 Chunk 借用会在热路径上重复取令牌与校验。
             QueryReadState plainState = default;

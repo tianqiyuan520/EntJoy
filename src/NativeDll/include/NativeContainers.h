@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 namespace EntJoy {
@@ -115,38 +116,28 @@ namespace EntJoy {
 			T& operator[](int32_t index) { return Ptr[index]; }
 			const T& operator[](int32_t index) const { return Ptr[index]; }
 
-			// 扩容方法，与 C# 侧 UnsafeList<T>.Resize 行为一致
-			void Resize(int32_t newSize, NativeArrayOptions options = NativeArrayOptions::ClearMemory) {
-				if (newSize < 0) return;
-				if (newSize > Capacity) {
-					EnsureCapacity(newSize);
-				}
-				if (newSize > Capacity) return;
-				if (newSize > Length && options == NativeArrayOptions::ClearMemory && Ptr) {
-					size_t clearBytes = static_cast<size_t>(newSize - Length) * sizeof(T);
-					uint8_t* start = reinterpret_cast<uint8_t*>(Ptr + Length);
-					for (size_t i = 0; i < clearBytes; ++i) start[i] = 0;
-				}
-				Length = newSize;
-			}
+			// 托管异常不能穿越原生 ABI；违反契约、溢出或分配失败直接终止进程，禁止静默改动。
+			[[noreturn]] static void FailFast() { std::abort(); }
 
-			// 确保容量
+			int32_t MaxCapacity() const { return INT32_MAX / static_cast<int32_t>(sizeof(T)); }
+
+			// 扩容公式与 C# UnsafeList<T>.EnsureCapacity 一致；失败时进程终止，原缓冲区不被释放。
 			void EnsureCapacity(int32_t minCapacity) {
-				static_assert(alignof(T) <= alignof(void*), "The shared allocator guarantees pointer alignment.");
-				if (minCapacity < 0 || Capacity >= minCapacity) return;
-				constexpr int32_t maxCapacity = INT32_MAX / sizeof(T);
-				if (minCapacity > maxCapacity) return;
-				int32_t newCapacity = static_cast<int32_t>(std::min<int64_t>(maxCapacity,
-					std::max<int64_t>(4, std::max<int64_t>(minCapacity, 2LL * Capacity))));
+				if (minCapacity < 0) FailFast();
+				if (Capacity >= minCapacity) return;
+				const int32_t maxCapacity = MaxCapacity();
+				if (minCapacity > maxCapacity) FailFast();
+				int64_t desired = std::max<int64_t>(4, std::max<int64_t>(minCapacity, 2LL * Capacity));
+				int32_t newCapacity = static_cast<int32_t>(std::min<int64_t>(maxCapacity, desired));
+				size_t bytes = static_cast<size_t>(newCapacity) * sizeof(T);
+				if (bytes > static_cast<size_t>(INT32_MAX)) FailFast();
 				PersistentAllocCallback alloc = EntJoy_GetAllocatorAlloc(Allocator);
 				PersistentFreeCallback fre = EntJoy_GetAllocatorFree(Allocator);
-				if (!alloc || !fre) std::abort();
-				T* newPtr = static_cast<T*>(alloc(static_cast<int32_t>(static_cast<size_t>(newCapacity) * sizeof(T))));
-				if (!newPtr) return;  // 分配失败时保持原状
+				if (!alloc || !fre) FailFast();
+				T* newPtr = static_cast<T*>(alloc(static_cast<int32_t>(bytes)));
+				if (!newPtr) FailFast();
 				if (Ptr) {
-					for (int32_t i = 0; i < Length; ++i) {
-						newPtr[i] = Ptr[i];
-					}
+					if (Length > 0) std::memcpy(newPtr, Ptr, static_cast<size_t>(Length) * sizeof(T));
 					fre(Ptr);
 				}
 				Ptr = newPtr;
@@ -154,19 +145,83 @@ namespace EntJoy {
 				++BufferVersion;
 			}
 
-			// 添加元素（内部调用 EnsureCapacity）
+			void SetCapacity(int32_t newCapacity) {
+				if (newCapacity < 0 || newCapacity < Length) FailFast();
+				if (newCapacity == 0) { Dispose(); return; }
+				if (static_cast<size_t>(newCapacity) > static_cast<size_t>(MaxCapacity())) FailFast();
+				size_t bytes = static_cast<size_t>(newCapacity) * sizeof(T);
+				PersistentAllocCallback alloc = EntJoy_GetAllocatorAlloc(Allocator);
+				PersistentFreeCallback fre = EntJoy_GetAllocatorFree(Allocator);
+				if (!alloc || !fre) FailFast();
+				T* newPtr = static_cast<T*>(alloc(static_cast<int32_t>(bytes)));
+				if (!newPtr) FailFast();
+				if (Ptr) {
+					if (Length > 0) std::memcpy(newPtr, Ptr, static_cast<size_t>(Length) * sizeof(T));
+					fre(Ptr);
+				}
+				Ptr = newPtr;
+				Capacity = newCapacity;
+				++BufferVersion;
+			}
+
+			// 与 C# UnsafeList<T>.Resize 相同：扩容才改变 BufferVersion，Clear 不失效视图。
+			void Resize(int32_t newSize, NativeArrayOptions options = NativeArrayOptions::ClearMemory) {
+				if (newSize < 0) FailFast();
+				if (newSize > Capacity) {
+					EnsureCapacity(newSize);
+				}
+				if (newSize > Length && options == NativeArrayOptions::ClearMemory && Ptr) {
+					std::memset(Ptr + Length, 0, static_cast<size_t>(newSize - Length) * sizeof(T));
+				}
+				Length = newSize;
+			}
+
+			// 添加元素；长度溢出、扩容失败均终止进程，不留下部分提交。
 			void Add(T value) {
-				if (Length >= INT32_MAX) return;  // 防止 Length+1 溢出
+				if (Length < 0 || Length == INT32_MAX) FailFast();
 				EnsureCapacity(Length + 1);
-				if (Length >= Capacity) return;
 				Ptr[Length++] = value;
 			}
 
-			// 释放内部缓冲区
+			void Insert(int32_t index, T value) {
+				if (index < 0 || index > Length) FailFast();
+				if (Length == INT32_MAX) FailFast();
+				EnsureCapacity(Length + 1);
+				int32_t elementsToMove = Length - index;
+				if (elementsToMove > 0) {
+					std::memmove(Ptr + index + 1, Ptr + index,
+						static_cast<size_t>(elementsToMove) * sizeof(T));
+				}
+				Ptr[index] = value;
+				++Length;
+			}
+
+			void RemoveAt(int32_t index) {
+				if (index < 0 || index >= Length) FailFast();
+				--Length;
+				int32_t elementsToMove = Length - index;
+				if (elementsToMove > 0) {
+					std::memmove(Ptr + index, Ptr + index + 1,
+						static_cast<size_t>(elementsToMove) * sizeof(T));
+				}
+			}
+
+			void RemoveAtSwapBack(int32_t index) {
+				if (index < 0 || index >= Length) FailFast();
+				--Length;
+				if (index < Length) Ptr[index] = Ptr[Length];
+			}
+
+			void Clear() { Length = 0; }
+
+			void TrimExcess() {
+				if (Length < Capacity) SetCapacity(Length);
+			}
+
 			void Dispose() {
 				if (Ptr) {
 					PersistentFreeCallback fre = EntJoy_GetAllocatorFree(Allocator);
-					if (!fre) std::abort();
+					if (!fre) FailFast();
 					fre(Ptr);
 					Ptr = nullptr;
 					Length = 0;
@@ -175,6 +230,11 @@ namespace EntJoy {
 				}
 			}
 		};
+		static_assert(sizeof(UnsafeList<int>) == 24, "UnsafeList layout drift.");
+		static_assert(offsetof(UnsafeList<int>, Length) == 8, "UnsafeList length offset drift.");
+		static_assert(offsetof(UnsafeList<int>, Capacity) == 12, "UnsafeList capacity offset drift.");
+		static_assert(offsetof(UnsafeList<int>, Allocator) == 16, "UnsafeList allocator offset drift.");
+		static_assert(offsetof(UnsafeList<int>, BufferVersion) == 20, "UnsafeList version offset drift.");
 
 		// The ISPC view reads the live header so aliases observe growth immediately.
 		template<typename View, typename T>
@@ -210,19 +270,250 @@ namespace EntJoy {
 
 			// 直接代理 UnsafeList 的方法
 			void Resize(int32_t newSize, NativeArrayOptions options = NativeArrayOptions::ClearMemory) {
-				if (m_ListData) m_ListData->Resize(newSize, options);
+				if (!m_ListData) UnsafeList<T>::FailFast();
+				m_ListData->Resize(newSize, options);
 			}
 
 			void Add(const T& value) {
-				if (m_ListData) m_ListData->Add(value);
+				if (!m_ListData) UnsafeList<T>::FailFast();
+				m_ListData->Add(value);
+			}
+
+			void Insert(int32_t index, T value) {
+				if (!m_ListData) UnsafeList<T>::FailFast();
+				m_ListData->Insert(index, value);
+			}
+
+			void RemoveAt(int32_t index) {
+				if (!m_ListData) UnsafeList<T>::FailFast();
+				m_ListData->RemoveAt(index);
+			}
+
+			void RemoveAtSwapBack(int32_t index) {
+				if (!m_ListData) UnsafeList<T>::FailFast();
+				m_ListData->RemoveAtSwapBack(index);
+			}
+
+			void Clear() {
+				if (!m_ListData) UnsafeList<T>::FailFast();
+				m_ListData->Clear();
+			}
+
+			void TrimExcess() {
+				if (!m_ListData) UnsafeList<T>::FailFast();
+				m_ListData->TrimExcess();
 			}
 
 			void EnsureCapacity(int32_t minCapacity) {
-				if (m_ListData) m_ListData->EnsureCapacity(minCapacity);
+				if (!m_ListData) UnsafeList<T>::FailFast();
+				m_ListData->EnsureCapacity(minCapacity);
 			}
 
 			// 注意：在 Job 场景中，通常直接传递 m_ListData 指针，因此 C++ 函数应接收 UnsafeList<T>*
 		};
+
+		// ========== NativeHashMap read-only view ==========
+		// Entry layout mirrors C# NativeHashMap<K,V>.Entry; view occupies the same 32-byte job field slot.
+		template<typename K, typename V>
+		struct NativeHashMapEntry {
+			K Key;
+			V Value;
+			uint32_t Hash;
+			uint8_t State; // 0 = empty, 1 = occupied, 2 = tombstone
+		};
+
+		template<typename K, typename V>
+		struct NativeHashMapView {
+			const NativeHashMapEntry<K,V>* Entries;
+			int32_t Capacity;
+			int32_t Count;
+			char __nativePadding[16];
+
+			static uint32_t HashKey(const K& key) {
+				const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&key);
+				uint32_t hash = 2166136261u;
+				for (size_t i = 0; i < sizeof(K); ++i) {
+					hash ^= bytes[i];
+					hash *= 16777619u;
+				}
+				return hash;
+			}
+
+			static bool KeysEqual(const K& left, const K& right) {
+				const uint8_t* a = reinterpret_cast<const uint8_t*>(&left);
+				const uint8_t* b = reinterpret_cast<const uint8_t*>(&right);
+				for (size_t i = 0; i < sizeof(K); ++i)
+					if (a[i] != b[i]) return false;
+				return true;
+			}
+
+			int32_t FindIndex(const K& key) const {
+				if (Capacity <= 0 || Entries == nullptr) return -1;
+				uint32_t hash = HashKey(key);
+				int32_t mask = Capacity - 1;
+				int32_t index = static_cast<int32_t>(hash) & mask;
+				for (int32_t step = 0; step < Capacity; ++step) {
+					const NativeHashMapEntry<K,V>& entry = Entries[index];
+					if (entry.State == 0) return -1;
+					if (entry.State == 1 && entry.Hash == hash && KeysEqual(entry.Key, key))
+						return index;
+					index = (index + 1) & mask;
+				}
+				return -1;
+			}
+
+			bool TryGetValue(const K& key, V& value) const {
+				int32_t index = FindIndex(key);
+				if (index < 0) return false;
+				value = Entries[index].Value;
+				return true;
+			}
+
+			bool ContainsKey(const K& key) const {
+				return FindIndex(key) >= 0;
+			}
+
+			bool Contains(const K& key) const {
+				return FindIndex(key) >= 0;
+			}
+		};
+		using NativeHashMapEntryInt = NativeHashMapEntry<int, int>;
+		using NativeHashMapViewInt = NativeHashMapView<int, int>;
+		static_assert(sizeof(NativeHashMapEntryInt) == 16, "NativeHashMapEntry<int,int> layout drift.");
+		static_assert(offsetof(NativeHashMapEntryInt, State) == 12, "NativeHashMapEntry<int,int> state offset drift.");
+		static_assert(sizeof(NativeHashMapViewInt) == 32, "NativeHashMapView layout drift.");
+		static_assert(offsetof(NativeHashMapViewInt, Capacity) == 8 && offsetof(NativeHashMapViewInt, Count) == 12,
+			"NativeHashMapView field offset drift.");
+		template<typename K>
+		using NativeHashSetView = NativeHashMapView<K, uint8_t>;
+		static_assert(sizeof(NativeHashSetView<int>) == 32, "NativeHashSetView layout drift.");
+
+		// 托管容器的 _header 在偏移 0 指向 Control；Control 首字段为 NativeArray<Entry>（32 字节），随后 Capacity@32、Count@36。
+		template<typename K, typename V>
+		NativeHashMapView<K, V> MakeNativeHashMapViewFromManaged(const void* managed) {
+			NativeHashMapView<K, V> view{};
+			if (managed == nullptr) return view;
+			const uint8_t* control = *reinterpret_cast<const uint8_t* const*>(managed);
+			if (control == nullptr) return view;
+			view.Entries = *reinterpret_cast<const NativeHashMapEntry<K, V>* const*>(control);
+			view.Capacity = *reinterpret_cast<const int32_t*>(control + 32);
+			view.Count = *reinterpret_cast<const int32_t*>(control + 36);
+			return view;
+		}
+
+		template<typename T>
+		NativeHashSetView<T> MakeNativeHashSetViewFromManaged(const void* managed) {
+			return MakeNativeHashMapViewFromManaged<T, uint8_t>(managed);
+		}
+
+		// 只读队列视图：直接复用托管队列的 NativeArray 头指针布局；不提供入队、出队、扩容或释放。
+		template<typename T>
+		struct NativeQueueControl {
+			NativeArray<T> Buffer;
+			int32_t Head;
+			int32_t Tail;
+			int32_t Count;
+		};
+		static_assert(sizeof(NativeQueueControl<int>) == 48, "NativeQueueControl layout drift.");
+		static_assert(offsetof(NativeQueueControl<int>, Head) == 32, "NativeQueueControl head offset drift.");
+		static_assert(offsetof(NativeQueueControl<int>, Tail) == 36, "NativeQueueControl tail offset drift.");
+		static_assert(offsetof(NativeQueueControl<int>, Count) == 40, "NativeQueueControl count offset drift.");
+
+		template<typename T>
+		struct NativeQueueReadOnlyView {
+			NativeArray<NativeQueueControl<T>> m_Header;
+
+			const NativeQueueControl<T>* Control() const {
+				if (m_Header.m_Buffer == nullptr || m_Header.m_Length <= 0) return nullptr;
+				return static_cast<const NativeQueueControl<T>*>(m_Header.m_Buffer);
+			}
+			int32_t Count() const {
+				const NativeQueueControl<T>* control = Control();
+				return control != nullptr ? control->Count : 0;
+			}
+			int32_t Capacity() const {
+				const NativeQueueControl<T>* control = Control();
+				return control != nullptr ? control->Buffer.m_Length : 0;
+			}
+			bool IsCreated() const { return m_Header.m_Length > 0 && m_Header.m_Buffer != nullptr; }
+			bool IsEmpty() const { return Count() == 0; }
+			bool TryPeek(T& item) const {
+				const NativeQueueControl<T>* control = Control();
+				if (control == nullptr || control->Count <= 0 || control->Buffer.m_Buffer == nullptr) return false;
+				int32_t capacity = control->Buffer.m_Length;
+				if (capacity <= 0 || (capacity & (capacity - 1)) != 0) return false;
+				if (control->Head < 0 || control->Head >= capacity) return false;
+				item = static_cast<const T*>(control->Buffer.m_Buffer)[control->Head];
+				return true;
+			}
+		};
+		static_assert(sizeof(NativeQueueReadOnlyView<int>) == 32, "NativeQueueReadOnlyView layout drift.");
+
+		template<typename T>
+		NativeQueueReadOnlyView<T> MakeNativeQueueViewFromManaged(const void* managed) {
+			NativeQueueReadOnlyView<T> view{};
+			if (managed != nullptr)
+				std::memcpy(&view.m_Header, managed, sizeof(view.m_Header));
+			return view;
+		}
+
+		template<typename T>
+		struct NativeRingQueueControl {
+			NativeArray<T> Buffer;
+			int64_t Head;
+			int64_t Tail;
+		};
+		static_assert(sizeof(NativeRingQueueControl<int>) == 48, "NativeRingQueueControl layout drift.");
+		static_assert(offsetof(NativeRingQueueControl<int>, Head) == 32, "NativeRingQueueControl head offset drift.");
+		static_assert(offsetof(NativeRingQueueControl<int>, Tail) == 40, "NativeRingQueueControl tail offset drift.");
+
+		template<typename T>
+		struct NativeRingQueueReadOnlyView {
+			NativeArray<NativeRingQueueControl<T>> m_Header;
+
+			const NativeRingQueueControl<T>* Control() const {
+				if (m_Header.m_Buffer == nullptr || m_Header.m_Length <= 0) return nullptr;
+				return static_cast<const NativeRingQueueControl<T>*>(m_Header.m_Buffer);
+			}
+			int32_t Capacity() const {
+				const NativeRingQueueControl<T>* control = Control();
+				return control != nullptr ? control->Buffer.m_Length : 0;
+			}
+			int32_t Count() const {
+				const NativeRingQueueControl<T>* control = Control();
+				if (control == nullptr) return 0;
+				int64_t count = control->Tail - control->Head;
+				if (count <= 0) return 0;
+				return count > control->Buffer.m_Length ? control->Buffer.m_Length : static_cast<int32_t>(count);
+			}
+			bool IsCreated() const { return m_Header.m_Length > 0 && m_Header.m_Buffer != nullptr; }
+			bool IsEmpty() const {
+				const NativeRingQueueControl<T>* control = Control();
+				return control == nullptr || control->Tail == control->Head;
+			}
+			bool IsFull() const {
+				int32_t capacity = Capacity();
+				return capacity > 0 && Count() == capacity;
+			}
+			bool TryPeek(T& item) const {
+				const NativeRingQueueControl<T>* control = Control();
+				if (control == nullptr || control->Head == control->Tail || control->Buffer.m_Buffer == nullptr) return false;
+				int32_t capacity = control->Buffer.m_Length;
+				if (capacity <= 0 || control->Head < 0) return false;
+				uint64_t index = static_cast<uint64_t>(control->Head) % static_cast<uint64_t>(capacity);
+				item = static_cast<const T*>(control->Buffer.m_Buffer)[index];
+				return true;
+			}
+		};
+		static_assert(sizeof(NativeRingQueueReadOnlyView<int>) == 32, "NativeRingQueueReadOnlyView layout drift.");
+
+		template<typename T>
+		NativeRingQueueReadOnlyView<T> MakeNativeRingQueueViewFromManaged(const void* managed) {
+			NativeRingQueueReadOnlyView<T> view{};
+			if (managed != nullptr)
+				std::memcpy(&view.m_Header, managed, sizeof(view.m_Header));
+			return view;
+		}
 
 	} // namespace Collections
 } // namespace EntJoy

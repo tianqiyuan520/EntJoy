@@ -24,7 +24,8 @@ namespace NativeTranspiler.Analyzer.Common
         internal static NativeTranspiler.AutoSIMD GetEffectiveAutoSimd(ISymbol symbol, INamedTypeSymbol? attribute, Compilation compilation)
         {
             var requested = GetAutoSIMD(symbol, attribute);
-            return requested == NativeTranspiler.AutoSIMD.Enabled && SystemMathCall.RequiresScalar(symbol, compilation)
+            return requested == NativeTranspiler.AutoSIMD.Enabled && IsIspcBackend(symbol, attribute)
+                && SystemMathCall.RequiresScalar(symbol, compilation)
                 ? NativeTranspiler.AutoSIMD.Disabled : requested;
         }
         private const string AttributeNamespace = "NativeTranspiler";

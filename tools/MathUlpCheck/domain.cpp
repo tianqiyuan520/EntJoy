@@ -7,11 +7,11 @@
 #include "NativeSIMD_math.h"
 
 #if SIMD_MATH_PRECISION == 1
-using Math = entjoy_simd_math::Fastest;
+using Math = EntJoy::Mathematics::Simd::Fastest;
 #elif SIMD_MATH_PRECISION == 2
-using Math = entjoy_simd_math::High;
+using Math = EntJoy::Mathematics::Simd::High;
 #else
-using Math = entjoy_simd_math::IEEE;
+using Math = EntJoy::Mathematics::Simd::IEEE;
 #endif
 
 namespace

@@ -1,7 +1,6 @@
 // 停用：从唯一入口 05_Algorithms/GridSearch 不可达
-// IJobChunk + AutoSIMD + EntityBatch 路径正确性测试
-// 验证：AutoSIMD=Enabled 的 IJobChunk 走 EntityBatch adapter（SimdControlFlowGenerator 真 SIMD），
-//       计算结果与 C# 标量版本一致。
+// IJobChunk AutoSIMD=Enabled scalar fallback correctness test
+// 验证：IJobChunk 无论 AutoSIMD 开关均走标量 C++ 入口，计算结果与 C# 标量版本一致。
 // 覆盖 Light（纯乘加）与 Heavy（16×sin/cos，容差 1.5e-3）两种场景。
 
 // using System;
@@ -41,7 +40,7 @@
 
 // namespace EntJoySample.AutoSIMDTest
 // {
-    // Light IJobChunk: AutoSIMD=Enabled（EntityBatch 路径，SimdControlFlowGenerator）
+    // Light IJobChunk with AutoSIMD=Enabled (scalar fallback path)
 //     [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 //     public struct LightJobChunkAutoSIMDEntityBatch : IJobChunk
 //     {
@@ -59,7 +58,7 @@
 //         }
 //     }
 
-    // Heavy IJobChunk: AutoSIMD=Enabled（EntityBatch 路径，SimdControlFlowGenerator）
+    // Heavy IJobChunk with AutoSIMD=Enabled (scalar fallback path)
     // 注意：用 read-modify-write 模式（局部变量 + 字段修改 + 写回），
     // 与 IJobChunkMoveCompareTest 的 HeavyJobChunkCppFast 一致，确保 DecomposeStructLocals
     // 能分解为字段级 gather/scatter（直接 new 结构体赋值会触发 n_store_epi32 缺陷）。

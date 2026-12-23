@@ -270,11 +270,11 @@ namespace EntJoy.Mathematics
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static int max(int x, int y) => (x > y) ? x : y;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float max(float x, float y) => (x > y) ? x : y;
+        public static float max(float x, float y) => MathF.Max(x, y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static int min(int x, int y) => (x < y) ? x : y;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float min(float x, float y) => (x < y) ? x : y;
+        public static float min(float x, float y) => MathF.Min(x, y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float2 clamp(float2 v, float2 min, float2 max) => math.min(math.max(v, min), max);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

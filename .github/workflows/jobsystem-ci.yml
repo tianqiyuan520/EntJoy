@@ -55,6 +55,9 @@ jobs:
       - name: Validate documentation links and anchors
         shell: pwsh
         run: ./tests/DocLinksCheck/check.ps1
+      - name: Validate tools guide coverage
+        shell: pwsh
+        run: ./tests/ToolsGuideCheck/check.ps1
 
   framework-test:
     runs-on: ${{ matrix.os }}

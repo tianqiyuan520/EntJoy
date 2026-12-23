@@ -123,6 +123,19 @@ namespace EntJoy.ECS
             void* pointer = (void*)_chunk.GetComponentArrayPointer(index);
             return new ReadOnlySpan<T>((void*)((byte*)pointer + _start * Unsafe.SizeOf<T>()), _count);
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public OptionalSpan<T> ReadOnlyOptional<T>() where T : struct
+        {
+            _readState.ValidateTracked();
+            var componentType = ComponentTypeManager.GetComponentType(typeof(T));
+            if (!_chunk.Archetype.TryGetComponentTypeIndex(componentType, out int index))
+                return new OptionalSpan<T>(default, false);
+            if (_chunk.Archetype.Types[index].IsShared)
+                throw new NotSupportedException("Shared components have no per-entity column.");
+            void* pointer = (void*)_chunk.GetComponentArrayPointer(index);
+            return new OptionalSpan<T>(new ReadOnlySpan<T>((void*)((byte*)pointer + _start * Unsafe.SizeOf<T>()), _count), true);
+        }
     }
 
     public unsafe ref struct ChunkEnumerable<T0> where T0 : struct
@@ -357,6 +370,19 @@ namespace EntJoy.ECS
             if (_chunk.Archetype.Types[index].IsShared) throw new NotSupportedException("Shared components have no per-entity column.");
             void* pointer = (void*)_chunk.GetComponentArrayPointer(index);
             return new ReadOnlySpan<T>((void*)((byte*)pointer + _start * Unsafe.SizeOf<T>()), _count);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public OptionalSpan<T> ReadOnlyOptional<T>() where T : struct
+        {
+            _readState.ValidateTracked();
+            var componentType = ComponentTypeManager.GetComponentType(typeof(T));
+            if (!_chunk.Archetype.TryGetComponentTypeIndex(componentType, out int index))
+                return new OptionalSpan<T>(default, false);
+            if (_chunk.Archetype.Types[index].IsShared)
+                throw new NotSupportedException("Shared components have no per-entity column.");
+            void* pointer = (void*)_chunk.GetComponentArrayPointer(index);
+            return new OptionalSpan<T>(new ReadOnlySpan<T>((void*)((byte*)pointer + _start * Unsafe.SizeOf<T>()), _count), true);
         }
 
         /// <summary>

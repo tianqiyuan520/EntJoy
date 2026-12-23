@@ -29,8 +29,8 @@ public static unsafe class Access {
         var mergedHeader = File.ReadAllText(Path.Combine(result.OutputDir, "EntJoyGeneratedComponents.h"));
         var helpers = Directory.GetFiles(result.OutputDir, "SharpNative_App_Access_At*.h");
         Assert.Equal(2, helpers.Length);
-        Assert.Equal(1, System.Text.RegularExpressions.Regex.Matches(mergedHeader, @"int\* Data;").Count);
-        Assert.Equal(1, System.Text.RegularExpressions.Regex.Matches(mergedHeader, @"long long\* Data;").Count);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(mergedHeader, @"int\* Data;").Cast<System.Text.RegularExpressions.Match>());
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(mergedHeader, @"long long\* Data;").Cast<System.Text.RegularExpressions.Match>());
         Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(mergedHeader, @"\bData;").Count);
         var functions = helpers.Select(File.ReadAllText).ToArray();
         Assert.Single(functions.Where(s => s.Contains("int* SharpNative_")));

@@ -18,3 +18,11 @@ EJ2032 | EntJoy.ECS.SourceGenerator | Error | [ECSComponentLifecycle] requires a
 EJ2033 | EntJoy.ECS.SourceGenerator | Error | Lifecycle resource field must implement Dispose, Copy and Snapshot hooks
 EJ2034 | EntJoy.ECS.SourceGenerator | Error | Lifecycle field must be writable and non-pointer
 EJ2035 | EntJoy.ECS.SourceGenerator | Error | Lifecycle hooks are already implemented directly
+EJ2004 | EntJoy.ECS.SourceGenerator | Error | ECS component cannot be nested
+EJ2013 | EntJoy.ECS.SourceGenerator | Error | Reactive handler must be accessible
+EJ2014 | EntJoy.ECS.SourceGenerator | Error | Reactive ObserverEvents value is invalid
+EJ2024 | EntJoy.ECS.SourceGenerator | Error | IJobEntity Execute overload is ambiguous
+EJ2025 | EntJoy.ECS.SourceGenerator | Error | IJobEntity query filter attribute is invalid
+EJ3001 | EntJoy.ECS.SourceGenerator | Error | Multi-relation slot type must be a partial struct
+EJ3002 | EntJoy.ECS.SourceGenerator | Error | Multi-relation slot type must have a RelationSlot Target first field
+EJ3003 | EntJoy.ECS.SourceGenerator | Error | Multi-relation slot type cannot be generic or nested

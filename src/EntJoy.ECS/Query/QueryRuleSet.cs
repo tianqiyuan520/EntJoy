@@ -12,6 +12,9 @@ namespace EntJoy.ECS
         internal ComponentType[] Any;
         internal ComponentType[] None;
         internal ComponentType[] AllEnabled;
+        internal ComponentType[] Added;
+        internal ComponentType[] Removed;
+        internal ComponentType[] Disabled;
         internal bool RequiresChanged;
         internal ComponentType[] ChangedColumns;
         internal bool HasChangedSince;
@@ -35,6 +38,9 @@ namespace EntJoy.ECS
                 Any = NormalizeArray(builder.Any, snapshot),
                 None = NormalizeArray(builder.None, snapshot),
                 AllEnabled = NormalizeArray(builder.AllEnabled, snapshot),
+                Added = NormalizeArray(builder.Added, snapshot),
+                Removed = NormalizeArray(builder.Removed, snapshot),
+                Disabled = NormalizeArray(builder.Disabled, snapshot),
                 RequiresChanged = builder.RequiresChanged,
                 ChangedColumns = NormalizeArray(builder.ChangedColumns, snapshot),
                 HasChangedSince = builder.HasChangedSince,
@@ -76,6 +82,9 @@ namespace EntJoy.ECS
             clone.Any = NormalizeArray(Any, true);
             clone.None = NormalizeArray(None, true);
             clone.AllEnabled = NormalizeArray(AllEnabled, true);
+            clone.Added = NormalizeArray(Added, true);
+            clone.Removed = NormalizeArray(Removed, true);
+            clone.Disabled = NormalizeArray(Disabled, true);
             clone.ChangedColumns = NormalizeArray(ChangedColumns, true);
             return clone;
         }
@@ -119,6 +128,9 @@ namespace EntJoy.ECS
                 && Utils.SetEquals(Any, other.Any)
                 && Utils.SetEquals(None, other.None)
                 && Utils.SetEquals(AllEnabled, other.AllEnabled)
+                && Utils.SetEquals(Added, other.Added)
+                && Utils.SetEquals(Removed, other.Removed)
+                && Utils.SetEquals(Disabled, other.Disabled)
                 && Utils.SetEquals(ChangedColumns, other.ChangedColumns);
         }
 
@@ -135,6 +147,9 @@ namespace EntJoy.ECS
                 hash = hash * 31 + Utils.CalculateUnorderedHash(Any);
                 hash = hash * 31 + Utils.CalculateUnorderedHash(None);
                 hash = hash * 31 + Utils.CalculateUnorderedHash(AllEnabled);
+                hash = hash * 31 + Utils.CalculateUnorderedHash(Added);
+                hash = hash * 31 + Utils.CalculateUnorderedHash(Removed);
+                hash = hash * 31 + Utils.CalculateUnorderedHash(Disabled);
                 hash = hash * 31 + (RequiresChanged ? 1 : 0);
                 hash = hash * 31 + Utils.CalculateUnorderedHash(ChangedColumns);
                 hash = hash * 31 + (HasChangedSince ? 1 : 0);

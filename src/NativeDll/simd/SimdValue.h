@@ -4,7 +4,10 @@
 // simd_value<float2> = pair of simd_value<float> (x,y)
 // simd_value<int2>   = pair of simd_value<int> (x,y)
 #pragma once
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include <tuple>
 #include <type_traits>
@@ -29,102 +32,231 @@ static inline void CpuPause() noexcept
 template<typename T> struct simd_value;
 struct simd_mask;
 
+namespace EntJoy::Simd::Rules {
+    template<typename T>
+    struct ArithmeticFor;
+    template<typename T>
+    struct BitwiseFor;
+    template<typename T>
+    struct MathFor;
+}
+
+namespace EntJoy::Simd::Lanes {
+    template<typename T>
+    struct LaneStorage;
+
+    template<>
+    struct LaneStorage<float> {
+        using Register = n_float;
+        static Register broadcast(float s) { return n_set1_ps(s); }
+        static Register load(const float* p) { return n_load_ps(p); }
+        static void store(float* p, Register v) { n_store_ps(p, v); }
+        static float extract(Register v, int lane) { return n_extract_lane_f32(v, lane); }
+    };
+
+    template<>
+    struct LaneStorage<int> {
+        using Register = n_int;
+        static Register broadcast(int s) { return n_set1_epi32(s); }
+        static Register load(const int* p) { return n_load_epi32(p); }
+        static void store(int* p, Register v) { n_store_epi32(p, v); }
+        static int extract(Register v, int lane) { return n_extract_lane_epi32(v, lane); }
+    };
+
+    struct DoubleRegisters {
+        n_double lower;
+#if !defined(NSIMD_SCALAR)
+        n_double upper;
+#endif
+        DoubleRegisters() = default;
+        DoubleRegisters(n_double low, n_double high) : lower(low)
+#if !defined(NSIMD_SCALAR)
+            , upper(high)
+#endif
+        { (void)high; }
+        n_double high() const {
+#if defined(NSIMD_SCALAR)
+            return lower;
+#else
+            return upper;
+#endif
+        }
+    };
+
+    template<>
+    struct LaneStorage<double> {
+        using Register = DoubleRegisters;
+        static constexpr int Half = (NSIMD_WIDTH + 1) / 2;
+        static Register broadcast(double s) { return Register(n_set1_pd(s), n_set1_pd(s)); }
+        static Register load(const double* p) {
+            return Register(n_load_pd(p), n_load_pd(p + (NSIMD_WIDTH == 1 ? 0 : Half)));
+        }
+        static void store(double* p, Register v) {
+            n_store_pd(p, v.lower);
+            if constexpr (NSIMD_WIDTH > 1) n_store_pd(p + Half, v.high());
+        }
+        static double extract(Register v, int lane) {
+            double values[NSIMD_WIDTH];
+            store(values, v);
+            return values[lane];
+        }
+    };
+
+    template<typename Derived, typename Lane>
+    struct LaneValueBase {
+        using Rules = LaneStorage<Lane>;
+        using Register = typename Rules::Register;
+        Register v;
+        LaneValueBase() = default;
+        explicit LaneValueBase(Register value) requires (!std::is_same_v<Register, Lane>) : v(value) {}
+        LaneValueBase(Lane scalar) : v(Rules::broadcast(scalar)) {}
+        Derived& operator=(Lane scalar) { v = Rules::broadcast(scalar); return static_cast<Derived&>(*this); }
+        static Derived broadcast(Lane value) { return Derived{ Rules::broadcast(value) }; }
+        static Derived load(const Lane* p) { return Derived{ Rules::load(p) }; }
+        void store(Lane* p) const { Rules::store(p, v); }
+        Lane lane(int index) const { return Rules::extract(v, index); }
+        friend Derived operator-(Derived a) {
+            return EntJoy::Simd::Rules::ArithmeticFor<Lane>::neg(a);
+        }
+        Derived& operator+=(Derived other) {
+            v = EntJoy::Simd::Rules::ArithmeticFor<Lane>::add(static_cast<Derived&>(*this), other).v;
+            return static_cast<Derived&>(*this);
+        }
+        Derived& operator-=(Derived other) {
+            v = EntJoy::Simd::Rules::ArithmeticFor<Lane>::sub(static_cast<Derived&>(*this), other).v;
+            return static_cast<Derived&>(*this);
+        }
+        Derived& operator*=(Derived other) {
+            v = EntJoy::Simd::Rules::ArithmeticFor<Lane>::mul(static_cast<Derived&>(*this), other).v;
+            return static_cast<Derived&>(*this);
+        }
+    };
+}
+
+namespace EntJoy::Simd::Scalar {
+    template<typename Derived, typename Lane>
+    struct Value : EntJoy::Simd::Lanes::LaneValueBase<Derived, Lane> {
+        using Base = EntJoy::Simd::Lanes::LaneValueBase<Derived, Lane>;
+        using Base::Base;
+        using Base::operator=;
+        static constexpr int Half = (NSIMD_WIDTH + 1) / 2;
+    protected:
+        Derived self() const { return static_cast<const Derived&>(*this); }
+    };
+}
+
+namespace EntJoy::Simd::Scalar {
+    template<typename Derived, typename MathForType = EntJoy::Simd::Rules::MathFor<float>>
+    struct FloatValue : Value<Derived, float> {
+        using Base = Value<Derived, float>;
+        using Math = MathForType;
+        using Base::Base;
+        using Base::operator=;
+
+  template<typename Tarr>
+  static Derived gathf(const Tarr* base, n_int idx) {
+  return Derived{ n_gather_ps<sizeof(Tarr)>((const float*)base, idx) };
+  }
+        template<typename Tarr>
+        static Derived gathfy(const Tarr* base, n_int idx) {
+            return Derived{ n_gather_ps<sizeof(Tarr)>(((const float*)base) + 1, idx) };
+        }
+        Derived floor() const { return Math::floor(self()); }
+        Derived ceil() const { return Math::ceil(self()); }
+        Derived round() const { return Math::round(self()); }
+        Derived trunc() const { return Math::trunc(self()); }
+        Derived sin() const { return Math::sin(self()); }
+        Derived cos() const { return Math::cos(self()); }
+        Derived tan() const { return Math::tan(self()); }
+        Derived asin() const { return Math::asin(self()); }
+        Derived acos() const { return Math::acos(self()); }
+        Derived atan() const { return Math::atan(self()); }
+        Derived sinh() const { return Math::sinh(self()); }
+        Derived cosh() const { return Math::cosh(self()); }
+        Derived tanh() const { return Math::tanh(self()); }
+        Derived exp() const { return Math::exp(self()); }
+        Derived log() const { return Math::log(self()); }
+        Derived log10() const { return Math::log10(self()); }
+        friend Derived atan2(Derived a, Derived b) { return Math::atan2(a, b); }
+        friend Derived pow(Derived a, Derived b) { return Math::pow(a, b); }
+        void sincos(Derived* s, Derived* c) const { Math::sincos(self(), s, c); }
+
+        friend Derived min(Derived a, Derived b) { return Derived{ n_min_ps(a.v, b.v) }; }
+        friend Derived max(Derived a, Derived b) { return Derived{ n_max_ps(a.v, b.v) }; }
+    };
+}
+
 // ============================================================
 // simd_value<float>
 // ============================================================
 template<>
-struct simd_value<float> {
-    n_float v;
+struct simd_value<float> : EntJoy::Simd::Scalar::FloatValue<simd_value<float>> {
+    using Base = EntJoy::Simd::Scalar::FloatValue<simd_value<float>>;
+    using Base::Base;
+    using Base::operator=;
     simd_value() = default;
-#if !defined(NSIMD_SCALAR)
-    explicit simd_value(n_float val) : v(val) {}
-#endif
-    simd_value& operator=(float s) { v = n_set1_ps(s); return *this; }
-    // Non-explicit scalar broadcast constructor enables implicit float→simd_value<float> conversion
-    // (needed for min(v, scalar) and operator arguments where the scalar side needs to match SIMD width)
-    simd_value(float s) : v(n_set1_ps(s)) {}
-
-    static simd_value broadcast(float s) { return simd_value{ n_set1_ps(s) }; }
-    static simd_value load(const float* p) { return simd_value{ n_load_ps(p) }; }
-    void store(float* p) const { n_store_ps(p, v); }
-
-    template<typename Tarr>
-    static inline simd_value gathf(const Tarr* base, n_int idx) {
-        return simd_value{ n_gather_ps<sizeof(Tarr)>((const float*)base, idx) };
-    }
-    template<typename Tarr>
-    static inline simd_value gathfy(const Tarr* base, n_int idx) {
-        return simd_value{ n_gather_ps<sizeof(Tarr)>(((const float*)base) + 1, idx) };
-    }
-
-
-    friend simd_value operator+(simd_value a, simd_value b) { return simd_value{ n_add_ps(a.v, b.v) }; }
-    friend simd_value operator-(simd_value a, simd_value b) { return simd_value{ n_sub_ps(a.v, b.v) }; }
-    friend simd_value operator*(simd_value a, simd_value b) { return simd_value{ n_mul_ps(a.v, b.v) }; }
-    friend simd_value operator/(simd_value a, simd_value b) { return simd_value{ n_div_ps(a.v, b.v) }; }
-    // Unary minus
-    friend simd_value operator-(simd_value a) { return simd_value{ n_neg_ps(a.v) }; }
-    // Compound assignment (scalar operands convert via the non-explicit ctor)
-    friend simd_value& operator+=(simd_value& a, simd_value b) { a.v = n_add_ps(a.v, b.v); return a; }
-    friend simd_value& operator-=(simd_value& a, simd_value b) { a.v = n_sub_ps(a.v, b.v); return a; }
-    friend simd_value& operator*=(simd_value& a, simd_value b) { a.v = n_mul_ps(a.v, b.v); return a; }
-    // scalar float
-    friend simd_value operator+(simd_value a, float b) { return simd_value{ n_add_ps(a.v, n_set1_ps(b)) }; }
-    friend simd_value operator-(simd_value a, float b) { return simd_value{ n_sub_ps(a.v, n_set1_ps(b)) }; }
-    friend simd_value operator*(simd_value a, float b) { return simd_value{ n_mul_ps(a.v, n_set1_ps(b)) }; }
-    friend simd_value operator/(simd_value a, float b) { return simd_value{ n_div_ps(a.v, n_set1_ps(b)) }; }
-    friend simd_value operator+(float a, simd_value b) { return simd_value{ n_add_ps(n_set1_ps(a), b.v) }; }
-    friend simd_value operator-(float a, simd_value b) { return simd_value{ n_sub_ps(n_set1_ps(a), b.v) }; }
-    friend simd_value operator*(float a, simd_value b) { return simd_value{ n_mul_ps(n_set1_ps(a), b.v) }; }
-    friend simd_value operator/(float a, simd_value b) { return simd_value{ n_div_ps(n_set1_ps(a), b.v) }; }
-    // scalar int → float promotion
-    friend simd_value operator+(simd_value a, int b) { return simd_value{ n_add_ps(a.v, n_cvtepi32_ps(n_set1_epi32(b))) }; }
-    friend simd_value operator-(simd_value a, int b) { return simd_value{ n_sub_ps(a.v, n_cvtepi32_ps(n_set1_epi32(b))) }; }
-    friend simd_value operator*(simd_value a, int b) { return simd_value{ n_mul_ps(a.v, n_cvtepi32_ps(n_set1_epi32(b))) }; }
-    friend simd_value operator/(simd_value a, int b) { return simd_value{ n_div_ps(a.v, n_cvtepi32_ps(n_set1_epi32(b))) }; }
-    friend simd_value operator+(int a, simd_value b) { return simd_value{ n_add_ps(n_cvtepi32_ps(n_set1_epi32(a)), b.v) }; }
-    friend simd_value operator-(int a, simd_value b) { return simd_value{ n_sub_ps(n_cvtepi32_ps(n_set1_epi32(a)), b.v) }; }
-    friend simd_value operator*(int a, simd_value b) { return simd_value{ n_mul_ps(n_cvtepi32_ps(n_set1_epi32(a)), b.v) }; }
-    friend simd_value operator/(int a, simd_value b) { return simd_value{ n_div_ps(n_cvtepi32_ps(n_set1_epi32(a)), b.v) }; }
-
-    // SIMD float comparisons (declared only; defined after simd_mask is fully declared)
-    friend simd_mask operator<(simd_value a, simd_value b);
-    friend simd_mask operator<=(simd_value a, simd_value b);
-    friend simd_mask operator>(simd_value a, simd_value b);
-    friend simd_mask operator>=(simd_value a, simd_value b);
-    friend simd_mask operator==(simd_value a, simd_value b);
-    friend simd_mask operator!=(simd_value a, simd_value b);
-
-    friend simd_value min(simd_value a, simd_value b) { return simd_value{ n_min_ps(a.v, b.v) }; }
-    friend simd_value max(simd_value a, simd_value b) { return simd_value{ n_max_ps(a.v, b.v) }; }
-
-    // Full-Width SIMD: floor/ceil/round/trunc - vectorized via native instructions
-    simd_value floor() const { return simd_value{ n_floor_ps(v) }; }
-    simd_value ceil()  const { return simd_value{ n_ceil_ps(v) }; }
-    simd_value round() const { return simd_value{ n_round_ps(v) }; }
-    simd_value trunc() const { return simd_value{ n_trunc_ps(v) }; }
-
-    // 整宽向量超越函数：直调 NativeSIMD_math.h 的 n_*_ps（定义域与精度档在那一层统一）
-    simd_value sin()    const { return simd_value{ entjoy_simd_math::Fastest::sin(v) }; }
-    simd_value cos()    const { return simd_value{ entjoy_simd_math::Fastest::cos(v) }; }
-    simd_value tan()    const { return simd_value{ entjoy_simd_math::Fastest::tan(v) }; }
-    simd_value asin()   const { return simd_value{ entjoy_simd_math::Fastest::asin(v) }; }
-    simd_value acos()   const { return simd_value{ entjoy_simd_math::Fastest::acos(v) }; }
-    simd_value atan()   const { return simd_value{ entjoy_simd_math::Fastest::atan(v) }; }
-    simd_value sinh()   const { return simd_value{ entjoy_simd_math::Fastest::sinh(v) }; }
-    simd_value cosh()   const { return simd_value{ entjoy_simd_math::Fastest::cosh(v) }; }
-    simd_value tanh()   const { return simd_value{ entjoy_simd_math::Fastest::tanh(v) }; }
-    simd_value exp()    const { return simd_value{ entjoy_simd_math::Fastest::exp(v) }; }
-    simd_value log()    const { return simd_value{ entjoy_simd_math::Fastest::log(v) }; }
-    simd_value log10()  const { return simd_value{ entjoy_simd_math::Fastest::log10(v) }; }
-
-    // Two-argument forms
-    friend simd_value atan2(simd_value a, simd_value b) { return simd_value{ entjoy_simd_math::Fastest::atan2(a.v, b.v) }; }
-    friend simd_value pow(simd_value a, simd_value b)   { return simd_value{ entjoy_simd_math::Fastest::pow(a.v, b.v) }; }
-
-    // Simultaneous sin+cos (faster than separate calls)
-    void sincos(simd_value* s, simd_value* c) const { entjoy_simd_math::Fastest::sincos(v, &s->v, &c->v); }
+    static simd_value<float> gather(const float* base, n_int idx, simd_mask active);
 };
+
+template<typename T> requires std::is_same_v<T, float>
+inline simd_value<T> operator+(simd_value<T> a, int b) {
+    return simd_value<T>{ n_add_ps(a.v, n_cvtepi32_ps(n_set1_epi32(b))) };
+}
+template<typename T> requires std::is_same_v<T, float>
+inline simd_value<T> operator-(simd_value<T> a, int b) {
+    return simd_value<T>{ n_sub_ps(a.v, n_cvtepi32_ps(n_set1_epi32(b))) };
+}
+template<typename T> requires std::is_same_v<T, float>
+inline simd_value<T> operator*(simd_value<T> a, int b) {
+    return simd_value<T>{ n_mul_ps(a.v, n_cvtepi32_ps(n_set1_epi32(b))) };
+}
+template<typename T> requires std::is_same_v<T, float>
+inline simd_value<T> operator/(simd_value<T> a, int b) {
+    return simd_value<T>{ n_div_ps(a.v, n_cvtepi32_ps(n_set1_epi32(b))) };
+}
+template<typename T> requires std::is_same_v<T, float>
+inline simd_value<T> operator+(int a, simd_value<T> b) {
+    return simd_value<T>{ n_add_ps(n_cvtepi32_ps(n_set1_epi32(a)), b.v) };
+}
+template<typename T> requires std::is_same_v<T, float>
+inline simd_value<T> operator-(int a, simd_value<T> b) {
+    return simd_value<T>{ n_sub_ps(n_cvtepi32_ps(n_set1_epi32(a)), b.v) };
+}
+template<typename T> requires std::is_same_v<T, float>
+inline simd_value<T> operator*(int a, simd_value<T> b) {
+    return simd_value<T>{ n_mul_ps(n_cvtepi32_ps(n_set1_epi32(a)), b.v) };
+}
+template<typename T> requires std::is_same_v<T, float>
+inline simd_value<T> operator/(int a, simd_value<T> b) {
+    return simd_value<T>{ n_div_ps(n_cvtepi32_ps(n_set1_epi32(a)), b.v) };
+}
+
+namespace EntJoy::Simd::Rules {
+    template<>
+    struct MathFor<float> {
+        static simd_value<float> floor(simd_value<float> a) { return simd_value<float>{ n_floor_ps(a.v) }; }
+        static simd_value<float> ceil(simd_value<float> a) { return simd_value<float>{ n_ceil_ps(a.v) }; }
+        static simd_value<float> round(simd_value<float> a) { return simd_value<float>{ n_round_ps(a.v) }; }
+        static simd_value<float> trunc(simd_value<float> a) { return simd_value<float>{ n_trunc_ps(a.v) }; }
+        static simd_value<float> sin(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::sin(a.v) }; }
+        static simd_value<float> cos(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::cos(a.v) }; }
+        static simd_value<float> tan(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::tan(a.v) }; }
+        static simd_value<float> asin(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::asin(a.v) }; }
+        static simd_value<float> acos(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::acos(a.v) }; }
+        static simd_value<float> atan(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::atan(a.v) }; }
+        static simd_value<float> sinh(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::sinh(a.v) }; }
+        static simd_value<float> cosh(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::cosh(a.v) }; }
+        static simd_value<float> tanh(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::tanh(a.v) }; }
+        static simd_value<float> exp(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::exp(a.v) }; }
+        static simd_value<float> log(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::log(a.v) }; }
+        static simd_value<float> log10(simd_value<float> a) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::log10(a.v) }; }
+        static simd_value<float> atan2(simd_value<float> a, simd_value<float> b) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::atan2(a.v, b.v) }; }
+        static simd_value<float> pow(simd_value<float> a, simd_value<float> b) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::pow(a.v, b.v) }; }
+        static void sincos(simd_value<float> a, simd_value<float>* s, simd_value<float>* c) {
+            EntJoy::Mathematics::Simd::Fastest::sincos(a.v, &s->v, &c->v);
+        }
+    };
+}
 
 // ============================================================
 // simd_mask
@@ -148,8 +280,10 @@ struct simd_mask {
         return simd_mask{ true };
 #endif
     }
+    static simd_mask from_bool(bool value) { return value ? all_true() : ~all_true(); }
     bool all_false() const { return n_all_zero(m) != 0; }
     bool any_true() const { return n_any_true(m) != 0; }
+    bool test(int lane) const { return (n_mask_to_bitmask(m) & (1 << lane)) != 0; }
 
     friend simd_mask operator&(simd_mask a, simd_mask b) { return simd_mask{ n_and_mask(a.m, b.m) }; }
     friend simd_mask operator|(simd_mask a, simd_mask b) { return simd_mask{ n_or_mask(a.m, b.m) }; }
@@ -160,204 +294,477 @@ struct simd_mask {
     simd_mask& operator^=(simd_mask other) { m = n_xor_mask(m, other.m); return *this; }
 };
 
-// simd_value<float> comparison operators (defined after simd_mask is fully declared)
-inline simd_mask operator<(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_lt_ps(a.v, b.v) }; }
-inline simd_mask operator<=(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_le_ps(a.v, b.v) }; }
-inline simd_mask operator>(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_gt_ps(a.v, b.v) }; }
-inline simd_mask operator>=(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_ge_ps(a.v, b.v) }; }
-inline simd_mask operator==(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_eq_ps(a.v, b.v) }; }
-inline simd_mask operator!=(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_ne_ps(a.v, b.v) }; }
+inline simd_value<float> simd_value<float>::gather(const float* base, n_int idx, simd_mask active) {
+    int indices[NSIMD_WIDTH]; float values[NSIMD_WIDTH]{};
+    n_store_epi32(indices, idx);
+    unsigned bits = n_mask_to_bitmask(active.m);
+    for (int i = 0; i < NSIMD_WIDTH; ++i)
+        if (bits & (1u << i)) values[i] = base[indices[i]];
+    return simd_value<float>::load(values);
+}
+
+namespace EntJoy::Simd::Rules {
+    template<typename T>
+    struct ComparisonFor;
+
+    template<>
+    struct ComparisonFor<float> {
+        static simd_mask lt(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_lt_ps(a.v, b.v) }; }
+        static simd_mask le(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_le_ps(a.v, b.v) }; }
+        static simd_mask gt(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_gt_ps(a.v, b.v) }; }
+        static simd_mask ge(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_ge_ps(a.v, b.v) }; }
+        static simd_mask eq(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_eq_ps(a.v, b.v) }; }
+        static simd_mask ne(simd_value<float> a, simd_value<float> b) { return simd_mask{ n_cmp_ne_ps(a.v, b.v) }; }
+    };
+
+}
+
+template<typename T> inline simd_mask operator<(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::lt(a, b);
+}
+template<typename T> inline simd_mask operator<=(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::le(a, b);
+}
+template<typename T> inline simd_mask operator>(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::gt(a, b);
+}
+template<typename T> inline simd_mask operator>=(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::ge(a, b);
+}
+template<typename T> inline simd_mask operator==(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::eq(a, b);
+}
+template<typename T> inline simd_mask operator!=(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::ne(a, b);
+}
+template<typename T> inline simd_mask operator<(simd_value<T> a, T b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::lt(a, simd_value<T>::broadcast(b));
+}
+template<typename T> inline simd_mask operator<=(simd_value<T> a, T b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::le(a, simd_value<T>::broadcast(b));
+}
+template<typename T> inline simd_mask operator>(simd_value<T> a, T b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::gt(a, simd_value<T>::broadcast(b));
+}
+template<typename T> inline simd_mask operator>=(simd_value<T> a, T b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::ge(a, simd_value<T>::broadcast(b));
+}
+template<typename T> inline simd_mask operator==(simd_value<T> a, T b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::eq(a, simd_value<T>::broadcast(b));
+}
+template<typename T> inline simd_mask operator!=(simd_value<T> a, T b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::ne(a, simd_value<T>::broadcast(b));
+}
+template<typename T> inline simd_mask operator<(T a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::lt(simd_value<T>::broadcast(a), b);
+}
+template<typename T> inline simd_mask operator<=(T a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::le(simd_value<T>::broadcast(a), b);
+}
+template<typename T> inline simd_mask operator>(T a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::gt(simd_value<T>::broadcast(a), b);
+}
+template<typename T> inline simd_mask operator>=(T a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::ge(simd_value<T>::broadcast(a), b);
+}
+template<typename T> inline simd_mask operator==(T a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::eq(simd_value<T>::broadcast(a), b);
+}
+template<typename T> inline simd_mask operator!=(T a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ComparisonFor<T>::ne(simd_value<T>::broadcast(a), b);
+}
+
+namespace EntJoy::Simd::Rules {
+    template<typename T>
+    struct ArithmeticFor;
+
+    template<>
+    struct ArithmeticFor<float> {
+        static simd_value<float> neg(simd_value<float> a) { return simd_value<float>{ n_neg_ps(a.v) }; }
+        static simd_value<float> add(simd_value<float> a, simd_value<float> b) { return simd_value<float>{ n_add_ps(a.v, b.v) }; }
+        static simd_value<float> sub(simd_value<float> a, simd_value<float> b) { return simd_value<float>{ n_sub_ps(a.v, b.v) }; }
+        static simd_value<float> mul(simd_value<float> a, simd_value<float> b) { return simd_value<float>{ n_mul_ps(a.v, b.v) }; }
+        static simd_value<float> div(simd_value<float> a, simd_value<float> b) { return simd_value<float>{ n_div_ps(a.v, b.v) }; }
+    };
+
+    template<typename T>
+    struct BitwiseFor;
+
+    template<>
+    struct BitwiseFor<int> {
+        static n_int bitAnd(n_int a, n_int b) { return n_and_epi32(a, b); }
+        static n_int bitOr(n_int a, n_int b) { return n_or_epi32(a, b); }
+        static n_int bitXor(n_int a, n_int b) { return n_xor_epi32(a, b); }
+    };
+
+    template<typename T>
+    struct ShiftFor;
+
+    template<>
+    struct ShiftFor<int> {
+        static n_int rightArithmetic(n_int value, int shift) { return n_srai_epi32(value, shift); }
+        static n_int rightLogical(n_int value, unsigned int shift) { return n_srli_epi32(value, shift); }
+        static n_int left(n_int value, int shift) { return n_slli_epi32(value, shift); }
+        static n_int leftByVector(n_int value, n_int shift) {
+            n_int counts = n_and_epi32(shift, n_set1_epi32(31));
+#if defined(NSIMD_AVX512)
+            return _mm512_sllv_epi32(value, counts);
+#elif defined(NSIMD_AVX2)
+            return _mm256_sllv_epi32(value, counts);
+#else
+            int values[NSIMD_WIDTH], shifts[NSIMD_WIDTH], result[NSIMD_WIDTH];
+            n_store_epi32(values, value);
+            n_store_epi32(shifts, counts);
+            for (int i = 0; i < NSIMD_WIDTH; i++)
+                result[i] = static_cast<int>(static_cast<unsigned int>(values[i]) << shifts[i]);
+            return n_load_epi32(result);
+#endif
+        }
+        static n_int rightArithmeticByVector(n_int value, n_int shift) {
+            n_int counts = n_and_epi32(shift, n_set1_epi32(31));
+#if defined(NSIMD_AVX512)
+            return _mm512_srav_epi32(value, counts);
+#elif defined(NSIMD_AVX2)
+            return _mm256_srav_epi32(value, counts);
+#else
+            int values[NSIMD_WIDTH], shifts[NSIMD_WIDTH], result[NSIMD_WIDTH];
+            n_store_epi32(values, value);
+            n_store_epi32(shifts, counts);
+            for (int i = 0; i < NSIMD_WIDTH; i++)
+                result[i] = values[i] >> shifts[i];
+            return n_load_epi32(result);
+#endif
+        }
+        static n_int rightLogicalByVector(n_int value, n_int shift) {
+            n_int counts = n_and_epi32(shift, n_set1_epi32(31));
+#if defined(NSIMD_AVX512)
+            return _mm512_srlv_epi32(value, counts);
+#elif defined(NSIMD_AVX2)
+            return _mm256_srlv_epi32(value, counts);
+#else
+            int values[NSIMD_WIDTH], shifts[NSIMD_WIDTH], result[NSIMD_WIDTH];
+            n_store_epi32(values, value);
+            n_store_epi32(shifts, counts);
+            for (int i = 0; i < NSIMD_WIDTH; i++)
+                result[i] = static_cast<int>(static_cast<unsigned int>(values[i]) >> shifts[i]);
+            return n_load_epi32(result);
+#endif
+        }
+    };
+
+    template<typename T>
+    struct NativeMinMaxFor;
+
+    template<>
+    struct NativeMinMaxFor<float> {
+        static simd_value<float> min(simd_value<float> a, simd_value<float> b) {
+            return simd_value<float>{ n_min_ps(a.v, b.v) };
+        }
+        static simd_value<float> max(simd_value<float> a, simd_value<float> b) {
+            return simd_value<float>{ n_max_ps(a.v, b.v) };
+        }
+    };
+}
+
+template<typename T> inline simd_value<T> operator+(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ArithmeticFor<T>::add(a, b);
+}
+template<typename T> inline simd_value<T> operator-(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ArithmeticFor<T>::sub(a, b);
+}
+template<typename T> inline simd_value<T> operator*(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ArithmeticFor<T>::mul(a, b);
+}
+template<typename T> inline simd_value<T> operator/(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::ArithmeticFor<T>::div(a, b);
+}
+template<typename T> inline simd_value<T> operator+(simd_value<T> a, T b) {
+    return a + simd_value<T>::broadcast(b);
+}
+template<typename T> inline simd_value<T> operator-(simd_value<T> a, T b) {
+    return a - simd_value<T>::broadcast(b);
+}
+template<typename T> inline simd_value<T> operator*(simd_value<T> a, T b) {
+    return a * simd_value<T>::broadcast(b);
+}
+template<typename T> inline simd_value<T> operator/(simd_value<T> a, T b) {
+    return a / simd_value<T>::broadcast(b);
+}
+template<typename T> inline simd_value<T> operator+(T a, simd_value<T> b) {
+    return simd_value<T>::broadcast(a) + b;
+}
+template<typename T> inline simd_value<T> operator-(T a, simd_value<T> b) {
+    return simd_value<T>::broadcast(a) - b;
+}
+template<typename T> inline simd_value<T> operator*(T a, simd_value<T> b) {
+    return simd_value<T>::broadcast(a) * b;
+}
+template<typename T> inline simd_value<T> operator/(T a, simd_value<T> b) {
+    return simd_value<T>::broadcast(a) / b;
+}
+template<typename T> inline simd_value<T> operator&(simd_value<T> a, simd_value<T> b) {
+    return simd_value<T>{ EntJoy::Simd::Rules::BitwiseFor<T>::bitAnd(a.v, b.v) };
+}
+template<typename T> inline simd_value<T> operator|(simd_value<T> a, simd_value<T> b) {
+    return simd_value<T>{ EntJoy::Simd::Rules::BitwiseFor<T>::bitOr(a.v, b.v) };
+}
+template<typename T> inline simd_value<T> operator^(simd_value<T> a, simd_value<T> b) {
+    return simd_value<T>{ EntJoy::Simd::Rules::BitwiseFor<T>::bitXor(a.v, b.v) };
+}
+template<typename T> inline simd_value<T> operator&(simd_value<T> a, T b) {
+    return a & simd_value<T>::broadcast(b);
+}
+template<typename T> inline simd_value<T> operator|(simd_value<T> a, T b) {
+    return a | simd_value<T>::broadcast(b);
+}
+template<typename T> inline simd_value<T> operator^(simd_value<T> a, T b) {
+    return a ^ simd_value<T>::broadcast(b);
+}
+template<typename T> inline simd_value<T> operator&(T a, simd_value<T> b) {
+    return simd_value<T>::broadcast(a) & b;
+}
+template<typename T> inline simd_value<T> operator|(T a, simd_value<T> b) {
+    return simd_value<T>::broadcast(a) | b;
+}
+template<typename T> inline simd_value<T> operator^(T a, simd_value<T> b) {
+    return simd_value<T>::broadcast(a) ^ b;
+}
+
+template<typename T> inline simd_value<T> operator&(simd_value<T> a, unsigned int b) {
+    return a & simd_value<T>::broadcast(static_cast<T>(b));
+}
+template<typename T> inline simd_value<T> operator|(simd_value<T> a, unsigned int b) {
+    return a | simd_value<T>::broadcast(static_cast<T>(b));
+}
+template<typename T> inline simd_value<T> operator^(simd_value<T> a, unsigned int b) {
+    return a ^ simd_value<T>::broadcast(static_cast<T>(b));
+}
+template<typename T> inline simd_value<T> operator&(unsigned int a, simd_value<T> b) {
+    return simd_value<T>::broadcast(static_cast<T>(a)) & b;
+}
+template<typename T> inline simd_value<T> operator|(unsigned int a, simd_value<T> b) {
+    return simd_value<T>::broadcast(static_cast<T>(a)) | b;
+}
+template<typename T> inline simd_value<T> operator^(unsigned int a, simd_value<T> b) {
+    return simd_value<T>::broadcast(static_cast<T>(a)) ^ b;
+}
+template<typename T> inline simd_value<T> operator>>(simd_value<T> a, int shift) {
+    return simd_value<T>{ EntJoy::Simd::Rules::ShiftFor<T>::rightArithmetic(a.v, shift) };
+}
+template<typename T> inline simd_value<T> operator>>(simd_value<T> a, unsigned int shift) {
+    return simd_value<T>{ EntJoy::Simd::Rules::ShiftFor<T>::rightLogical(a.v, shift) };
+}
+template<typename T> inline simd_value<T> operator<<(simd_value<T> a, int shift) {
+    return simd_value<T>{ EntJoy::Simd::Rules::ShiftFor<T>::left(a.v, shift) };
+}
+template<typename T> inline simd_value<T> operator<<(simd_value<T> a, simd_value<T> shift) {
+    return simd_value<T>{ EntJoy::Simd::Rules::ShiftFor<T>::leftByVector(a.v, shift.v) };
+}
+template<typename T> inline simd_value<T> operator>>(simd_value<T> a, simd_value<T> shift) {
+    return simd_value<T>{ EntJoy::Simd::Rules::ShiftFor<T>::rightArithmeticByVector(a.v, shift.v) };
+}
+template<typename T> inline simd_value<T> logical_right_shift(simd_value<T> a, simd_value<T> shift) {
+    return simd_value<T>{ EntJoy::Simd::Rules::ShiftFor<T>::rightLogicalByVector(a.v, shift.v) };
+}
+template<typename T> inline simd_value<T> logical_right_shift(simd_value<T> a, unsigned int shift) {
+    return a >> shift;
+}
+template<typename T, typename U>
+inline T entjoy_unsigned_right_shift_assign(T& target, U shift) {
+    using Unsigned = std::conditional_t<sizeof(T) <= 4, unsigned int, unsigned long long>;
+    target = static_cast<T>(static_cast<Unsigned>(target) >> shift);
+    return target;
+}
+template<typename T, typename U>
+inline T entjoy_mod_assign(T& target, U rhs) {
+    if constexpr (std::is_floating_point_v<T>)
+        target = static_cast<T>(std::fmod(target, rhs));
+    else
+        target = static_cast<T>(target % rhs);
+    return target;
+}
+inline simd_value<float> entjoy_simd_fmod(simd_value<float> a, simd_value<float> b) {
+    float va[NSIMD_WIDTH], vb[NSIMD_WIDTH], vr[NSIMD_WIDTH];
+    n_store_ps(va, a.v);
+    n_store_ps(vb, b.v);
+    for (int i = 0; i < NSIMD_WIDTH; i++)
+        vr[i] = std::fmod(va[i], vb[i]);
+    return simd_value<float>{ n_load_ps(vr) };
+}
 
 // ============================================================
 // simd_value<int>
 // ============================================================
+namespace EntJoy::Simd::Scalar {
+    template<typename Derived>
+    struct IntValue : Value<Derived, int> {
+        using Base = Value<Derived, int>;
+        using Base::Base;
+        using Base::operator=;
+
+        static Derived sequence(int base) {
+            int tmp[kMaxSimdWidth];
+            for (int i = 0; i < kMaxSimdWidth; i++) tmp[i] = base + i;
+            return Derived::load(tmp);
+        }
+        static Derived sequence(int base, int width) {
+            int tmp[kMaxSimdWidth] = {0};
+            for (int i = 0; i < width && i < kMaxSimdWidth; i++) tmp[i] = base + i;
+            return Derived::load(tmp);
+        }
+        static Derived gather(const int* base, Derived idx) {
+            return Derived{ n_gather_epi32(base, idx.v) };
+        }
+        static Derived gather(const int* base, Derived idx, simd_mask active) {
+            int indices[NSIMD_WIDTH], values[NSIMD_WIDTH]{};
+            idx.store(indices);
+            unsigned bits = n_mask_to_bitmask(active.m);
+            for (int i = 0; i < NSIMD_WIDTH; ++i)
+                if (bits & (1u << i)) values[i] = base[indices[i]];
+            return Derived::load(values);
+        }
+
+        friend Derived& operator&=(Derived& a, Derived b) { a.v = n_and_epi32(a.v, b.v); return a; }
+        friend Derived& operator|=(Derived& a, Derived b) { a.v = n_or_epi32(a.v, b.v); return a; }
+        Derived& operator^=(Derived other) { v = n_xor_epi32(v, other.v); return static_cast<Derived&>(*this); }
+        friend Derived operator*(Derived a, unsigned int b) {
+            return Derived{ n_mullo_epu32(a.v, n_set1_epi32(static_cast<int>(b))) };
+        }
+        friend Derived operator+(Derived a, unsigned int b) { return Derived{ n_add_epi32(a.v, n_set1_epi32(static_cast<int>(b))) }; }
+        friend Derived operator-(Derived a, unsigned int b) { return Derived{ n_sub_epi32(a.v, n_set1_epi32(static_cast<int>(b))) }; }
+        friend Derived operator%(Derived a, unsigned int b) {
+            int la[NSIMD_WIDTH], lr[NSIMD_WIDTH];
+            n_store_epi32(la, a.v);
+            for (int i = 0; i < NSIMD_WIDTH; i++) lr[i] = (int)((unsigned int)la[i] % b);
+            return Derived{ n_load_epi32(lr) };
+        }
+
+        friend simd_value<float> operator*(Derived a, float b) {
+            return simd_value<float>{ n_mul_ps(n_cvtepi32_ps(a.v), n_set1_ps(b)) };
+        }
+        friend simd_value<float> operator*(float a, Derived b) {
+            return simd_value<float>{ n_mul_ps(n_set1_ps(a), n_cvtepi32_ps(b.v)) };
+        }
+        friend simd_value<float> operator+(Derived a, float b) {
+            return simd_value<float>{ n_add_ps(n_cvtepi32_ps(a.v), n_set1_ps(b)) };
+        }
+        friend simd_value<float> operator+(float a, Derived b) {
+            return simd_value<float>{ n_add_ps(n_set1_ps(a), n_cvtepi32_ps(b.v)) };
+        }
+        friend simd_value<float> operator-(Derived a, float b) {
+            return simd_value<float>{ n_sub_ps(n_cvtepi32_ps(a.v), n_set1_ps(b)) };
+        }
+        friend simd_value<float> operator-(float a, Derived b) {
+            return simd_value<float>{ n_sub_ps(n_set1_ps(a), n_cvtepi32_ps(b.v)) };
+        }
+        friend simd_value<float> operator/(Derived a, float b) {
+            return simd_value<float>{ n_div_ps(n_cvtepi32_ps(a.v), n_set1_ps(b)) };
+        }
+        friend simd_value<float> operator/(float a, Derived b) {
+            return simd_value<float>{ n_div_ps(n_set1_ps(a), n_cvtepi32_ps(b.v)) };
+        }
+
+        operator simd_value<float>() const { return simd_value<float>{ n_cvtepi32_ps(this->v) }; }
+
+        friend Derived operator%(Derived a, Derived b) {
+            int la[NSIMD_WIDTH], lb[NSIMD_WIDTH], lr[NSIMD_WIDTH];
+            n_store_epi32(la, a.v); n_store_epi32(lb, b.v);
+            for (int i = 0; i < NSIMD_WIDTH; i++) lr[i] = la[i] % lb[i];
+            return Derived{ n_load_epi32(lr) };
+        }
+        friend Derived operator%(Derived a, int b) {
+            int la[NSIMD_WIDTH], lr[NSIMD_WIDTH];
+            n_store_epi32(la, a.v);
+            for (int i = 0; i < NSIMD_WIDTH; i++) lr[i] = la[i] % b;
+            return Derived{ n_load_epi32(lr) };
+        }
+
+        static Derived convert(Derived i) { return i; }
+        static Derived convert(simd_value<float> f) { return Derived{ n_cvttps_epi32(f.v) }; }
+
+        friend Derived min(Derived a, Derived b) { return Derived{ n_min_epi32(a.v, b.v) }; }
+        friend Derived max(Derived a, Derived b) { return Derived{ n_max_epi32(a.v, b.v) }; }
+    };
+}
+
 template<>
-struct simd_value<int> {
-    n_int v;
+struct simd_value<int> : EntJoy::Simd::Scalar::IntValue<simd_value<int>> {
+    using Base = EntJoy::Simd::Scalar::IntValue<simd_value<int>>;
+    using Base::Base;
+    using Base::operator=;
     simd_value() = default;
-#if !defined(NSIMD_SCALAR)
-    explicit simd_value(n_int val) : v(val) {}
-#endif
-    simd_value& operator=(int s) { v = n_set1_epi32(s); return *this; }
-    // Non-explicit scalar broadcast constructor enables implicit int→simd_value<int> conversion
-    simd_value(int s) : v(n_set1_epi32(s)) {}
-
-    static simd_value broadcast(int s) { return simd_value{ n_set1_epi32(s) }; }
-    static simd_value sequence(int base) {
-        // Use runtime width for sequence generation
-        int tmp[kMaxSimdWidth];
-        for (int i = 0; i < kMaxSimdWidth; i++) tmp[i] = base + i;
-        return load(tmp);
-    }
-    static simd_value sequence(int base, int width) {
-        // Runtime-width sequence: only fill 'width' lanes, rest zero
-        int tmp[kMaxSimdWidth] = {0};
-        for (int i = 0; i < width && i < kMaxSimdWidth; i++) tmp[i] = base + i;
-        return load(tmp);
-    }
-    static simd_value load(const int* p) { return simd_value{ n_load_epi32(p) }; }
-    void store(int* p) const { n_store_epi32(p, v); }
-
-    static inline simd_value gather(const int* base, simd_value idx) {
-        return simd_value{ n_gather_epi32(base, idx.v) };
-    }
-
-    friend simd_value operator+(simd_value a, simd_value b) { return simd_value{ n_add_epi32(a.v, b.v) }; }
-    friend simd_value operator+(simd_value a, int b) { return simd_value{ n_add_epi32(a.v, n_set1_epi32(b)) }; }
-    friend simd_value operator+(int a, simd_value b) { return simd_value{ n_add_epi32(n_set1_epi32(a), b.v) }; }
-    friend simd_value operator-(simd_value a, simd_value b) { return simd_value{ n_sub_epi32(a.v, b.v) }; }
-    friend simd_value operator-(simd_value a, int b) { return simd_value{ n_sub_epi32(a.v, n_set1_epi32(b)) }; }
-    friend simd_value operator-(int a, simd_value b) { return simd_value{ n_sub_epi32(n_set1_epi32(a), b.v) }; }
-    // Unary minus
-    friend simd_value operator-(simd_value a) { return simd_value{ n_sub_epi32(n_set1_epi32(0), a.v) }; }
-    // Compound assignment: += / -= / ^= are member operators; only add &= / |=
-    // (the member ^= would otherwise make a friend ^= ambiguous).
-    friend simd_value& operator&=(simd_value& a, simd_value b) { a.v = n_and_epi32(a.v, b.v); return a; }
-    friend simd_value& operator|=(simd_value& a, simd_value b) { a.v = n_or_epi32(a.v, b.v); return a; }
-    friend simd_value operator*(simd_value a, simd_value b) { return simd_value{ n_mullo_epi32(a.v, b.v) }; }
-    friend simd_value operator*(simd_value a, int b) { return simd_value{ n_mullo_epi32(a.v, n_set1_epi32(b)) }; }
-    friend simd_value operator*(int a, simd_value b) { return simd_value{ n_mullo_epi32(n_set1_epi32(a), b.v) }; }
-    // unsigned int overloads（AutoSIMD 生成 2654435761u 等无符号字面量时需要）
-    friend simd_value operator*(simd_value a, unsigned int b) {
-        return simd_value{ n_mullo_epu32(a.v, n_set1_epi32(static_cast<int>(b))) };
-    }
-    friend simd_value operator+(simd_value a, unsigned int b) { return simd_value{ n_add_epi32(a.v, n_set1_epi32(static_cast<int>(b))) }; }
-    friend simd_value operator-(simd_value a, unsigned int b) { return simd_value{ n_sub_epi32(a.v, n_set1_epi32(static_cast<int>(b))) }; }
-    friend simd_value operator%(simd_value a, unsigned int b) {
-        int la[NSIMD_WIDTH], lr[NSIMD_WIDTH];
-        n_store_epi32(la, a.v);
-        for (int i = 0; i < NSIMD_WIDTH; i++) lr[i] = (int)((unsigned int)la[i] % b);
-        return simd_value{ n_load_epi32(lr) };
-    }
-
-    // Mixed int×float → float promotion (ISPC-style type promotion)
-    friend simd_value<float> operator*(simd_value a, float b) {
-        return simd_value<float>{ n_mul_ps(n_cvtepi32_ps(a.v), n_set1_ps(b)) };
-    }
-    friend simd_value<float> operator*(float a, simd_value b) {
-        return simd_value<float>{ n_mul_ps(n_set1_ps(a), n_cvtepi32_ps(b.v)) };
-    }
-    friend simd_value<float> operator+(simd_value a, float b) {
-        return simd_value<float>{ n_add_ps(n_cvtepi32_ps(a.v), n_set1_ps(b)) };
-    }
-    friend simd_value<float> operator+(float a, simd_value b) {
-        return simd_value<float>{ n_add_ps(n_set1_ps(a), n_cvtepi32_ps(b.v)) };
-    }
-    friend simd_value<float> operator-(simd_value a, float b) {
-        return simd_value<float>{ n_sub_ps(n_cvtepi32_ps(a.v), n_set1_ps(b)) };
-    }
-    friend simd_value<float> operator-(float a, simd_value b) {
-        return simd_value<float>{ n_sub_ps(n_set1_ps(a), n_cvtepi32_ps(b.v)) };
-    }
-    friend simd_value<float> operator/(simd_value a, float b) {
-        return simd_value<float>{ n_div_ps(n_cvtepi32_ps(a.v), n_set1_ps(b)) };
-    }
-    friend simd_value<float> operator/(float a, simd_value b) {
-        return simd_value<float>{ n_div_ps(n_set1_ps(a), n_cvtepi32_ps(b.v)) };
-    }
-
-    // 隐式 int→float 提升：AutoSIMD 把 uniform int 循环变量 broadcast 成 simd_value<int>，再与
-    // simd_value<float> 混合（A[i]*dx、dx+C[i]、dx<A[i] 等）。一条隐式转换覆盖所有混合算术/比较，
-    // 优于逐个运算符重载。
-    operator simd_value<float>() const { return simd_value<float>{ n_cvtepi32_ps(v) }; }
-
-    // Integer division (no native SIMD instruction, per-lane fallback)
-    friend simd_value operator/(simd_value a, simd_value b) {
-        int la[NSIMD_WIDTH], lb[NSIMD_WIDTH], lr[NSIMD_WIDTH];
-        n_store_epi32(la, a.v); n_store_epi32(lb, b.v);
-        for (int i = 0; i < NSIMD_WIDTH; i++) lr[i] = la[i] / lb[i];
-        return simd_value{ n_load_epi32(lr) };
-    }
-    friend simd_value operator/(simd_value a, int b) {
-        int la[NSIMD_WIDTH], lr[NSIMD_WIDTH];
-        n_store_epi32(la, a.v);
-        for (int i = 0; i < NSIMD_WIDTH; i++) lr[i] = la[i] / b;
-        return simd_value{ n_load_epi32(lr) };
-    }
-    friend simd_value operator/(int a, simd_value b) {
-        int lb[NSIMD_WIDTH], lr[NSIMD_WIDTH];
-        n_store_epi32(lb, b.v);
-        for (int i = 0; i < NSIMD_WIDTH; i++) lr[i] = a / lb[i];
-        return simd_value{ n_load_epi32(lr) };
-    }
-
-    // compound assignments（AutoSIMD 生成 v_sum += / ^= 时需要）
-    simd_value& operator+=(simd_value other) { v = n_add_epi32(v, other.v); return *this; }
-    simd_value& operator-=(simd_value other) { v = n_sub_epi32(v, other.v); return *this; }
-    simd_value& operator^=(simd_value other) { v = n_xor_epi32(v, other.v); return *this; }
-
-    // Bitwise: & / | / ^（AutoSIMD 分支条件用）
-    friend simd_value operator&(simd_value a, simd_value b) { return simd_value{ n_and_epi32(a.v, b.v) }; }
-    friend simd_value operator|(simd_value a, simd_value b) { return simd_value{ n_or_epi32(a.v, b.v) }; }
-    friend simd_value operator^(simd_value a, simd_value b) { return simd_value{ n_xor_epi32(a.v, b.v) }; }
-
-    // Shift: >> / <<（AutoSIMD LCG 迭代用）。算术右移对应 C# `int >>`（符号扩展，n_srai_epi32），
-    // 逻辑右移对应 C# `uint >>`（零填充，n_srli_epi32）：只留算术版会让持 uint 值的向量位移出错。
-    friend simd_value operator>>(simd_value a, int shift) { return simd_value{ n_srai_epi32(a.v, shift) }; }
-    friend simd_value operator>>(simd_value a, unsigned int shift) { return simd_value{ n_srli_epi32(a.v, shift) }; }
-    friend simd_value operator<<(simd_value a, int shift) { return simd_value{ n_slli_epi32(a.v, shift) }; }
-    friend simd_value operator<<(simd_value a, simd_value shift) {
-        n_int counts = n_and_epi32(shift.v, n_set1_epi32(31));
-#if defined(NSIMD_AVX512)
-        return simd_value{ _mm512_sllv_epi32(a.v, counts) };
-#elif defined(NSIMD_AVX2)
-        return simd_value{ _mm256_sllv_epi32(a.v, counts) };
-#else
-        int values[NSIMD_WIDTH], shifts[NSIMD_WIDTH], result[NSIMD_WIDTH];
-        n_store_epi32(values, a.v);
-        n_store_epi32(shifts, counts);
-        for (int i = 0; i < NSIMD_WIDTH; i++)
-            result[i] = static_cast<int>(static_cast<unsigned int>(values[i]) << shifts[i]);
-        return simd_value{ n_load_epi32(result) };
-#endif
-    }
-
-    // Modulo（per-lane 标量回退，无 SIMD 指令）
-    friend simd_value operator%(simd_value a, simd_value b) {
-        int la[NSIMD_WIDTH], lb[NSIMD_WIDTH], lr[NSIMD_WIDTH];
-        n_store_epi32(la, a.v); n_store_epi32(lb, b.v);
-        for (int i = 0; i < NSIMD_WIDTH; i++) lr[i] = la[i] % lb[i];
-        return simd_value{ n_load_epi32(lr) };
-    }
-    friend simd_value operator%(simd_value a, int b) {
-        int la[NSIMD_WIDTH], lr[NSIMD_WIDTH];
-        n_store_epi32(la, a.v);
-        for (int i = 0; i < NSIMD_WIDTH; i++) lr[i] = la[i] % b;
-        return simd_value{ n_load_epi32(lr) };
-    }
-
-    // convert(int) 重载：AutoSIMD 生成 simd_value<int>::convert(simd_value<int>) 时需要
-    static simd_value convert(simd_value<int> i) { return i; }
-
-    // Full-Width SIMD: min/max (vectorized int)
-    friend simd_value min(simd_value a, simd_value b) { return simd_value{ n_min_epi32(a.v, b.v) }; }
-    friend simd_value max(simd_value a, simd_value b) { return simd_value{ n_max_epi32(a.v, b.v) }; }
-
-    // Full-Width SIMD: float->int truncation conversion
-    static simd_value convert(simd_value<float> f) { return simd_value{ n_cvttps_epi32(f.v) }; }
-
-    // Per-lane comparisons with scalar return simd_mask
-    simd_mask operator<(int s) const { return simd_mask{ n_cmp_lt_epi32(v, n_set1_epi32(s)) }; }
-    simd_mask operator<=(int s) const { return simd_mask{ n_cmp_le_epi32(v, n_set1_epi32(s)) }; }
-    simd_mask operator>(int s) const { return simd_mask{ n_cmp_gt_epi32(v, n_set1_epi32(s)) }; }
-    simd_mask operator>=(int s) const { return simd_mask{ n_cmp_ge_epi32(v, n_set1_epi32(s)) }; }
-    simd_mask operator==(int s) const { return simd_mask{ n_cmp_eq_epi32(v, n_set1_epi32(s)) }; }
-    simd_mask operator!=(int s) const { return simd_mask{ n_not_mask((*this == s).m) }; }
-    // scalar < simd_value
-    friend simd_mask operator<(int s, simd_value a) { return simd_mask{ n_cmp_lt_epi32(n_set1_epi32(s), a.v) }; }
-    friend simd_mask operator<=(int s, simd_value a) { return simd_mask{ n_cmp_le_epi32(n_set1_epi32(s), a.v) }; }
-    friend simd_mask operator>(int s, simd_value a) { return simd_mask{ n_cmp_gt_epi32(n_set1_epi32(s), a.v) }; }
-    friend simd_mask operator>=(int s, simd_value a) { return simd_mask{ n_cmp_ge_epi32(n_set1_epi32(s), a.v) }; }
-    friend simd_mask operator==(int s, simd_value a) { return simd_mask{ n_cmp_eq_epi32(n_set1_epi32(s), a.v) }; }
-
-    // simd_value < simd_value → simd_mask
-    simd_mask operator<(simd_value a) const { return simd_mask{ n_cmp_lt_epi32(v, a.v) }; }
-    simd_mask operator<=(simd_value a) const { return simd_mask{ n_cmp_le_epi32(v, a.v) }; }
-    simd_mask operator>(simd_value a) const { return simd_mask{ n_cmp_gt_epi32(v, a.v) }; }
-    simd_mask operator>=(simd_value a) const { return simd_mask{ n_cmp_ge_epi32(v, a.v) }; }
-    simd_mask operator==(simd_value a) const { return simd_mask{ n_cmp_eq_epi32(v, a.v) }; }
-    simd_mask operator!=(simd_value a) const { return simd_mask{ n_not_mask((*this == a).m) }; }
 };
+
+namespace EntJoy::Simd {
+    inline simd_mask prefix_through_first(simd_mask mask) {
+        unsigned bits = static_cast<unsigned>(n_mask_to_bitmask(mask.m));
+        if (bits == 0) return mask;
+        int first = 0;
+        while ((bits & (1u << first)) == 0) ++first;
+        return simd_value<int>::sequence(0) >= simd_value<int>(first);
+    }
+
+    inline simd_mask prefix_through_first_return(simd_mask returned) {
+        unsigned bits = static_cast<unsigned>(n_mask_to_bitmask(returned.m));
+        if (bits == 0) return simd_mask::from_bool(false);
+        int first = 0;
+        while ((bits & (1u << first)) == 0) ++first;
+        return simd_value<int>::sequence(0) <= simd_value<int>(first);
+    }
+}
+
+namespace EntJoy::Simd::Rules {
+    template<>
+    struct NativeMinMaxFor<int> {
+        static simd_value<int> min(simd_value<int> a, simd_value<int> b) {
+            return simd_value<int>{ n_min_epi32(a.v, b.v) };
+        }
+        static simd_value<int> max(simd_value<int> a, simd_value<int> b) {
+            return simd_value<int>{ n_max_epi32(a.v, b.v) };
+        }
+    };
+
+    template<typename T>
+    struct HorizontalFor;
+
+    template<>
+    struct HorizontalFor<float> {
+        static float min(simd_value<float> v) { return n_hmin_ps(v.v); }
+        static float max(simd_value<float> v) { return n_hmax_ps(v.v); }
+        static float sum(simd_value<float> v) { return n_hsum_ps(v.v); }
+    };
+    template<>
+    struct HorizontalFor<int> {
+        static int min(simd_value<int> v) { return n_hmin_epi32(v.v); }
+        static int max(simd_value<int> v) { return n_hmax_epi32(v.v); }
+        static int sum(simd_value<int> v) { return n_hsum_epi32(v.v); }
+    };
+
+    template<>
+    struct ArithmeticFor<int> {
+        static simd_value<int> neg(simd_value<int> a) { return simd_value<int>{ n_sub_epi32(n_set1_epi32(0), a.v) }; }
+        static simd_value<int> add(simd_value<int> a, simd_value<int> b) { return simd_value<int>{ n_add_epi32(a.v, b.v) }; }
+        static simd_value<int> sub(simd_value<int> a, simd_value<int> b) { return simd_value<int>{ n_sub_epi32(a.v, b.v) }; }
+        static simd_value<int> mul(simd_value<int> a, simd_value<int> b) { return simd_value<int>{ n_mullo_epi32(a.v, b.v) }; }
+        static simd_value<int> div(simd_value<int> a, simd_value<int> b) {
+            int left[NSIMD_WIDTH], right[NSIMD_WIDTH], result[NSIMD_WIDTH];
+            n_store_epi32(left, a.v);
+            n_store_epi32(right, b.v);
+            for (int i = 0; i < NSIMD_WIDTH; ++i) result[i] = left[i] / right[i];
+            return simd_value<int>{ n_load_epi32(result) };
+        }
+    };
+
+    template<>
+    struct ComparisonFor<int> {
+        static simd_mask lt(simd_value<int> a, simd_value<int> b) { return simd_mask{ n_cmp_lt_epi32(a.v, b.v) }; }
+        static simd_mask le(simd_value<int> a, simd_value<int> b) { return simd_mask{ n_cmp_le_epi32(a.v, b.v) }; }
+        static simd_mask gt(simd_value<int> a, simd_value<int> b) { return simd_mask{ n_cmp_gt_epi32(a.v, b.v) }; }
+        static simd_mask ge(simd_value<int> a, simd_value<int> b) { return simd_mask{ n_cmp_ge_epi32(a.v, b.v) }; }
+        static simd_mask eq(simd_value<int> a, simd_value<int> b) { return simd_mask{ n_cmp_eq_epi32(a.v, b.v) }; }
+        static simd_mask ne(simd_value<int> a, simd_value<int> b) { return simd_mask{ n_not_mask(n_cmp_eq_epi32(a.v, b.v)) }; }
+    };
+}
 
 // ============================================================
 // Type-specific SIMD operations: unsigned integer modulo
@@ -444,6 +851,27 @@ inline simd_value<int> simd_mod_u32(simd_value<int> x, unsigned int d) {
     return simd_value<int>::load(tmp);
 }
 
+template<typename TField, typename TOut>
+inline simd_value<TOut> entjoy_gather_field(const TField* base, simd_value<int> index, simd_mask active, int stride)
+{
+    static_assert(std::is_integral_v<TField> && std::is_integral_v<TOut>);
+    int indices[NSIMD_WIDTH];
+    TOut values[NSIMD_WIDTH]{};
+    index.store(indices);
+    unsigned bits = n_mask_to_bitmask(active.m);
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(base);
+    for (int i = 0; i < NSIMD_WIDTH; ++i)
+    {
+        if ((bits & (1u << i)) != 0)
+        {
+            TField value{};
+            std::memcpy(&value, bytes + static_cast<size_t>(indices[i]) * static_cast<size_t>(stride), sizeof(TField));
+            values[i] = static_cast<TOut>(value);
+        }
+    }
+    return simd_value<TOut>::load(values);
+}
+
 // ============================================================
 // Runtime width helpers
 // ============================================================
@@ -467,181 +895,324 @@ inline void simd_store_active(int* dst, simd_value<int> src, int width) {
         dst[i] = tmp[i];
 }
 
-// ============================================================
-// simd_value<EntJoy::Mathematics::float2>
-// ============================================================
-template<>
-struct simd_value<EntJoy::Mathematics::float2> {
-    simd_value<float> x;
-    simd_value<float> y;
+namespace EntJoy::Simd::Components {
+    template<typename T>
+    struct ComponentLayout;
 
-    simd_value() = default;
-    simd_value(simd_value<float> x_, simd_value<float> y_) : x(x_), y(y_) {}
-    static simd_value broadcast(EntJoy::Mathematics::float2 s) {
-        return simd_value{ simd_value<float>::broadcast(s.x()), simd_value<float>::broadcast(s.y()) };
-    }
-    // Broadcast constructor: scalar float2 → all lanes = s
-    simd_value(EntJoy::Mathematics::float2 s) : x(simd_value<float>::broadcast(s.x())), y(simd_value<float>::broadcast(s.y())) {}
-    simd_value floor() const { return simd_value{ x.floor(), y.floor() }; }
+    // Component storage keeps x/y names for the two-component specializations.
+    template<typename Lane, int Components>
+    struct ComponentStorage {
+        std::array<simd_value<Lane>, Components> values;
 
-    static simd_value gather(const EntJoy::Mathematics::float2* base, simd_value<int> idx) {
-        simd_value v;
-        v.x = simd_value<float>::gathf(base, idx.v);
-        v.y = simd_value<float>::gathfy(base, idx.v);
-        return v;
-    }
+        simd_value<Lane>& operator[](int index) { return values[index]; }
+        const simd_value<Lane>& operator[](int index) const { return values[index]; }
+    };
 
-    // Component-wise arithmetic: float2 × float2
-    friend simd_value operator+(simd_value a, simd_value b) { return simd_value{ a.x + b.x, a.y + b.y }; }
-    friend simd_value operator-(simd_value a, simd_value b) { return simd_value{ a.x - b.x, a.y - b.y }; }
-    friend simd_value operator*(simd_value a, simd_value b) { return simd_value{ a.x * b.x, a.y * b.y }; }
-    friend simd_value operator/(simd_value a, simd_value b) { return simd_value{ a.x / b.x, a.y / b.y }; }
-    // scalar float broadcast
-    friend simd_value operator+(simd_value a, float b) { return simd_value{ a.x + b, a.y + b }; }
-    friend simd_value operator-(simd_value a, float b) { return simd_value{ a.x - b, a.y - b }; }
-    friend simd_value operator*(simd_value a, float b) { return simd_value{ a.x * b, a.y * b }; }
-    friend simd_value operator/(simd_value a, float b) { return simd_value{ a.x / b, a.y / b }; }
-    friend simd_value operator+(float a, simd_value b) { return simd_value{ a + b.x, a + b.y }; }
-    friend simd_value operator-(float a, simd_value b) { return simd_value{ a - b.x, a - b.y }; }
-    friend simd_value operator*(float a, simd_value b) { return simd_value{ a * b.x, a * b.y }; }
-    friend simd_value operator/(float a, simd_value b) { return simd_value{ a / b.x, a / b.y }; }
-    // scalar int → float promotion
-    friend simd_value operator+(simd_value a, int b) { return simd_value{ a.x + b, a.y + b }; }
-    friend simd_value operator-(simd_value a, int b) { return simd_value{ a.x - b, a.y - b }; }
-    friend simd_value operator*(simd_value a, int b) { return simd_value{ a.x * b, a.y * b }; }
-    friend simd_value operator/(simd_value a, int b) { return simd_value{ a.x / b, a.y / b }; }
-    friend simd_value operator+(int a, simd_value b) { return simd_value{ a + b.x, a + b.y }; }
-    friend simd_value operator-(int a, simd_value b) { return simd_value{ a - b.x, a - b.y }; }
-    friend simd_value operator*(int a, simd_value b) { return simd_value{ a * b.x, a * b.y }; }
-    friend simd_value operator/(int a, simd_value b) { return simd_value{ a / b.x, a / b.y }; }
-    // scalar float2 broadcast → component-wise (for decomposed varying + uniform)
-    friend simd_value<float> operator-(simd_value<float> a, EntJoy::Mathematics::float2 b) { return a - b.x(); }
-    friend simd_value<float> operator+(simd_value<float> a, EntJoy::Mathematics::float2 b) { return a + b.x(); }
-    friend simd_value<float> operator*(simd_value<float> a, EntJoy::Mathematics::float2 b) { return a * b.x(); }
+    template<typename Lane>
+    struct ComponentStorage<Lane, 2> {
+        simd_value<Lane> x;
+        simd_value<Lane> y;
 
-};
+        simd_value<Lane>& operator[](int index) { return index == 0 ? x : y; }
+        const simd_value<Lane>& operator[](int index) const { return index == 0 ? x : y; }
+    };
 
-// ============================================================
-// simd_value<EntJoy::Mathematics::int2>
-// ============================================================
-template<>
-struct simd_value<EntJoy::Mathematics::int2> {
-    simd_value<int> x;
-    simd_value<int> y;
+    template<typename Derived, typename Value, int Components>
+    struct ComponentValue : ComponentStorage<typename ComponentLayout<Value>::Lane, Components> {
+        using Rules = ComponentLayout<Value>;
+        using Lane = typename Rules::Lane;
+        using Storage = ComponentStorage<Lane, Components>;
 
-    simd_value() = default;
-    simd_value(simd_value<int> x_, simd_value<int> y_) : x(x_), y(y_) {}
-    static simd_value broadcast(EntJoy::Mathematics::int2 s) {
-        return simd_value{ simd_value<int>::broadcast(s.x()), simd_value<int>::broadcast(s.y()) };
-    }
-    // Broadcast constructor: scalar int2 → all lanes = s
-    simd_value(EntJoy::Mathematics::int2 s) : x(simd_value<int>::broadcast(s.x())), y(simd_value<int>::broadcast(s.y())) {}
-
-    static simd_value gather(const EntJoy::Mathematics::int2* base, simd_value<int> idx) {
-        // Use float gather (proven correct for float2) then cast to int via bitcast
-        simd_value v;
-#if defined(NSIMD_AVX2)
-        v.x.v = _mm256_castps_si256(_mm256_i32gather_ps((const float*)base, idx.v, 8));
-        v.y.v = _mm256_castps_si256(_mm256_i32gather_ps(((const float*)base) + 1, idx.v, 8));
-#else
-        // H2+H3: SSE4/NEON/scalar fallback with explicit stride=8
-        // int2 is 8 bytes, so stride must be 8, not the default 4
-        const int* baseInt = (const int*)base;
-        const int* baseIntY = (const int*)base + 1;
-        int w = NSIMD_WIDTH;
-        int idxArr[NSIMD_WIDTH];
-        int xArr[NSIMD_WIDTH];
-        int yArr[NSIMD_WIDTH];
-        n_store_epi32(idxArr, idx.v);
-        for (int i = 0; i < w; i++) {
-            xArr[i] = *(const int*)((const char*)baseInt + idxArr[i] * 8);
-            yArr[i] = *(const int*)((const char*)baseIntY + idxArr[i] * 8);
+        ComponentValue() = default;
+        ComponentValue(const std::array<simd_value<Lane>, Components>& values) : Storage{} {
+            for (int i = 0; i < Components; ++i) (*this)[i] = values[i];
         }
-        v.x.v = n_load_epi32(xArr);
-        v.y.v = n_load_epi32(yArr);
-#endif
-        return v;
-    }
+        ComponentValue(simd_value<Lane> first, simd_value<Lane> second) requires (Components == 2)
+            : Storage{} {
+            (*this)[0] = first;
+            (*this)[1] = second;
+        }
+        ComponentValue(Value value) {
+            for (int i = 0; i < Components; ++i)
+                (*this)[i] = simd_value<Lane>::broadcast(Rules::component(value, i));
+        }
 
-    // Component-wise arithmetic: int2 × int2
-    friend simd_value operator+(simd_value a, simd_value b) { return simd_value{ a.x + b.x, a.y + b.y }; }
-    friend simd_value operator-(simd_value a, simd_value b) { return simd_value{ a.x - b.x, a.y - b.y }; }
-    friend simd_value operator*(simd_value a, simd_value b) { return simd_value{ a.x * b.x, a.y * b.y }; }
-    // scalar int broadcast
-    friend simd_value operator+(simd_value a, int b) { return simd_value{ a.x + b, a.y + b }; }
-    friend simd_value operator-(simd_value a, int b) { return simd_value{ a.x - b, a.y - b }; }
-    friend simd_value operator*(simd_value a, int b) { return simd_value{ a.x * b, a.y * b }; }
-    friend simd_value operator*(simd_value a, unsigned int b) { return simd_value{ a.x * (int)b, a.y * (int)b }; }
-    friend simd_value operator*(unsigned int b, simd_value a) { return a * b; }
-    friend simd_value operator/(simd_value a, int b) { return simd_value{ a.x / b, a.y / b }; }
-    friend simd_value operator+(int a, simd_value b) { return simd_value{ a + b.x, a + b.y }; }
-    friend simd_value operator-(int a, simd_value b) { return simd_value{ a - b.x, a - b.y }; }
-    friend simd_value operator*(int a, simd_value b) { return simd_value{ a * b.x, a * b.y }; }
-    friend simd_value operator/(int a, simd_value b) { return simd_value{ a / b.x, a / b.y }; }
-    // scalar float → float2 promotion (ISPC-style: int2 × float → float2, int-to-float convert each component)
-    friend simd_value<EntJoy::Mathematics::float2> operator*(simd_value a, float b) {
-        return simd_value<EntJoy::Mathematics::float2>{
-            simd_value<float>{ n_mul_ps(n_cvtepi32_ps(a.x.v), n_set1_ps(b)) },
-            simd_value<float>{ n_mul_ps(n_cvtepi32_ps(a.y.v), n_set1_ps(b)) }
-        };
-    }
-    friend simd_value<EntJoy::Mathematics::float2> operator*(float a, simd_value b) { return b * a; }
-    friend simd_value<EntJoy::Mathematics::float2> operator+(simd_value a, float b) {
-        return simd_value<EntJoy::Mathematics::float2>{
-            simd_value<float>{ n_add_ps(n_cvtepi32_ps(a.x.v), n_set1_ps(b)) },
-            simd_value<float>{ n_add_ps(n_cvtepi32_ps(a.y.v), n_set1_ps(b)) }
-        };
-    }
-    friend simd_value<EntJoy::Mathematics::float2> operator+(float a, simd_value b) { return b + a; }
-    friend simd_value<EntJoy::Mathematics::float2> operator-(simd_value a, float b) {
-        return simd_value<EntJoy::Mathematics::float2>{
-            simd_value<float>{ n_sub_ps(n_cvtepi32_ps(a.x.v), n_set1_ps(b)) },
-            simd_value<float>{ n_sub_ps(n_cvtepi32_ps(a.y.v), n_set1_ps(b)) }
-        };
-    }
-    friend simd_value<EntJoy::Mathematics::float2> operator-(float a, simd_value b) {
-        return simd_value<EntJoy::Mathematics::float2>{
-            simd_value<float>{ n_sub_ps(n_set1_ps(a), n_cvtepi32_ps(b.x.v)) },
-            simd_value<float>{ n_sub_ps(n_set1_ps(a), n_cvtepi32_ps(b.y.v)) }
-        };
-    }
-    friend simd_value<EntJoy::Mathematics::float2> operator/(simd_value a, float b) {
-        return simd_value<EntJoy::Mathematics::float2>{
-            simd_value<float>{ n_div_ps(n_cvtepi32_ps(a.x.v), n_set1_ps(b)) },
-            simd_value<float>{ n_div_ps(n_cvtepi32_ps(a.y.v), n_set1_ps(b)) }
-        };
-    }
-    friend simd_value<EntJoy::Mathematics::float2> operator/(float a, simd_value b) {
-        return simd_value<EntJoy::Mathematics::float2>{
-            simd_value<float>{ n_div_ps(n_set1_ps(a), n_cvtepi32_ps(b.x.v)) },
-            simd_value<float>{ n_div_ps(n_set1_ps(a), n_cvtepi32_ps(b.y.v)) }
-        };
-    }
+        template<typename Function>
+        static Derived combine(Derived a, Derived b, Function function) {
+            std::array<simd_value<Lane>, Components> result;
+            for (int i = 0; i < Components; ++i) result[i] = function(a[i], b[i]);
+            return Derived{ result };
+        }
+        template<typename Function>
+        static Derived combineRight(Derived a, Lane b, Function function) {
+            std::array<simd_value<Lane>, Components> result;
+            for (int i = 0; i < Components; ++i) result[i] = function(a[i], b);
+            return Derived{ result };
+        }
+        template<typename Function>
+        static Derived combineLeft(Lane a, Derived b, Function function) {
+            std::array<simd_value<Lane>, Components> result;
+            for (int i = 0; i < Components; ++i) result[i] = function(a, b[i]);
+            return Derived{ result };
+        }
 
-    // Full-Width SIMD: float2→int2 truncation conversion (via component-wise cvttps)
-    static simd_value convert(simd_value<EntJoy::Mathematics::float2> f) {
-        return simd_value{ simd_value<int>::convert(f.x), simd_value<int>::convert(f.y) };
+        static Derived broadcast(Value value) { return Derived{ value }; }
+        static Derived gather(const Value* base, simd_value<int> index) {
+            std::array<simd_value<Lane>, Components> result;
+            for (int i = 0; i < Components; ++i) result[i] = Rules::gather(base, index, i);
+            return Derived{ result };
+        }
+        static Derived gather(const Value* base, simd_value<int> index, simd_mask active) {
+            std::array<simd_value<Lane>, Components> result;
+            for (int i = 0; i < Components; ++i) result[i] = Rules::gather(base, index, i, active);
+            return Derived{ result };
+        }
+
+        Derived floor() const {
+            std::array<simd_value<Lane>, Components> result;
+            for (int i = 0; i < Components; ++i) result[i] = Rules::floor((*this)[i]);
+            return Derived{ result };
+        }
+
+        friend Derived operator+(Derived a, Derived b) { return combine(a, b, [](auto x, auto y) { return x + y; }); }
+        friend Derived operator-(Derived a, Derived b) { return combine(a, b, [](auto x, auto y) { return x - y; }); }
+        friend Derived operator*(Derived a, Derived b) { return combine(a, b, [](auto x, auto y) { return x * y; }); }
+        friend Derived operator/(Derived a, Derived b) { return combine(a, b, [](auto x, auto y) { return x / y; }); }
+        friend Derived operator+(Derived a, Lane b) { return combineRight(a, b, [](auto x, auto y) { return x + y; }); }
+        friend Derived operator-(Derived a, Lane b) { return combineRight(a, b, [](auto x, auto y) { return x - y; }); }
+        friend Derived operator*(Derived a, Lane b) { return combineRight(a, b, [](auto x, auto y) { return x * y; }); }
+        friend Derived operator/(Derived a, Lane b) { return combineRight(a, b, [](auto x, auto y) { return x / y; }); }
+        friend Derived operator+(Lane a, Derived b) { return combineLeft(a, b, [](auto x, auto y) { return x + y; }); }
+        friend Derived operator-(Lane a, Derived b) { return combineLeft(a, b, [](auto x, auto y) { return x - y; }); }
+        friend Derived operator*(Lane a, Derived b) { return combineLeft(a, b, [](auto x, auto y) { return x * y; }); }
+        friend Derived operator/(Lane a, Derived b) { return combineLeft(a, b, [](auto x, auto y) { return x / y; }); }
+    };
+}
+
+template<typename T>
+struct simd_value : EntJoy::Simd::Components::ComponentValue<
+    simd_value<T>, T, EntJoy::Simd::Components::ComponentLayout<T>::ComponentCount> {
+    using Base = EntJoy::Simd::Components::ComponentValue<
+        simd_value<T>, T, EntJoy::Simd::Components::ComponentLayout<T>::ComponentCount>;
+    using Rules = EntJoy::Simd::Components::ComponentLayout<T>;
+    using Base::Base;
+    simd_value() = default;
+
+    template<typename From>
+    static simd_value convert(simd_value<From> value) {
+        std::array<simd_value<typename Rules::Lane>, Rules::ComponentCount> result;
+        for (int i = 0; i < Rules::ComponentCount; ++i) result[i] = Rules::convert(value[i], i);
+        return simd_value{ result };
     }
 };
 
+namespace EntJoy::Simd::Components {
+    template<>
+    struct ComponentLayout<EntJoy::Mathematics::float2> {
+        using Lane = float;
+        static constexpr int ComponentCount = 2;
+        static float component(EntJoy::Mathematics::float2 value, int index) {
+            return index == 0 ? value.x : value.y;
+        }
+        static simd_value<float> gather(const EntJoy::Mathematics::float2* base,
+            simd_value<int> index, int component) {
+            return component == 0 ? simd_value<float>::gathf(base, index.v)
+                                  : simd_value<float>::gathfy(base, index.v);
+        }
+        static simd_value<float> gather(const EntJoy::Mathematics::float2* base,
+            simd_value<int> index, int component, simd_mask active) {
+            int indices[NSIMD_WIDTH]; float values[NSIMD_WIDTH]{};
+            index.store(indices);
+            unsigned bits = n_mask_to_bitmask(active.m);
+            for (int i = 0; i < NSIMD_WIDTH; ++i)
+                if (bits & (1u << i))
+                    values[i] = component == 0 ? base[indices[i]].x : base[indices[i]].y;
+            return simd_value<float>::load(values);
+        }
+        static simd_value<float> floor(simd_value<float> value) { return value.floor(); }
+        static simd_value<float> div(simd_value<float> a, simd_value<float> b) { return a / b; }
+        static simd_value<float> convert(simd_value<float> value, int) { return value; }
+    };
+
+    template<>
+    struct ComponentLayout<EntJoy::Mathematics::int2> {
+        using Lane = int;
+        static constexpr int ComponentCount = 2;
+        static int component(EntJoy::Mathematics::int2 value, int index) {
+            return index == 0 ? value.x : value.y;
+        }
+        static simd_value<int> gather(const EntJoy::Mathematics::int2* base,
+            simd_value<int> index, int component) {
+#if defined(NSIMD_AVX2)
+            return simd_value<int>{ _mm256_castps_si256(_mm256_i32gather_ps(
+                reinterpret_cast<const float*>(base) + component, index.v, 8)) };
+#else
+            int indices[NSIMD_WIDTH];
+            int values[NSIMD_WIDTH];
+            index.store(indices);
+            const int* componentBase = reinterpret_cast<const int*>(base) + component;
+            for (int i = 0; i < NSIMD_WIDTH; ++i) values[i] = componentBase[indices[i] * 2];
+            return simd_value<int>::load(values);
+#endif
+        }
+        static simd_value<int> gather(const EntJoy::Mathematics::int2* base,
+            simd_value<int> index, int component, simd_mask active) {
+            int indices[NSIMD_WIDTH], values[NSIMD_WIDTH]{};
+            index.store(indices);
+            unsigned bits = n_mask_to_bitmask(active.m);
+            for (int i = 0; i < NSIMD_WIDTH; ++i)
+                if (bits & (1u << i))
+                    values[i] = component == 0 ? base[indices[i]].x : base[indices[i]].y;
+            return simd_value<int>::load(values);
+        }
+        static simd_value<int> div(simd_value<int> a, simd_value<int> b) { return a / b; }
+        static simd_value<int> convert(simd_value<float> value, int) { return simd_value<int>::convert(value); }
+    };
+}
+
+// Type-specific mixed operators stay templates so scalar values do not convert into a
+// simd_value candidate and compete with the scalar type's own operators.
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<T> operator+(simd_value<T> a, int b) { return { a.x + b, a.y + b }; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<T> operator-(simd_value<T> a, int b) { return { a.x - b, a.y - b }; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<T> operator*(simd_value<T> a, int b) { return { a.x * b, a.y * b }; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<T> operator/(simd_value<T> a, int b) { return { a.x / b, a.y / b }; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<T> operator+(int a, simd_value<T> b) { return { a + b.x, a + b.y }; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<T> operator-(int a, simd_value<T> b) { return { a - b.x, a - b.y }; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<T> operator*(int a, simd_value<T> b) { return { a * b.x, a * b.y }; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<T> operator/(int a, simd_value<T> b) { return { a / b.x, a / b.y }; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<float> operator-(simd_value<float> a, T b) { return a - b.x; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<float> operator+(simd_value<float> a, T b) { return a + b.x; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::float2>
+inline simd_value<float> operator*(simd_value<float> a, T b) { return a * b.x; }
+
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<T> operator*(simd_value<T> a, unsigned int b) {
+    return { a.x * static_cast<int>(b), a.y * static_cast<int>(b) };
+}
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<T> operator*(unsigned int b, simd_value<T> a) { return a * b; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<EntJoy::Mathematics::float2> operator*(simd_value<T> a, float b) {
+    return { simd_value<float>{ n_mul_ps(n_cvtepi32_ps(a.x.v), n_set1_ps(b)) },
+             simd_value<float>{ n_mul_ps(n_cvtepi32_ps(a.y.v), n_set1_ps(b)) } };
+}
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<EntJoy::Mathematics::float2> operator*(float a, simd_value<T> b) { return b * a; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<EntJoy::Mathematics::float2> operator+(simd_value<T> a, float b) {
+    return { simd_value<float>{ n_add_ps(n_cvtepi32_ps(a.x.v), n_set1_ps(b)) },
+             simd_value<float>{ n_add_ps(n_cvtepi32_ps(a.y.v), n_set1_ps(b)) } };
+}
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<EntJoy::Mathematics::float2> operator+(float a, simd_value<T> b) { return b + a; }
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<EntJoy::Mathematics::float2> operator-(simd_value<T> a, float b) {
+    return { simd_value<float>{ n_sub_ps(n_cvtepi32_ps(a.x.v), n_set1_ps(b)) },
+             simd_value<float>{ n_sub_ps(n_cvtepi32_ps(a.y.v), n_set1_ps(b)) } };
+}
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<EntJoy::Mathematics::float2> operator-(float a, simd_value<T> b) {
+    return { simd_value<float>{ n_sub_ps(n_set1_ps(a), n_cvtepi32_ps(b.x.v)) },
+             simd_value<float>{ n_sub_ps(n_set1_ps(a), n_cvtepi32_ps(b.y.v)) } };
+}
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<EntJoy::Mathematics::float2> operator/(simd_value<T> a, float b) {
+    return { simd_value<float>{ n_div_ps(n_cvtepi32_ps(a.x.v), n_set1_ps(b)) },
+             simd_value<float>{ n_div_ps(n_cvtepi32_ps(a.y.v), n_set1_ps(b)) } };
+}
+template<typename T> requires std::is_same_v<T, EntJoy::Mathematics::int2>
+inline simd_value<EntJoy::Mathematics::float2> operator/(float a, simd_value<T> b) {
+    return { simd_value<float>{ n_div_ps(n_set1_ps(a), n_cvtepi32_ps(b.x.v)) },
+             simd_value<float>{ n_div_ps(n_set1_ps(a), n_cvtepi32_ps(b.y.v)) } };
+}
 // ============================================================
 // Global SIMD operations
 // ============================================================
+namespace EntJoy::Simd::Rules {
+    template<typename T>
+    struct SelectFor;
+
+    template<>
+    struct SelectFor<float> {
+        static simd_value<float> select(simd_value<float> f, simd_value<float> t, simd_mask m) {
+            return simd_value<float>{ n_blend_ps(f.v, t.v, m.m) };
+        }
+    };
+    template<>
+    struct SelectFor<int> {
+        static simd_value<int> select(simd_value<int> f, simd_value<int> t, simd_mask m) {
+            return simd_value<int>{ n_blend_epi32(f.v, t.v, m.m) };
+        }
+    };
+}
+
+// Unsigned int comparisons use the sign-flipped signed ordering of the same bit patterns.
+inline simd_mask simd_lt_u32(simd_value<int> a, simd_value<int> b) {
+    return (a ^ 0x80000000u) < (b ^ 0x80000000u);
+}
+inline simd_mask simd_le_u32(simd_value<int> a, simd_value<int> b) {
+    return (a ^ 0x80000000u) <= (b ^ 0x80000000u);
+}
+inline simd_mask simd_gt_u32(simd_value<int> a, simd_value<int> b) {
+    return (a ^ 0x80000000u) > (b ^ 0x80000000u);
+}
+inline simd_mask simd_ge_u32(simd_value<int> a, simd_value<int> b) {
+    return (a ^ 0x80000000u) >= (b ^ 0x80000000u);
+}
+
 #include "SimdDouble.h"
 
-static inline simd_value<float> blend(simd_value<float> f, simd_value<float> t, simd_mask m) {
-    return simd_value<float>{ n_blend_ps(f.v, t.v, m.m) };
+template<typename F, typename... Args>
+inline auto map_simd_float(F function, Args... args)
+{
+    struct Lanes {
+        float data[NSIMD_WIDTH];
+        explicit Lanes(simd_value<float> value) { value.store(data); }
+    };
+    auto inputs = std::tuple{Lanes(args)...};
+    auto evaluate = [&](int lane) {
+        return std::apply([&](const auto&... input) { return function(input.data[lane]...); }, inputs);
+    };
+    if constexpr (std::is_same_v<decltype(evaluate(0)), bool>) {
+        unsigned bits = 0;
+        for (int lane = 0; lane < NSIMD_WIDTH; ++lane)
+            if (evaluate(lane)) bits |= 1u << lane;
+        return simd_mask_from_bits(bits);
+    } else {
+        float values[NSIMD_WIDTH];
+        for (int lane = 0; lane < NSIMD_WIDTH; ++lane) values[lane] = evaluate(lane);
+        return simd_value<float>::load(values);
+    }
 }
-static inline simd_value<int> blend(simd_value<int> f, simd_value<int> t, simd_mask m) {
-    return simd_value<int>{ n_blend_epi32(f.v, t.v, m.m) };
+
+template<typename T>
+inline simd_value<T> blend(simd_value<T> f, simd_value<T> t, simd_mask m) {
+    if constexpr (requires { EntJoy::Simd::Components::ComponentLayout<T>::ComponentCount; }) {
+        using Shape = EntJoy::Simd::Components::ComponentLayout<T>;
+        std::array<simd_value<typename Shape::Lane>, Shape::ComponentCount> result;
+        for (int i = 0; i < Shape::ComponentCount; ++i) result[i] = blend(f[i], t[i], m);
+        return simd_value<T>{ result };
+    } else {
+        return EntJoy::Simd::Rules::SelectFor<T>::select(f, t, m);
+    }
 }
-static inline simd_value<EntJoy::Mathematics::float2> blend(
-    simd_value<EntJoy::Mathematics::float2> f, simd_value<EntJoy::Mathematics::float2> t, simd_mask m) {
-    return simd_value<EntJoy::Mathematics::float2>{ blend(f.x, t.x, m), blend(f.y, t.y, m) };
+template<typename T>
+inline simd_value<T> blend(simd_value<T> f, T t, simd_mask m) {
+    return blend(f, simd_value<T>::broadcast(t), m);
 }
-static inline simd_value<EntJoy::Mathematics::int2> blend(
-    simd_value<EntJoy::Mathematics::int2> f, simd_value<EntJoy::Mathematics::int2> t, simd_mask m) {
-    return simd_value<EntJoy::Mathematics::int2>{ blend(f.x, t.x, m), blend(f.y, t.y, m) };
+template<typename T>
+inline simd_value<T> blend(T f, simd_value<T> t, simd_mask m) {
+    return blend(simd_value<T>::broadcast(f), t, m);
 }
 
 // ============================================================
@@ -671,96 +1242,136 @@ static inline simd_value<int> simd_mod_u32(simd_value<int> a, simd_value<int> b)
 static inline simd_value<int> simd_shr_u32(simd_value<int> a, int shift) {
     return simd_value<int>{ n_srli_epi32(a.v, shift & 31) };
 }
-static inline simd_value<EntJoy::Mathematics::int2> simd_div_u32(
-    simd_value<EntJoy::Mathematics::int2> a, simd_value<EntJoy::Mathematics::int2> b) {
-    return simd_value<EntJoy::Mathematics::int2>{ simd_div_u32(a.x, b.x), simd_div_u32(a.y, b.y) };
+template<typename T> requires requires { EntJoy::Simd::Components::ComponentLayout<T>::ComponentCount; }
+static inline simd_value<T> simd_div_u32(simd_value<T> a, simd_value<T> b) {
+    using Shape = EntJoy::Simd::Components::ComponentLayout<T>;
+    std::array<simd_value<typename Shape::Lane>, Shape::ComponentCount> result;
+    for (int i = 0; i < Shape::ComponentCount; ++i) result[i] = simd_div_u32(a[i], b[i]);
+    return simd_value<T>{ result };
 }
-static inline simd_value<EntJoy::Mathematics::int2> simd_div_u32(
-    simd_value<EntJoy::Mathematics::int2> a, unsigned int b) {
-    return simd_value<EntJoy::Mathematics::int2>{ simd_div_u32(a.x, b), simd_div_u32(a.y, b) };
+template<typename T> requires requires { EntJoy::Simd::Components::ComponentLayout<T>::ComponentCount; }
+static inline simd_value<T> simd_div_u32(simd_value<T> a, unsigned int b) {
+    using Shape = EntJoy::Simd::Components::ComponentLayout<T>;
+    std::array<simd_value<typename Shape::Lane>, Shape::ComponentCount> result;
+    for (int i = 0; i < Shape::ComponentCount; ++i) result[i] = simd_div_u32(a[i], b);
+    return simd_value<T>{ result };
 }
-static inline simd_value<EntJoy::Mathematics::int2> simd_mod_u32(
-    simd_value<EntJoy::Mathematics::int2> a, simd_value<EntJoy::Mathematics::int2> b) {
-    return simd_value<EntJoy::Mathematics::int2>{ simd_mod_u32(a.x, b.x), simd_mod_u32(a.y, b.y) };
+template<typename T> requires requires { EntJoy::Simd::Components::ComponentLayout<T>::ComponentCount; }
+static inline simd_value<T> simd_mod_u32(simd_value<T> a, simd_value<T> b) {
+    using Shape = EntJoy::Simd::Components::ComponentLayout<T>;
+    std::array<simd_value<typename Shape::Lane>, Shape::ComponentCount> result;
+    for (int i = 0; i < Shape::ComponentCount; ++i) result[i] = simd_mod_u32(a[i], b[i]);
+    return simd_value<T>{ result };
 }
-static inline simd_value<EntJoy::Mathematics::int2> simd_mod_u32(
-    simd_value<EntJoy::Mathematics::int2> a, unsigned int b) {
-    return simd_value<EntJoy::Mathematics::int2>{ simd_mod_u32(a.x, b), simd_mod_u32(a.y, b) };
+template<typename T> requires requires { EntJoy::Simd::Components::ComponentLayout<T>::ComponentCount; }
+static inline simd_value<T> simd_mod_u32(simd_value<T> a, unsigned int b) {
+    using Shape = EntJoy::Simd::Components::ComponentLayout<T>;
+    std::array<simd_value<typename Shape::Lane>, Shape::ComponentCount> result;
+    for (int i = 0; i < Shape::ComponentCount; ++i) result[i] = simd_mod_u32(a[i], b);
+    return simd_value<T>{ result };
 }
-static inline simd_value<EntJoy::Mathematics::int2> simd_shr_u32(
-    simd_value<EntJoy::Mathematics::int2> a, int shift) {
-    return simd_value<EntJoy::Mathematics::int2>{ simd_shr_u32(a.x, shift), simd_shr_u32(a.y, shift) };
+template<typename T> requires requires { EntJoy::Simd::Components::ComponentLayout<T>::ComponentCount; }
+static inline simd_value<T> simd_shr_u32(simd_value<T> a, int shift) {
+    using Shape = EntJoy::Simd::Components::ComponentLayout<T>;
+    std::array<simd_value<typename Shape::Lane>, Shape::ComponentCount> result;
+    for (int i = 0; i < Shape::ComponentCount; ++i) result[i] = simd_shr_u32(a[i], shift);
+    return simd_value<T>{ result };
 }
 static inline EntJoy::Mathematics::int2 simd_div_u32(EntJoy::Mathematics::int2 a, EntJoy::Mathematics::int2 b) {
     return EntJoy::Mathematics::int2(
-        (int)((unsigned int)a.x() / (unsigned int)b.x()),
-        (int)((unsigned int)a.y() / (unsigned int)b.y()));
+        (int)((unsigned int)a.x / (unsigned int)b.x),
+        (int)((unsigned int)a.y / (unsigned int)b.y));
 }
 static inline EntJoy::Mathematics::int2 simd_mod_u32(EntJoy::Mathematics::int2 a, EntJoy::Mathematics::int2 b) {
     return EntJoy::Mathematics::int2(
-        (int)((unsigned int)a.x() % (unsigned int)b.x()),
-        (int)((unsigned int)a.y() % (unsigned int)b.y()));
+        (int)((unsigned int)a.x % (unsigned int)b.x),
+        (int)((unsigned int)a.y % (unsigned int)b.y));
 }
 static inline EntJoy::Mathematics::int2 simd_shr_u32(EntJoy::Mathematics::int2 a, int shift) {
     return EntJoy::Mathematics::int2(
-        (int)((unsigned int)a.x() >> (shift & 31)),
-        (int)((unsigned int)a.y() >> (shift & 31)));
+        (int)((unsigned int)a.x >> (shift & 31)),
+        (int)((unsigned int)a.y >> (shift & 31)));
 }
 
-static inline float hmin(simd_value<float> v) { return n_hmin_ps(v.v); }
-static inline float hmax(simd_value<float> v) { return n_hmax_ps(v.v); }
-static inline float hsum(simd_value<float> v) { return n_hsum_ps(v.v); }
-static inline int hmin(simd_value<int> v) { return n_hmin_epi32(v.v); }
-static inline int hmax(simd_value<int> v) { return n_hmax_epi32(v.v); }
+template<typename T> static inline auto hmin(simd_value<T> v) {
+    return EntJoy::Simd::Rules::HorizontalFor<T>::min(v);
+}
+template<typename T> static inline auto hmax(simd_value<T> v) {
+    return EntJoy::Simd::Rules::HorizontalFor<T>::max(v);
+}
+template<typename T> static inline auto hsum(simd_value<T> v) {
+    return EntJoy::Simd::Rules::HorizontalFor<T>::sum(v);
+}
 static inline int hmin_idx(simd_value<float> val, simd_value<int> idx) { return n_hmin_idx(val.v, idx.v); }
 
 // 向量数学入口（ADL 目标，供 AutoSIMD 生成的代码按名调用）
 // Native SIMD values use the Fastest math kernels by default.
 #include <cmath>
-static inline simd_value<float> sin(simd_value<float> v)   { return simd_value<float>{ entjoy_simd_math::Fastest::sin(v.v) }; }
-static inline simd_value<float> cos(simd_value<float> v)   { return simd_value<float>{ entjoy_simd_math::Fastest::cos(v.v) }; }
-static inline simd_value<float> tan(simd_value<float> v)   { return simd_value<float>{ entjoy_simd_math::Fastest::tan(v.v) }; }
-static inline simd_value<float> asin(simd_value<float> v)  { return simd_value<float>{ entjoy_simd_math::Fastest::asin(v.v) }; }
-static inline simd_value<float> acos(simd_value<float> v)  { return simd_value<float>{ entjoy_simd_math::Fastest::acos(v.v) }; }
-static inline simd_value<float> atan(simd_value<float> v)  { return simd_value<float>{ entjoy_simd_math::Fastest::atan(v.v) }; }
-static inline simd_value<float> sinh(simd_value<float> v)  { return simd_value<float>{ entjoy_simd_math::Fastest::sinh(v.v) }; }
-static inline simd_value<float> cosh(simd_value<float> v)  { return simd_value<float>{ entjoy_simd_math::Fastest::cosh(v.v) }; }
-static inline simd_value<float> tanh(simd_value<float> v)  { return simd_value<float>{ entjoy_simd_math::Fastest::tanh(v.v) }; }
-static inline simd_value<float> exp(simd_value<float> v)   { return simd_value<float>{ entjoy_simd_math::Fastest::exp(v.v) }; }
-static inline simd_value<float> log(simd_value<float> v)   { return simd_value<float>{ entjoy_simd_math::Fastest::log(v.v) }; }
-static inline simd_value<float> log10(simd_value<float> v) { return simd_value<float>{ entjoy_simd_math::Fastest::log10(v.v) }; }
+static inline simd_value<float> sin(simd_value<float> v)   { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::sin(v.v) }; }
+static inline simd_value<float> cos(simd_value<float> v)   { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::cos(v.v) }; }
+static inline simd_value<float> tan(simd_value<float> v)   { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::tan(v.v) }; }
+static inline simd_value<float> asin(simd_value<float> v)  { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::asin(v.v) }; }
+static inline simd_value<float> acos(simd_value<float> v)  { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::acos(v.v) }; }
+static inline simd_value<float> atan(simd_value<float> v)  { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::atan(v.v) }; }
+static inline simd_value<float> sinh(simd_value<float> v)  { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::sinh(v.v) }; }
+static inline simd_value<float> cosh(simd_value<float> v)  { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::cosh(v.v) }; }
+static inline simd_value<float> tanh(simd_value<float> v)  { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::tanh(v.v) }; }
+static inline simd_value<float> exp(simd_value<float> v)   { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::exp(v.v) }; }
+static inline simd_value<float> log(simd_value<float> v)   { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::log(v.v) }; }
+static inline simd_value<float> log10(simd_value<float> v) { return simd_value<float>{ EntJoy::Mathematics::Simd::Fastest::log10(v.v) }; }
 
 // SIMD element-wise min/max (named to avoid Windows min/max macro conflict)
-static inline simd_value<int> simd_max(simd_value<int> a, simd_value<int> b) { return simd_value<int>{ n_max_epi32(a.v, b.v) }; }
-static inline simd_value<int> simd_min(simd_value<int> a, simd_value<int> b) { return simd_value<int>{ n_min_epi32(a.v, b.v) }; }
-static inline simd_value<float> simd_max(simd_value<float> a, simd_value<float> b) { return simd_value<float>{ n_max_ps(a.v, b.v) }; }
-static inline simd_value<float> simd_min(simd_value<float> a, simd_value<float> b) { return simd_value<float>{ n_min_ps(a.v, b.v) }; }
+template<typename T>
+static inline simd_value<T> simd_max(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::NativeMinMaxFor<T>::max(a, b);
+}
+template<typename T>
+static inline simd_value<T> simd_min(simd_value<T> a, simd_value<T> b) {
+    return EntJoy::Simd::Rules::NativeMinMaxFor<T>::min(a, b);
+}
 
 namespace EntJoy::Mathematics {
     template<typename T>
     inline simd_value<T> clampOrdered(simd_value<T> x, simd_value<T> lo, simd_value<T> hi) {
+        if ((lo > hi).any_true())
+            throw ExecutionError{ ExecutionErrorKind::Argument, "Minimum cannot be greater than maximum." };
         return blend(blend(x, hi, x > hi), lo, x < lo);
+    }
+
+    inline simd_value<int> sign(simd_value<float> value) {
+        const simd_value<float> zero = simd_value<float>(0.0f);
+        return blend(blend(simd_value<int>(0), simd_value<int>(1), value > zero),
+                     simd_value<int>(-1), value < zero);
+    }
+
+    inline simd_value<int> sign(simd_value<double> value) {
+        const simd_value<double> zero = simd_value<double>(0.0);
+        return blend(blend(simd_value<int>(0), simd_value<int>(1), value > zero),
+                     simd_value<int>(-1), value < zero);
     }
 
     inline simd_value<float> roundMode(simd_value<float> value, int mode) {
         switch (mode) {
             case 1: {
-                auto whole = value.trunc();
-                auto absFraction = simd_value<float>{ n_fabs_ps((value - whole).v) };
                 auto sign = n_and_epi32(std::bit_cast<n_int>(value.v), n_set1_epi32(INT32_MIN));
-                auto step = std::bit_cast<n_float>(n_or_epi32(sign, n_set1_epi32(0x3f800000)));
-                return blend(whole, whole + simd_value<float>{ step }, absFraction >= 0.5f);
+                auto step = std::bit_cast<n_float>(n_or_epi32(sign, n_set1_epi32(0x3effffff)));
+                return (value + simd_value<float>{ step }).trunc();
             }
             case 2: return value.trunc();
             case 3: return value.floor();
             case 4: return value.ceil();
-            default: return value.round();
+            case 0: return value.round();
+            default: throw ExecutionError{ ExecutionErrorKind::RoundingMode, "Invalid midpoint rounding mode." };
         }
     }
 
     inline simd_value<float> roundDigitsMode(simd_value<float> value, int digits, int mode) {
-        float power = 1;
-        for (int i = 0; i < digits; ++i) power *= 10;
+        if (digits < 0 || digits > 6)
+            throw ExecutionError{ ExecutionErrorKind::Digits, "Rounding digits are out of range." };
+        if (mode < 0 || mode > 4)
+            throw ExecutionError{ ExecutionErrorKind::RoundingMode, "Invalid midpoint rounding mode." };
+        static constexpr float powers[] = { 1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f };
+        float power = powers[digits];
         auto rounded = roundMode(value * power, mode) / power;
         return blend(value, rounded, simd_value<float>{ n_fabs_ps(value.v) } < 1e8f);
     }
@@ -774,15 +1385,15 @@ namespace EntJoy::Mathematics {
     inline simd_value<float> distancesq(simd_value<float2> a, simd_value<float2> b) { return lengthsq(b - a); }
     inline simd_value<float> distancesq(simd_value<float> a, simd_value<float> b) { auto d = b - a; return d * d; }
 
-    namespace detail {
+    namespace Implementation {
         inline n_double widenedLength(n_double x, n_double y) {
             return n_sqrt_pd(n_add_pd(n_mul_pd(x, x), n_mul_pd(y, y)));
         }
     }
 
     inline simd_value<float> length(simd_value<float2> v) {
-        auto lower = detail::widenedLength(n_widen_ps<false>(v.x.v), n_widen_ps<false>(v.y.v));
-        auto upper = detail::widenedLength(n_widen_ps<true>(v.x.v), n_widen_ps<true>(v.y.v));
+        auto lower = Implementation::widenedLength(n_widen_ps<false>(v.x.v), n_widen_ps<false>(v.y.v));
+        auto upper = Implementation::widenedLength(n_widen_ps<true>(v.x.v), n_widen_ps<true>(v.y.v));
         return simd_value<float>{ n_narrow_pd(lower, upper) };
     }
 
@@ -795,48 +1406,310 @@ namespace EntJoy::Mathematics {
         auto xLo = n_widen_ps<false>(x.v), xHi = n_widen_ps<true>(x.v);
         auto yLo = n_widen_ps<false>(y.v), yHi = n_widen_ps<true>(y.v);
         auto one = n_set1_pd(1.0);
-        auto inverseLo = n_div_pd(one, detail::widenedLength(xLo, yLo));
-        auto inverseHi = n_div_pd(one, detail::widenedLength(xHi, yHi));
+        auto inverseLo = n_div_pd(one, Implementation::widenedLength(xLo, yLo));
+        auto inverseHi = n_div_pd(one, Implementation::widenedLength(xHi, yHi));
         auto unitX = simd_value<float>{ n_narrow_pd(n_mul_pd(xLo, inverseLo), n_mul_pd(xHi, inverseHi)) };
         auto unitY = simd_value<float>{ n_narrow_pd(n_mul_pd(yLo, inverseLo), n_mul_pd(yHi, inverseHi)) };
         auto zero = simd_value<float>(0.f);
         return { blend(zero, unitX, valid), blend(zero, unitY, valid) };
     }
 
-    inline simd_value<float> min(simd_value<float> a, simd_value<float> b) { return blend(b, a, a < b); }
-    inline simd_value<float> max(simd_value<float> a, simd_value<float> b) { return blend(b, a, a > b); }
-    inline simd_value<int> min(simd_value<int> a, simd_value<int> b) { return simd_min(a, b); }
-    inline simd_value<int> max(simd_value<int> a, simd_value<int> b) { return simd_max(a, b); }
-    inline simd_value<int2> min(simd_value<int2> a, simd_value<int2> b) {
-        return { Mathematics::min(a.x, b.x), Mathematics::min(a.y, b.y) };
-    }
-    inline simd_value<int2> max(simd_value<int2> a, simd_value<int2> b) {
-        return { Mathematics::max(a.x, b.x), Mathematics::max(a.y, b.y) };
-    }
-
-    namespace detail {
-        template<bool minimum>
-        inline simd_value<float> extremumComponent(simd_value<float> a, simd_value<float> b) {
-            auto result = minimum ? Mathematics::min(a, b) : Mathematics::max(a, b);
-            n_int aBits = std::bit_cast<n_int>(a.v), bBits = std::bit_cast<n_int>(b.v);
-            n_int zeroBits = minimum ? n_or_epi32(aBits, bBits) : n_and_epi32(aBits, bBits);
-            result = blend(result, simd_value<float>{ std::bit_cast<n_float>(zeroBits) }, (a == 0.f) & (b == 0.f));
-            return blend(result, a, simd_mask{ n_is_nan_ps(a.v) });
+    namespace Implementation {
+        inline simd_mask negativeMask(simd_value<float> value) {
+            return simd_mask{ n_cmp_lt_epi32(std::bit_cast<n_int>(value.v), n_set1_epi32(0)) };
         }
+
+        inline simd_value<float> minimumValue(simd_value<float> a, simd_value<float> b) {
+            auto unequal = a != b;
+            auto notNaN = ~simd_mask{ n_is_nan_ps(a.v) };
+            auto unequalValue = blend(b, a, a < b);
+            unequalValue = blend(a, unequalValue, notNaN);
+            auto equalValue = blend(b, a, negativeMask(a));
+            return blend(equalValue, unequalValue, unequal);
+        }
+
+        inline simd_value<float> maximumValue(simd_value<float> a, simd_value<float> b) {
+            auto unequal = a != b;
+            auto notNaN = ~simd_mask{ n_is_nan_ps(a.v) };
+            auto unequalValue = blend(b, a, b < a);
+            unequalValue = blend(a, unequalValue, notNaN);
+            auto equalValue = blend(b, a, negativeMask(b));
+            return blend(equalValue, unequalValue, unequal);
+        }
+
+        template<typename T>
+        struct MinMaxFor;
+
+        template<>
+        struct MinMaxFor<float> {
+            static simd_value<float> min(simd_value<float> a, simd_value<float> b) { return minimumValue(a, b); }
+            static simd_value<float> max(simd_value<float> a, simd_value<float> b) { return maximumValue(a, b); }
+        };
+
+        template<>
+        struct MinMaxFor<int> {
+            static simd_value<int> min(simd_value<int> a, simd_value<int> b) { return simd_min(a, b); }
+            static simd_value<int> max(simd_value<int> a, simd_value<int> b) { return simd_max(a, b); }
+        };
     }
 
+    template<typename T> inline simd_value<T> min(simd_value<T> a, simd_value<T> b) {
+        return Implementation::MinMaxFor<T>::min(a, b);
+    }
+    template<typename T> inline simd_value<T> max(simd_value<T> a, simd_value<T> b) {
+        return Implementation::MinMaxFor<T>::max(a, b);
+    }
+    template<typename T> inline simd_value<T> min(simd_value<T> a, T b) {
+        return min(a, simd_value<T>::broadcast(b));
+    }
+    template<typename T> inline simd_value<T> max(simd_value<T> a, T b) {
+        return max(a, simd_value<T>::broadcast(b));
+    }
+    template<typename T> inline simd_value<T> min(T a, simd_value<T> b) {
+        return min(simd_value<T>::broadcast(a), b);
+    }
+    template<typename T> inline simd_value<T> max(T a, simd_value<T> b) {
+        return max(simd_value<T>::broadcast(a), b);
+    }
     inline simd_value<float> minIeeeF(simd_value<float> a, simd_value<float> b) {
-        return detail::extremumComponent<true>(a, b);
+        return Implementation::minimumValue(a, b);
     }
     inline simd_value<float> maxIeeeF(simd_value<float> a, simd_value<float> b) {
-        return detail::extremumComponent<false>(a, b);
+        return Implementation::maximumValue(a, b);
     }
 
-    inline simd_value<float2> min(simd_value<float2> a, simd_value<float2> b) {
-        return { minIeeeF(a.x, b.x), minIeeeF(a.y, b.y) };
+    namespace Implementation {
+        template<>
+        struct MinMaxFor<int2> {
+            static simd_value<int2> min(simd_value<int2> a, simd_value<int2> b) {
+                return { EntJoy::Mathematics::min(a.x, b.x), EntJoy::Mathematics::min(a.y, b.y) };
+            }
+            static simd_value<int2> max(simd_value<int2> a, simd_value<int2> b) {
+                return { EntJoy::Mathematics::max(a.x, b.x), EntJoy::Mathematics::max(a.y, b.y) };
+            }
+        };
+        template<>
+        struct MinMaxFor<float2> {
+            static simd_value<float2> min(simd_value<float2> a, simd_value<float2> b) {
+                return { minIeeeF(a.x, b.x), minIeeeF(a.y, b.y) };
+            }
+            static simd_value<float2> max(simd_value<float2> a, simd_value<float2> b) {
+                return { maxIeeeF(a.x, b.x), maxIeeeF(a.y, b.y) };
+            }
+        };
     }
-    inline simd_value<float2> max(simd_value<float2> a, simd_value<float2> b) {
-        return { maxIeeeF(a.x, b.x), maxIeeeF(a.y, b.y) };
+
+    namespace Implementation {
+        // 极值归约把初始值复制到各 lane；尾部与水平合并继续使用精确 .NET 极值语义。
+        template<bool Minimum, typename T>
+        inline T extremumValue(T a, T b) {
+            if constexpr (std::is_same_v<T, float2> || std::is_same_v<T, int2>)
+                return Minimum ? Mathematics::min(a, b) : Mathematics::max(a, b);
+            else
+                return Minimum ? minimumValue(a, b) : maximumValue(a, b);
+        }
+
+        // 一个类型的极值归约只需要描述 lane 类型、每元素 lane 数、装载和拆分方式。
+        template<typename T>
+        struct ExtremumFor {
+            static constexpr bool vectorizable = false;
+        };
+
+        template<>
+        struct ExtremumFor<float> {
+            using Lane = float;
+            static constexpr bool vectorizable = true;
+            static constexpr int lanesPerValue = 1;
+            static simd_value<Lane> load(const float* values, int index) {
+                return simd_value<Lane>::load(values + index);
+            }
+            static void fillInitial(float value, Lane* lanes) {
+                for (int lane = 0; lane < NSIMD_WIDTH; ++lane) lanes[lane] = value;
+            }
+            static float laneValue(const Lane* lanes, int lane) { return lanes[lane]; }
+        };
+
+        template<>
+        struct ExtremumFor<int> {
+            using Lane = int;
+            static constexpr bool vectorizable = true;
+            static constexpr int lanesPerValue = 1;
+            static simd_value<Lane> load(const int* values, int index) {
+                return simd_value<Lane>::load(values + index);
+            }
+            static void fillInitial(int value, Lane* lanes) {
+                for (int lane = 0; lane < NSIMD_WIDTH; ++lane) lanes[lane] = value;
+            }
+            static int laneValue(const Lane* lanes, int lane) { return lanes[lane]; }
+        };
+
+        template<>
+        struct ExtremumFor<float2> {
+            using Lane = float;
+            static constexpr bool vectorizable = true;
+            static constexpr int lanesPerValue = 2;
+            static simd_value<Lane> load(const float2* values, int index) {
+                return simd_value<Lane>::load(reinterpret_cast<const float*>(values + index));
+            }
+            static void fillInitial(float2 value, Lane* lanes) {
+                for (int lane = 0; lane < NSIMD_WIDTH; lane += 2) {
+                    lanes[lane] = value.x;
+                    lanes[lane + 1] = value.y;
+                }
+            }
+            static float2 laneValue(const Lane* lanes, int lane) {
+                return float2(lanes[lane], lanes[lane + 1]);
+            }
+        };
+
+        template<>
+        struct ExtremumFor<int2> {
+            using Lane = int;
+            static constexpr bool vectorizable = true;
+            static constexpr int lanesPerValue = 2;
+            static simd_value<Lane> load(const int2* values, int index) {
+                return simd_value<Lane>::load(reinterpret_cast<const int*>(values + index));
+            }
+            static void fillInitial(int2 value, Lane* lanes) {
+                for (int lane = 0; lane < NSIMD_WIDTH; lane += 2) {
+                    lanes[lane] = value.x;
+                    lanes[lane + 1] = value.y;
+                }
+            }
+            static int2 laneValue(const Lane* lanes, int lane) {
+                return int2(lanes[lane], lanes[lane + 1]);
+            }
+        };
+
+        // 向量归约保持逐轮极值语义：有多个 NaN 时仍返回原顺序中的第一个 NaN。
+        template<typename T>
+        inline T firstNaNResult(const T* values, int start, int bound, T initial, T result) {
+            if constexpr (std::is_same_v<T, float2>) {
+                float x = result.x;
+                float y = result.y;
+                bool needX = x != x && initial.x == initial.x;
+                bool needY = y != y && initial.y == initial.y;
+                if (needX || needY) {
+                    for (int index = start; index < bound && (needX || needY); ++index) {
+                        if (needX && values[index].x != values[index].x) {
+                            x = values[index].x;
+                            needX = false;
+                        }
+                        if (needY && values[index].y != values[index].y) {
+                            y = values[index].y;
+                            needY = false;
+                        }
+                    }
+                }
+                return float2(x, y);
+            } else if constexpr (std::is_same_v<T, int2>) {
+                return result;
+            } else {
+                if (result == result || initial != initial) return result;
+                for (int index = start; index < bound; ++index)
+                    if (values[index] != values[index]) return values[index];
+                return result;
+            }
+        }
+
+        template<bool Minimum, typename T>
+        inline T reduceExtremum(const T* values, int start, int bound, T result) {
+            if (bound <= start) return result;
+            T initial = result;
+            using Rules = ExtremumFor<T>;
+            int index = start;
+            if constexpr (Rules::vectorizable) {
+                if constexpr (NSIMD_WIDTH >= Rules::lanesPerValue) {
+                    using Lane = typename Rules::Lane;
+                    constexpr int laneCount = Rules::lanesPerValue;
+                    constexpr int valuesPerVector = NSIMD_WIDTH / laneCount;
+                    long long span = static_cast<long long>(bound) - start;
+                    if (span >= valuesPerVector) {
+                        Lane initialLanes[NSIMD_WIDTH];
+                        Rules::fillInitial(result, initialLanes);
+                        auto accumulator = simd_value<Lane>::load(initialLanes);
+                        int vectorEnd = bound - static_cast<int>(span % valuesPerVector);
+                        for (; index < vectorEnd; index += valuesPerVector) {
+                            auto value = Rules::load(values, index);
+                            accumulator = Minimum ? Mathematics::min(accumulator, value)
+                                                  : Mathematics::max(accumulator, value);
+                        }
+                        Lane lanes[NSIMD_WIDTH];
+                        accumulator.store(lanes);
+                        for (int lane = 0; lane < NSIMD_WIDTH; lane += laneCount)
+                            result = extremumValue<Minimum>(result, Rules::laneValue(lanes, lane));
+                    }
+                }
+            }
+            for (; index < bound; ++index)
+                result = extremumValue<Minimum>(result, values[index]);
+            return firstNaNResult(values, start, bound, initial, result);
+        }
+
+        template<typename T>
+        inline void reduceMinMax(const T* values, int start, int bound, T& minimum, T& maximum) {
+            if (bound <= start) return;
+            T initialMinimum = minimum;
+            T initialMaximum = maximum;
+            using Rules = ExtremumFor<T>;
+            int index = start;
+            if constexpr (Rules::vectorizable) {
+                if constexpr (NSIMD_WIDTH >= Rules::lanesPerValue) {
+                    using Lane = typename Rules::Lane;
+                    constexpr int laneCount = Rules::lanesPerValue;
+                    constexpr int valuesPerVector = NSIMD_WIDTH / laneCount;
+                    long long span = static_cast<long long>(bound) - start;
+                    if (span >= valuesPerVector) {
+                        Lane minInitial[NSIMD_WIDTH], maxInitial[NSIMD_WIDTH];
+                        Rules::fillInitial(minimum, minInitial);
+                        Rules::fillInitial(maximum, maxInitial);
+                        auto low = simd_value<Lane>::load(minInitial);
+                        auto high = simd_value<Lane>::load(maxInitial);
+                        int vectorEnd = bound - static_cast<int>(span % valuesPerVector);
+                        for (; index < vectorEnd; index += valuesPerVector) {
+                            auto value = Rules::load(values, index);
+                            low = Mathematics::min(low, value);
+                            high = Mathematics::max(high, value);
+                        }
+                        Lane lowLanes[NSIMD_WIDTH], highLanes[NSIMD_WIDTH];
+                        low.store(lowLanes);
+                        high.store(highLanes);
+                        for (int lane = 0; lane < NSIMD_WIDTH; lane += laneCount) {
+                            minimum = extremumValue<true>(minimum, Rules::laneValue(lowLanes, lane));
+                            maximum = extremumValue<false>(maximum, Rules::laneValue(highLanes, lane));
+                        }
+                    }
+                }
+            }
+            for (; index < bound; ++index) {
+                minimum = extremumValue<true>(minimum, values[index]);
+                maximum = extremumValue<false>(maximum, values[index]);
+            }
+            minimum = firstNaNResult(values, start, bound, initialMinimum, minimum);
+            maximum = firstNaNResult(values, start, bound, initialMaximum, maximum);
+        }
+        // C# unchecked int 累加按 unsigned 回绕；跨 lane 合并保持同一加法语义。
+        inline int reduceIntegerSum(const int* values, int start, int bound, int result) {
+            unsigned sum = static_cast<unsigned>(result);
+            int index = start;
+            long long span = static_cast<long long>(bound) - start;
+            constexpr int width = NSIMD_WIDTH;
+            if (span >= width) {
+                auto accumulator = simd_value<int>::broadcast(0);
+                int vectorEnd = bound - static_cast<int>(span % width);
+                for (; index < vectorEnd; index += width) {
+                    auto value = simd_value<int>::load(values + index);
+                    accumulator = accumulator + value;
+                }
+                int lanes[width];
+                accumulator.store(lanes);
+                for (int lane = 0; lane < width; ++lane)
+                    sum += static_cast<unsigned>(lanes[lane]);
+            }
+            for (; index < bound; ++index)
+                sum += static_cast<unsigned>(values[index]);
+            return static_cast<int>(sum);
+        }
     }
 
     inline simd_value<int> clamp(simd_value<int> v, simd_value<int> lo, simd_value<int> hi) {
@@ -854,10 +1727,13 @@ namespace EntJoy::Mathematics {
     }
     inline simd_value<int2> abs(simd_value<int2> v) {
 #if NSIMD_WIDTH == 1
-        return { detail::absWrapping(v.x.v), detail::absWrapping(v.y.v) };
+        return { Implementation::absWrapping(v.x.v), Implementation::absWrapping(v.y.v) };
 #else
         return { simd_max(v.x, -v.x), simd_max(v.y, -v.y) };
 #endif
+    }
+    inline simd_value<int> abs(simd_value<int> v) {
+        return simd_max(v, simd_value<int>(0) - v);
     }
     inline simd_value<float> floor(simd_value<float> v) { return v.floor(); }
     inline simd_value<float2> floor(simd_value<float2> v) { return v.floor(); }
@@ -865,5 +1741,24 @@ namespace EntJoy::Mathematics {
     inline simd_value<float2> ceil(simd_value<float2> v) { return { v.x.ceil(), v.y.ceil() }; }
     inline simd_value<float2> lerp(simd_value<float2> a, simd_value<float2> b, simd_value<float> t) {
         return { a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t };
+    }
+    inline simd_value<double> abs(simd_value<double> v) {
+        return map_simd_double([](double x) { return std::fabs(x); }, v);
+    }
+    inline simd_mask isNaN(simd_value<float> v) { return simd_mask{ n_is_nan_ps(v.v) }; }
+    inline simd_mask isNaN(simd_value<double> v) {
+        return map_simd_double([](double x) { return std::isnan(x); }, v);
+    }
+    inline simd_mask isInfinity(simd_value<float> v) {
+        return simd_value<float>{ n_fabs_ps(v.v) } == INFINITY;
+    }
+    inline simd_mask isInfinity(simd_value<double> v) {
+        return map_simd_double([](double x) { return std::isinf(x); }, v);
+    }
+    inline simd_value<float> logBase(simd_value<float> value, simd_value<float> base) {
+        return simd_value<float>{ EntJoy::Mathematics::Simd::map_lanes<&EntJoy::Mathematics::logBase<float>>(value.v, base.v) };
+    }
+    inline simd_value<double> logBase(simd_value<double> value, simd_value<double> base) {
+        return map_simd_double([](double x, double y) { return EntJoy::Mathematics::logBase<double>(x, y); }, value, base);
     }
 }

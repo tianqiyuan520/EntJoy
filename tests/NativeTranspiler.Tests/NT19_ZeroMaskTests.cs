@@ -36,7 +36,7 @@ public struct ChunkMaskJob : IJobChunk
             Assert.DoesNotContain(emitted.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
             string source = File.ReadAllText(Assert.Single(Directory.GetFiles(
                 emitted.OutputDir, "*ChunkMaskJob*_Execute.cpp", SearchOption.AllDirectories)));
-            Assert.Contains("const unsigned int& Flags = *Flags_ptr;", source);
+            Assert.Contains("const unsigned int& Flags = __ctx.Flags;", source);
             Assert.DoesNotContain("__ejZeroMask", source);
             Assert.DoesNotContain("kOff_Flags", source);
             Assert.DoesNotContain("_MaskImpl", source);

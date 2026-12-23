@@ -231,6 +231,23 @@ namespace EntJoy.ECS
                 throw new ArgumentException(
                     $"Raw component value size {rawSize} does not match component '{metadata.Type.FullName}' size {metadata.Size}.",
                     nameof(rawSize));
+            if (!metadata.IsRelation && !relationStorageOnly)
+            {
+                ComponentType[] required = RequiredComponentRegistry.GetDirectForAdd(metadata.Type);
+                if (required.Length != 0)
+                {
+                    for (int i = 0; i < required.Length; i++)
+                    {
+                        ref var current = ref GetAliveInfoRef(entity);
+                        if (!current.Archetype.HasComponent(required[i]))
+                        {
+                            byte[] defaults = new byte[required[i].Size];
+                            fixed (byte* defaultPtr = defaults)
+                                AddComponentRawCore(entity, required[i], null, defaultPtr, defaults.Length);
+                        }
+                    }
+                }
+            }
             if (metadata.IsRelation && !relationStorageOnly)
             {
                 if (rawValue != null) SetSingleRelationCore(entity, metadata, rawValue, rawSize);
@@ -276,6 +293,7 @@ namespace EntJoy.ECS
                 continueOnDisposeError: true, skipDisposal: metadata.IsRelation);
 
             UpdateEntityLocation(entity.Id, targetArch, chunkIndex, slotInChunk);
+            RecordComponentAdded(entity, compType);
             if (rawValue != null)
                 WriteColumnBytes(targetArch, chunkIndex, slotInChunk, metadata, rawValue, rawSize);
             else
@@ -372,6 +390,7 @@ namespace EntJoy.ECS
                 ref var targetChunk = ref CollectionsMarshal.AsSpan(targetArch.ChunkListInternal)[chunkIndex];
                 targetChunk.MarkEntityChanged(slotInChunk);
                 InvalidateStructuralQueries();
+                RecordComponentRemoved(entity, metadata);
                 if (oldValueSnapshot != null && _observers!.TryGetValue(metadata.Id, out var registry) && registry.Removed.Count > 0)
                     DispatchRemoved(registry.Removed, &entity, oldValueSnapshot, 1);
                 if (dispatchManagedRemoved && _observers!.TryGetValue(metadata.Id, out var managed))

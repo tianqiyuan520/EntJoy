@@ -16,7 +16,8 @@ namespace NativeTranspiler.Analyzer
         /// 整数字面量后缀的后端规范化钩子（默认恒等）。C++ 后端必须覆写：C# 的 <c>long</c>/<c>ulong</c> 是 64 位，
         /// 而 C++（Windows/LLP64）的 <c>long</c>/<c>unsigned long</c> 是 32 位 ⇒ 原样输出会把 64 位字面量截成 32 位。
         /// </summary>
-        protected virtual string NormalizeNumericLiteral(string text) => text;
+        protected virtual string NormalizeNumericLiteral(SyntaxToken token)
+            => CppNumericLiteral.FormatToken(token.Value, token.Text);
 
         protected virtual void TranslateExpression(ExpressionSyntax expr)
         {
@@ -36,32 +37,9 @@ namespace NativeTranspiler.Analyzer
                         break;
                     }
                     var token = literal.Token;
-                    if (token.Kind() == SyntaxKind.NumericLiteralToken)
+                    if (token.IsKind(SyntaxKind.NumericLiteralToken))
                     {
-                        var text = token.Text;
-                        // Hex integer literals (0x...) must be emitted as-is.
-                        // They are always integer and never have a float suffix in C#.
-                        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ||
-                            text.StartsWith("0X", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _builder.Append(NormalizeNumericLiteral(text));
-                        }
-                        else if (text.EndsWith("f", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string numberPart = text.Substring(0, text.Length - 1);
-                            if (!numberPart.Contains('.') && !numberPart.Contains('e') && !numberPart.Contains('E'))
-                                _builder.Append(numberPart).Append(".0f");
-                            else
-                                _builder.Append(text);
-                        }
-                        else if (text.EndsWith("d", StringComparison.OrdinalIgnoreCase) || text.EndsWith("m", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _builder.Append(text.Substring(0, text.Length - 1));
-                        }
-                        else
-                        {
-                            _builder.Append(NormalizeNumericLiteral(text));
-                        }
+                        _builder.Append(NormalizeNumericLiteral(token));
                     }
                     else
                     {
@@ -115,6 +93,9 @@ namespace NativeTranspiler.Analyzer
                 case ConditionalExpressionSyntax conditional:
                     TranslateConditional(conditional);
                     break;
+                case SwitchExpressionSyntax switchExpression:
+                    TranslateSwitchExpression(switchExpression);
+                    break;
                 case CheckedExpressionSyntax checkedExpr:
                     // checked 的"溢出即抛"C++ 表达不了 ⇒ 发标记让构建失败；unchecked 本就是环绕语义，只翻译内层。
                     if (checkedExpr.Keyword.IsKind(SyntaxKind.CheckedKeyword))
@@ -130,6 +111,183 @@ namespace NativeTranspiler.Analyzer
                     _builder.Append($"/*{UnsupportedMarkers.Expr}{expr.Kind()}*/");
                     break;
             }
+        }
+
+        private void TranslateSwitchExpression(SwitchExpressionSyntax switchExpression)
+        {
+            var selectorType = _semanticModel.GetTypeInfo(switchExpression.GoverningExpression).Type;
+            var resultType = _semanticModel.GetTypeInfo(switchExpression).ConvertedType
+                ?? _semanticModel.GetTypeInfo(switchExpression).Type;
+            string resultCpp = resultType != null ? NativeTranspiler.MapCSharpTypeToCpp(resultType) : "";
+            if (resultCpp.Length == 0 || switchExpression.Arms.Any(arm =>
+                !CanWriteScalarSwitchPattern(arm.Pattern, selectorType)))
+            {
+                _builder.Append($"/*{UnsupportedMarkers.Expr}SwitchExpression*/");
+                return;
+            }
+            _builder.Append("([&]() -> ").Append(resultCpp).Append(" { const auto __sel = ");
+            TranslateExpression(switchExpression.GoverningExpression);
+            _builder.Append("; ");
+            foreach (var arm in switchExpression.Arms)
+            {
+                if (TryExtractScalarSwitchDeclarations(arm.Pattern, out var declarations, out var remainingPatterns)
+                    && declarations.Count > 0)
+                {
+                    _builder.Append("if (");
+                    if (remainingPatterns.Count == 0)
+                        _builder.Append("true");
+                    else
+                    {
+                        for (int index = 0; index < remainingPatterns.Count; index++)
+                        {
+                            if (index > 0) _builder.Append(" && ");
+                            _builder.Append('(');
+                            WriteScalarSwitchPatternCondition(remainingPatterns[index], "__sel", selectorType);
+                            _builder.Append(')');
+                        }
+                    }
+                    _builder.Append(") ");
+                    _builder.Append("{ ");
+                    foreach (var declaration in declarations)
+                    {
+                        if (declaration.Designation is not SingleVariableDesignationSyntax variable) continue;
+                        var declaredType = _semanticModel.GetTypeInfo(declaration.Type).Type;
+                        string cppType = declaredType != null ? NativeTranspiler.MapCSharpTypeToCpp(declaredType) : "";
+                        _builder.Append(cppType).Append(' ').Append(variable.Identifier.Text)
+                            .Append(" = __sel; ");
+                    }
+                    if (arm.WhenClause != null)
+                    {
+                        _builder.Append("if (");
+                        TranslateExpression(arm.WhenClause.Condition);
+                        _builder.Append(") { return ");
+                        TranslateExpression(arm.Expression);
+                        _builder.Append("; } } ");
+                    }
+                    else
+                    {
+                        _builder.Append("return ");
+                        TranslateExpression(arm.Expression);
+                        _builder.Append("; } ");
+                    }
+                    continue;
+                }
+                _builder.Append("if (");
+                WriteScalarSwitchPatternCondition(arm.Pattern, "__sel", selectorType);
+                if (arm.WhenClause != null)
+                {
+                    _builder.Append(" && (");
+                    TranslateExpression(arm.WhenClause.Condition);
+                    _builder.Append(')');
+                }
+                _builder.Append(") { return ");
+                TranslateExpression(arm.Expression);
+                _builder.Append("; } ");
+            }
+            _builder.Append("return {}; }())");
+        }
+
+        private bool CanWriteScalarSwitchPattern(PatternSyntax pattern, ITypeSymbol? selectorType)
+        {
+            if (pattern is DiscardPatternSyntax or ConstantPatternSyntax or RelationalPatternSyntax) return true;
+            if (pattern is DeclarationPatternSyntax declaration)
+                return declaration.Designation is SingleVariableDesignationSyntax or DiscardDesignationSyntax
+                    && selectorType != null
+                    && _semanticModel.GetTypeInfo(declaration.Type).Type is { } declaredType
+                    && SymbolEqualityComparer.Default.Equals(declaredType, selectorType);
+            if (pattern is TypePatternSyntax typePattern)
+            {
+                var type = _semanticModel.GetTypeInfo(typePattern.Type).Type;
+                return type != null && selectorType != null
+                    && (SymbolEqualityComparer.Default.Equals(type, selectorType)
+                        || type.SpecialType == SpecialType.System_Object);
+            }
+            if (pattern is ParenthesizedPatternSyntax parenthesized)
+                return CanWriteScalarSwitchPattern(parenthesized.Pattern, selectorType);
+            if (pattern is UnaryPatternSyntax negated && negated.OperatorToken.Text == "not")
+                return CanWriteScalarSwitchPattern(negated.Pattern, selectorType);
+            if (pattern is BinaryPatternSyntax binary && binary.OperatorToken.Text is "and" or "or")
+                return CanWriteScalarSwitchPattern(binary.Left, selectorType)
+                    && CanWriteScalarSwitchPattern(binary.Right, selectorType);
+            return false;
+        }
+
+        private void WriteScalarSwitchPatternCondition(PatternSyntax pattern, string selector, ITypeSymbol? selectorType)
+        {
+            switch (pattern)
+            {
+                case DiscardPatternSyntax:
+                    _builder.Append("true");
+                    return;
+                case ConstantPatternSyntax constant:
+                    _builder.Append('(').Append(selector).Append(" == ");
+                    TranslateExpression(constant.Expression);
+                    _builder.Append(')');
+                    return;
+                case RelationalPatternSyntax relational:
+                    _builder.Append('(').Append(selector).Append(' ')
+                        .Append(relational.OperatorToken.Text).Append(' ');
+                    TranslateExpression(relational.Expression);
+                    _builder.Append(')');
+                    return;
+                case TypePatternSyntax:
+                    _builder.Append("true");
+                    return;
+                case DeclarationPatternSyntax:
+                    _builder.Append("true");
+                    return;
+                case ParenthesizedPatternSyntax parenthesized:
+                    _builder.Append('(');
+                    WriteScalarSwitchPatternCondition(parenthesized.Pattern, selector, selectorType);
+                    _builder.Append(')');
+                    return;
+                case UnaryPatternSyntax negated:
+                    _builder.Append("!(");
+                    WriteScalarSwitchPatternCondition(negated.Pattern, selector, selectorType);
+                    _builder.Append(')');
+                    return;
+                case BinaryPatternSyntax binary:
+                    _builder.Append('(');
+                    WriteScalarSwitchPatternCondition(binary.Left, selector, selectorType);
+                    _builder.Append(binary.OperatorToken.Text == "and" ? " && " : " || ");
+                    WriteScalarSwitchPatternCondition(binary.Right, selector, selectorType);
+                    _builder.Append(')');
+                    return;
+            }
+        }
+
+        private static bool TryExtractScalarSwitchDeclarations(PatternSyntax pattern,
+            out List<DeclarationPatternSyntax> declarations, out List<PatternSyntax> remainingPatterns)
+        {
+            declarations = new List<DeclarationPatternSyntax>();
+            remainingPatterns = new List<PatternSyntax>();
+            return CollectScalarSwitchDeclarations(pattern, declarations, remainingPatterns);
+        }
+
+        private static bool CollectScalarSwitchDeclarations(PatternSyntax pattern,
+            List<DeclarationPatternSyntax> declarations, List<PatternSyntax> remainingPatterns)
+        {
+            while (pattern is ParenthesizedPatternSyntax parenthesized) pattern = parenthesized.Pattern;
+            if (pattern is DeclarationPatternSyntax declared)
+            {
+                declarations.Add(declared);
+                return true;
+            }
+            if (pattern is BinaryPatternSyntax binary && binary.OperatorToken.Text == "and")
+                return CollectScalarSwitchDeclarations(binary.Left, declarations, remainingPatterns)
+                    && CollectScalarSwitchDeclarations(binary.Right, declarations, remainingPatterns);
+            if (ContainsScalarSwitchDeclaration(pattern)) return false;
+            remainingPatterns.Add(pattern);
+            return true;
+        }
+
+        private static bool ContainsScalarSwitchDeclaration(PatternSyntax pattern)
+        {
+            while (pattern is ParenthesizedPatternSyntax parenthesized) pattern = parenthesized.Pattern;
+            return pattern is DeclarationPatternSyntax
+                || pattern is UnaryPatternSyntax unary && ContainsScalarSwitchDeclaration(unary.Pattern)
+                || pattern is BinaryPatternSyntax binary
+                    && (ContainsScalarSwitchDeclaration(binary.Left) || ContainsScalarSwitchDeclaration(binary.Right));
         }
 
         protected virtual void TranslateIdentifier(IdentifierNameSyntax identifier)
@@ -164,13 +322,6 @@ namespace NativeTranspiler.Analyzer
                 if (memberName == "zero")
                 {
                     _builder.Append(NativeTranspiler.MapCSharpTypeToCpp(exprType)).Append("(0)");
-                    return;
-                }
-                // C++ NativeMath.h 改用 data[2] + x()/y() 访问器，此处补 ()
-                if (memberName == "x" || memberName == "y")
-                {
-                    TranslateExpression(memberAccess.Expression);
-                    _builder.Append('.').Append(memberName).Append("()");
                     return;
                 }
             }
@@ -223,6 +374,14 @@ namespace NativeTranspiler.Analyzer
                     _builder.Append(".capacity()");
                     return;
                 }
+            }
+
+            if (exprType != null && NativeTranspiler.IsNativeQueueFamily(exprType)
+                && memberName is "Count" or "Capacity" or "IsEmpty" or "IsFull" or "IsCreated")
+            {
+                TranslateExpression(memberAccess.Expression);
+                _builder.Append('.').Append(memberName).Append("()");
+                return;
             }
 
             TranslateExpression(memberAccess.Expression);
@@ -332,6 +491,15 @@ namespace NativeTranspiler.Analyzer
             }
 
             var paramType = parameter.Type;
+
+            if (NativeTranspiler.IsNativeReference(paramType)
+                || NativeTranspiler.IsNativeHashMap(paramType)
+                || NativeTranspiler.IsNativeHashSet(paramType)
+                || NativeTranspiler.IsNativeQueueFamily(paramType))
+            {
+                _builder.Append($"/*{UnsupportedMarkers.Expr}ContainerArgument*/ /* {paramType.Name} */");
+                return;
+            }
 
             if (NativeTranspiler.IsEntJoyNativeContainerType(paramType))
             {

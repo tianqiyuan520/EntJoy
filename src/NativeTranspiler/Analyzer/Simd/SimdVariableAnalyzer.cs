@@ -44,6 +44,9 @@ namespace NativeTranspiler.Analyzer
 
         /// <summary>对于 float2/int2：分解后的 x/y 子变量</summary>
         public List<SimdVariableInfo>? Components { get; set; }
+
+        /// <summary>源声明绑定的符号；无对应源声明的生成变量为 null。</summary>
+        public ISymbol? Symbol { get; set; }
     }
 
     /// <summary>
@@ -62,15 +65,19 @@ namespace NativeTranspiler.Analyzer
         private readonly INamedTypeSymbol _jobStruct;
         private readonly string _indexParamName;
         private readonly Dictionary<string, SimdVariableInfo> _variables = new();
+        private readonly Dictionary<ISymbol, SimdVariableInfo> _variablesBySymbol =
+            new(SymbolEqualityComparer.Default);
 
         // 已检测到的规约模式：在 if(x < best) { best = x; ... } 中标记 best 为 reduction
-        private readonly HashSet<string> _reductionTargets = new();
+        private readonly HashSet<SimdVariableInfo> _reductionTargets = new();
 
-        // 指针局部变量 / 指针形参 → 元素 C++ 类型（纯语法收集，见 CollectPointerSymbols）
-        private readonly Dictionary<string, string> _localPointerElemCpp = new();
-        private readonly Dictionary<string, string> _paramPointerElemCpp = new();
+        // 指针局部变量 / 指针形参符号 → 元素 C++ 类型（声明符号绑定，见 CollectPointerSymbols）
+        private readonly Dictionary<ISymbol, string> _pointerElemCpp =
+            new(SymbolEqualityComparer.Default);
+        private readonly HashSet<string> _pointerNames = new(System.StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _pointerSourceNames = new(System.StringComparer.Ordinal);
 
-        public SimdVariableAnalyzer(SemanticModel semanticModel, INamedTypeSymbol jobStruct, string indexParamName = "index")
+        public SimdVariableAnalyzer(SemanticModel semanticModel, INamedTypeSymbol jobStruct, string indexParamName)
         {
             _semanticModel = semanticModel;
             _jobStruct = jobStruct;
@@ -84,6 +91,7 @@ namespace NativeTranspiler.Analyzer
         public Dictionary<string, SimdVariableInfo> Analyze(MethodDeclarationSyntax method)
         {
             _variables.Clear();
+            _variablesBySymbol.Clear();
             _reductionTargets.Clear();
             CollectPointerSymbols(method);
 
@@ -108,10 +116,11 @@ namespace NativeTranspiler.Analyzer
                     AddVariable(name, paramCppType, isIndex ? VarKind.Varying : VarKind.Uniform, null);
                 }
 
-                // 1b：Job struct 字段预分类（在 OuterSimdGenerator 或 CppJobGenerator 层级处理）
+                // 1b：Job struct 字段预分类（由 CppJobGenerator 层级处理）
                 //      标量字段 → uniform；容器字段不参与变量分析
                 // 1c：方法体内变量声明
                 CollectDeclarations(method.Body);
+                BindDeclaredSymbols(method);
 
                 // Step 2: 表达式传播
                 // 遍历所有赋值，传播 classification
@@ -131,16 +140,78 @@ namespace NativeTranspiler.Analyzer
             return _variables;
         }
 
+        private void BindDeclaredSymbols(MethodDeclarationSyntax method)
+        {
+            foreach (var parameter in method.ParameterList.Parameters)
+            {
+                var source = SourceSyntax.Original(_semanticModel, parameter) as ParameterSyntax;
+                if (source != null && _semanticModel.GetDeclaredSymbol(source) is IParameterSymbol symbol)
+                {
+                    if (_variables.TryGetValue(parameter.Identifier.Text, out var info))
+                    {
+                        info.Symbol = symbol;
+                        _variablesBySymbol[symbol] = info;
+                    }
+                }
+            }
+            foreach (var variable in method.DescendantNodes().OfType<VariableDeclaratorSyntax>())
+            {
+                var source = SourceSyntax.Original(_semanticModel, variable) as VariableDeclaratorSyntax;
+                if (source != null && _semanticModel.GetDeclaredSymbol(source) is ILocalSymbol symbol)
+                {
+                    if (_variables.TryGetValue(variable.Identifier.Text, out var info))
+                    {
+                        info.Symbol = symbol;
+                        _variablesBySymbol[symbol] = info;
+                    }
+                }
+            }
+        }
+
+        public bool TryGetVariable(IdentifierNameSyntax identifier, out SimdVariableInfo info)
+        {
+            var source = SourceSyntax.Original(_semanticModel, identifier) as IdentifierNameSyntax;
+            if (source != null && _semanticModel.GetSymbolInfo(source).Symbol is ISymbol symbol
+                && _variablesBySymbol.TryGetValue(symbol, out info))
+                return true;
+            return _variables.TryGetValue(identifier.Identifier.Text, out info);
+        }
+
+        public bool TryGetVariable(VariableDeclaratorSyntax variable, out SimdVariableInfo info)
+        {
+            var source = SourceSyntax.Original(_semanticModel, variable) as VariableDeclaratorSyntax;
+            if (source != null && _semanticModel.GetDeclaredSymbol(source) is ILocalSymbol symbol
+                && _variablesBySymbol.TryGetValue(symbol, out info))
+                return true;
+            return _variables.TryGetValue(variable.Identifier.Text, out info);
+        }
+
+        public bool IsIndexIdentifier(IdentifierNameSyntax identifier)
+        {
+            var source = SourceSyntax.Original(_semanticModel, identifier) as IdentifierNameSyntax;
+            return source != null
+                && _semanticModel.GetSymbolInfo(source).Symbol is { } symbol
+                && symbol.Name == _indexParamName;
+        }
+
+        public void RegisterPatternVariable(ILocalSymbol symbol, string cppType)
+        {
+            _variablesBySymbol[symbol] = new SimdVariableInfo
+            {
+                Name = symbol.Name,
+                Kind = VarKind.Varying,
+                CppType = cppType,
+                Symbol = symbol
+            };
+        }
+
+        public void UnregisterPatternVariable(ILocalSymbol symbol)
+            => _variablesBySymbol.Remove(symbol);
+
         /// <summary>
         /// 获取变量分类结果（只读）
         /// </summary>
         public IReadOnlyDictionary<string, SimdVariableInfo> Variables => _variables;
-
-        /// <summary>指针局部变量 → 元素 C++ 类型（供 SIMD 生成器判定"裸指针变量"而非 NativeArray 字段）。</summary>
-        public IReadOnlyDictionary<string, string> LocalPointerElemCpp => _localPointerElemCpp;
-
-        /// <summary>指针形参 → 元素 C++ 类型（静态 helper，如 Expand(int cell, int* mPtr, ...)）。</summary>
-        public IReadOnlyDictionary<string, string> ParamPointerElemCpp => _paramPointerElemCpp;
 
         /// <summary>
         /// 判断一个表达式是否产生 varying 值。
@@ -164,48 +235,93 @@ namespace NativeTranspiler.Analyzer
         }
 
         /// <summary>
-        /// 收集指针符号（局部变量 + 形参）及其元素 C++ 类型。
-        /// 纯语法解析：源生成器上下文里 SemanticModel 对局部符号不可靠（框架既有代码同样只用名字解析）。
-        /// SIMD 侧据此区分"NativeArray 字段"（需 `X_ptr`）与"裸指针变量"（直接用 <c>X</c>），见 A2。
+        /// 收集指针参数/局部声明符号及其元素 C++ 类型。
+        /// SIMD 侧据此区分 NativeArray 字段与裸指针变量。
         /// </summary>
         private void CollectPointerSymbols(MethodDeclarationSyntax method)
         {
-            _localPointerElemCpp.Clear();
-            _paramPointerElemCpp.Clear();
+            _pointerElemCpp.Clear();
+            _pointerNames.Clear();
+            _pointerSourceNames.Clear();
             if (method.Body == null) return;
 
             foreach (var param in method.ParameterList.Parameters)
-                if (PointerElemFromTypeSyntax(param.Type) is { } pt)
-                    _paramPointerElemCpp[param.Identifier.Text] = pt;
+                if (PointerElemFromTypeSyntax(param.Type) is { } pt
+                    && SourceSyntax.Original(_semanticModel, param) is ParameterSyntax sourceParam
+                    && _semanticModel.GetDeclaredSymbol(sourceParam) is IParameterSymbol parameterSymbol)
+                {
+                    _pointerElemCpp[parameterSymbol] = pt;
+                    _pointerNames.Add(parameterSymbol.Name);
+                }
 
             foreach (var localDecl in method.Body.DescendantNodes().OfType<LocalDeclarationStatementSyntax>())
             {
                 if (localDecl.Declaration.Type is not PointerTypeSyntax) continue;
                 if (PointerElemFromTypeSyntax(localDecl.Declaration.Type) is not { } et) continue;
                 foreach (var v in localDecl.Declaration.Variables)
-                    _localPointerElemCpp[v.Identifier.Text] = et;
+                    if (SourceSyntax.Original(_semanticModel, v) is VariableDeclaratorSyntax sourceVariable
+                        && _semanticModel.GetDeclaredSymbol(sourceVariable) is ILocalSymbol localSymbol)
+                    {
+                        _pointerElemCpp[localSymbol] = et;
+                        _pointerNames.Add(localSymbol.Name);
+                        if (sourceVariable.Initializer?.Value is ExpressionSyntax value)
+                        {
+                            if (value is CastExpressionSyntax cast) value = cast.Expression;
+                            while (value is ParenthesizedExpressionSyntax parenthesized) value = parenthesized.Expression;
+                            if (value is InvocationExpressionSyntax invocation
+                                && invocation.Expression is MemberAccessExpressionSyntax member
+                                && member.Name.Identifier.Text == Config.GetUnsafePtr
+                                && member.Expression is IdentifierNameSyntax receiver)
+                            {
+                                var sourceSymbol = _semanticModel.GetSymbolInfo(receiver).Symbol;
+                                var sourceType = sourceSymbol is IFieldSymbol sourceField ? sourceField.Type
+                                    : sourceSymbol is IParameterSymbol sourceParameter ? sourceParameter.Type : null;
+                                if (NativeTranspiler.IsEntJoyContainerNamed(sourceType, Config.NativeArray))
+                                    _pointerSourceNames[localSymbol.Name] = receiver.Identifier.Text;
+                            }
+                        }
+                    }
             }
         }
 
-        /// <summary>指针类型语法 → 元素 C++ 类型；非受支持的内置指针返回 null。</summary>
-        private static string? PointerElemFromTypeSyntax(TypeSyntax? type)
+        public bool IsPointerName(string name) => _pointerNames.Contains(name);
+
+        public bool TryGetPointerSourceName(string name, out string sourceName)
+            => _pointerSourceNames.TryGetValue(name, out sourceName!);
+
+        public bool TryGetPointerElemCpp(IdentifierNameSyntax identifier, out string elemCpp)
         {
-            if (type is not PointerTypeSyntax pt || pt.ElementType is not PredefinedTypeSyntax pre)
+            if (SymbolHelper.GetBoundSymbol(_semanticModel, identifier) is { } symbol
+                && _pointerElemCpp.TryGetValue(symbol, out elemCpp!)) return true;
+            elemCpp = null!;
+            return false;
+        }
+
+        /// <summary>指针类型语法 → 元素 C++ 类型；非受支持的内置指针返回 null。</summary>
+        private string? PointerElemFromTypeSyntax(TypeSyntax? type)
+        {
+            if (type is not PointerTypeSyntax pt)
                 return null;
-            switch (pre.Keyword.Text)
+            if (pt.ElementType is PredefinedTypeSyntax pre)
             {
-                case "int": return "int";
-                case "uint": return "unsigned int";
-                case "byte": return "unsigned char";
-                case "sbyte": return "signed char";
-                case "short": return "short";
-                case "ushort": return "unsigned short";
-                case "long": return "long long";
-                case "ulong": return "unsigned long long";
-                case "float": return "float";
-                case "double": return "double";
-                default: return null;
+                switch (pre.Keyword.Text)
+                {
+                    case "int": return "int";
+                    case "uint": return "unsigned int";
+                    case "byte": return "unsigned char";
+                    case "sbyte": return "signed char";
+                    case "short": return "short";
+                    case "ushort": return "unsigned short";
+                    case "long": return "long long";
+                    case "ulong": return "unsigned long long";
+                    case "float": return "float";
+                    case "double": return "double";
+                }
             }
+            var elementType = _semanticModel.GetTypeInfo(pt.ElementType).Type;
+            return elementType == null || elementType.TypeKind == TypeKind.Error
+                ? null
+                : NativeTranspiler.MapCSharpTypeToCpp(elementType);
         }
 
         /// <summary>
@@ -246,7 +362,10 @@ namespace NativeTranspiler.Analyzer
                     if (SymbolHelper.GetBoundType(_semanticModel, localDecl.Declaration.Type) is ITypeSymbol boundType)
                     {
                         cppType = NativeTranspiler.MapCSharpTypeToCpp(boundType);
-                        if (boundType.SpecialType is SpecialType.System_UInt32 or SpecialType.System_Int16
+                        var normalizedType = boundType.TypeKind == TypeKind.Enum
+                            && boundType is INamedTypeSymbol enumType
+                                ? enumType.EnumUnderlyingType ?? boundType : boundType;
+                        if (normalizedType.SpecialType is SpecialType.System_UInt32 or SpecialType.System_Int16
                             or SpecialType.System_UInt16 or SpecialType.System_SByte or SpecialType.System_Byte or SpecialType.System_Char)
                             cppType = "int";
                         typeText = boundType.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat);
@@ -286,9 +405,8 @@ namespace NativeTranspiler.Analyzer
                 }
                 else if (child is VariableDeclaratorSyntax varDecl && varDecl.Initializer != null)
                 {
-                    string name = varDecl.Identifier.Text;
-                    if (_variables.ContainsKey(name))
-                        ProcessLocalInitializer(name, varDecl.Initializer.Value);
+                    if (TryGetVariable(varDecl, out var declaredInfo))
+                        ProcessLocalInitializer(declaredInfo, varDecl.Initializer.Value);
                 }
             }
         }
@@ -314,6 +432,43 @@ namespace NativeTranspiler.Analyzer
                     if (PromoteWritesInVaryingCtx(ifStmt.Statement)) changed = true;
                     if (ifStmt.Else != null && PromoteWritesInVaryingCtx(ifStmt.Else.Statement)) changed = true;
                 }
+                foreach (var forStmt in node.DescendantNodes().OfType<ForStatementSyntax>())
+                {
+                    if (forStmt.Declaration?.Variables.Count is not > 0
+                        || forStmt.Condition is not BinaryExpressionSyntax condition)
+                        continue;
+                    string counterName = forStmt.Declaration.Variables[0].Identifier.ValueText;
+                    ExpressionSyntax bound = condition.Left is IdentifierNameSyntax left
+                        && left.Identifier.ValueText == counterName ? condition.Right : condition.Left;
+                    if (ClassifyExpressionInternal(bound) >= VarKind.Varying
+                        && PromoteWritesInVaryingCtx(forStmt.Statement))
+                        changed = true;
+                }
+                foreach (var whileStmt in node.DescendantNodes().OfType<WhileStatementSyntax>())
+                {
+                    if (whileStmt.Condition is BinaryExpressionSyntax condition
+                        && !condition.IsKind(SyntaxKind.LogicalAndExpression)
+                        && !condition.IsKind(SyntaxKind.LogicalOrExpression)
+                        && ClassifyExpressionInternal(condition) >= VarKind.Varying
+                        && PromoteWritesInVaryingCtx(whileStmt.Statement))
+                        changed = true;
+                }
+                foreach (var doStmt in node.DescendantNodes().OfType<DoStatementSyntax>())
+                {
+                    if (doStmt.Condition is BinaryExpressionSyntax condition
+                        && !condition.IsKind(SyntaxKind.LogicalAndExpression)
+                        && !condition.IsKind(SyntaxKind.LogicalOrExpression)
+                        && ClassifyExpressionInternal(condition) >= VarKind.Varying
+                        && PromoteWritesInVaryingCtx(doStmt.Statement))
+                        changed = true;
+                }
+                foreach (var switchStmt in node.DescendantNodes().OfType<SwitchStatementSyntax>())
+                {
+                    if (ClassifyExpressionInternal(switchStmt.Expression) < VarKind.Varying)
+                        continue;
+                    foreach (var section in switchStmt.Sections)
+                        if (PromoteWritesInVaryingCtx(section)) changed = true;
+                }
                 // 不提升 while 循环体里的无条件赋值（如 C11 的 `frames++`）：这类计数器
                 //   对所有 lane 同步 +1（事实 uniform），配合 while 条件标量化（uniform 子条件
                 //   嵌套 if 里的赋值已由上面的 if 分支处理（C12 的 j/found 正确提升）。
@@ -321,7 +476,7 @@ namespace NativeTranspiler.Analyzer
         }
 
         /// <summary>把语句树里被赋值的变量提升为 varying（在 varying 控制流上下文中）。</summary>
-        private bool PromoteWritesInVaryingCtx(StatementSyntax stmt)
+        private bool PromoteWritesInVaryingCtx(SyntaxNode stmt)
         {
             bool changed = false;
             var nodes = stmt.DescendantNodesAndSelf().ToArray();
@@ -334,8 +489,8 @@ namespace NativeTranspiler.Analyzer
                     .Select(p => p.Operand));
             foreach (var target in targets)
             {
-                string? lhs = GetLHSVariableName(target);
-                if (lhs == null || !_variables.TryGetValue(lhs, out var info)) continue;
+                if (target is not IdentifierNameSyntax targetId
+                    || !TryGetVariable(targetId, out var info)) continue;
                 if (info.Kind < VarKind.Varying)
                 {
                     info.Kind = VarKind.Varying;
@@ -345,10 +500,8 @@ namespace NativeTranspiler.Analyzer
             return changed;
         }
 
-        private void ProcessLocalInitializer(string varName, ExpressionSyntax initValue)
+        private void ProcessLocalInitializer(SimdVariableInfo lhsInfo, ExpressionSyntax initValue)
         {
-            if (!_variables.TryGetValue(varName, out var lhsInfo))
-                return;
             VarKind rhsKind = ClassifyExpressionInternal(initValue);
             if (rhsKind > lhsInfo.Kind)
                 lhsInfo.Kind = rhsKind;
@@ -356,8 +509,8 @@ namespace NativeTranspiler.Analyzer
 
         private void ProcessAssignment(AssignmentExpressionSyntax assignment)
         {
-            string? lhsName = GetLHSVariableName(assignment.Left);
-            if (lhsName == null || !_variables.TryGetValue(lhsName, out var lhsInfo))
+            if (assignment.Left is not IdentifierNameSyntax lhsIdentifier
+                || !TryGetVariable(lhsIdentifier, out var lhsInfo))
                 return;
 
             VarKind rhsKind = ClassifyExpressionInternal(assignment.Right);
@@ -393,9 +546,6 @@ namespace NativeTranspiler.Analyzer
                     && (condition.IsKind(SyntaxKind.LessThanExpression)
                         || condition.IsKind(SyntaxKind.GreaterThanExpression)))
                 {
-                    string? leftName = GetExprVariableName(condition.Left);
-                    string? rightName = GetExprVariableName(condition.Right);
-
                     // 检查 true 分支：格式 "best = val" 或 "best = val; idx = i;"
                     var trueBlock = ifStmt.Statement is BlockSyntax blk
                         ? blk.Statements.ToList()
@@ -408,22 +558,22 @@ namespace NativeTranspiler.Analyzer
                         if (stmt is ExpressionStatementSyntax es
                             && es.Expression is AssignmentExpressionSyntax assign)
                         {
-                            string? assignTarget = GetExprVariableName(assign.Left);
-                            string? assignValue = GetExprVariableName(assign.Right);
-
-                            if (assignTarget != null && assignValue != null)
+                            if (assign.Left is IdentifierNameSyntax targetId
+                                && TryGetVariable(targetId, out var targetInfo))
                             {
                                 // 模式: if(left &lt; right) { right = left; ... }
-                                if (assignTarget == rightName && assignValue == leftName
+                                if (SameVariable(assign.Left, condition.Right)
+                                    && SameVariable(assign.Right, condition.Left)
                                     && condition.IsKind(SyntaxKind.LessThanExpression))
                                 {
-                                    _reductionTargets.Add(assignTarget);
+                                    _reductionTargets.Add(targetInfo);
                                 }
                                 // 模式: if(left &gt; right) { left = right; ... }
-                                else if (assignTarget == leftName && assignValue == rightName
+                                else if (SameVariable(assign.Left, condition.Left)
+                                    && SameVariable(assign.Right, condition.Right)
                                     && condition.IsKind(SyntaxKind.GreaterThanExpression))
                                 {
-                                    _reductionTargets.Add(assignTarget);
+                                    _reductionTargets.Add(targetInfo);
                                 }
                             }
                         }
@@ -434,13 +584,9 @@ namespace NativeTranspiler.Analyzer
 
         private void ApplyReductionMarkers()
         {
-            foreach (string target in _reductionTargets)
-            {
-                if (_variables.TryGetValue(target, out var info) && info.Kind == VarKind.Varying)
-                {
-                    info.Kind = VarKind.Reduction;
-                }
-            }
+            foreach (var target in _reductionTargets)
+                if (target.Kind == VarKind.Varying)
+                    target.Kind = VarKind.Reduction;
         }
 
         // 表达式分类
@@ -485,6 +631,9 @@ namespace NativeTranspiler.Analyzer
                     var whenFalse = ClassifyExpressionInternal(ternary.WhenFalse);
                     return Max(cond, Max(whenTrue, whenFalse));
 
+                case SwitchExpressionSyntax:
+                    return VarKind.Varying;
+
                 case AssignmentExpressionSyntax assign:
                     // 处理链式赋值 a = b = c
                     return ClassifyExpressionInternal(assign.Right);
@@ -510,10 +659,9 @@ namespace NativeTranspiler.Analyzer
         
         private VarKind ClassifyIdentifier(IdentifierNameSyntax identifier)
         {
-            string name = identifier.Identifier.Text;
             if (SymbolHelper.GetBoundSymbol(_semanticModel, identifier) is IFieldSymbol)
                 return VarKind.Uniform;
-            if (_variables.TryGetValue(name, out var info)) return info.Kind;
+            if (TryGetVariable(identifier, out var info)) return info.Kind;
             return VarKind.Uniform;
         }
 
@@ -538,7 +686,7 @@ private VarKind ClassifyMemberAccess(MemberAccessExpressionSyntax memberAccess)
             if ((memberName == "x" || memberName == "y") && exprKind >= VarKind.Varying)
                 return VarKind.Varying;
 
-            // 成员方法调用（如 .Length, .x()）— 表达式本身是 uniform 或看上下文
+            // 成员方法调用（如 .Length）— 表达式本身是 uniform 或看上下文
             return exprKind;
         }
 
@@ -552,9 +700,7 @@ private VarKind ClassifyMemberAccess(MemberAccessExpressionSyntax memberAccess)
             if (memberAccess.Expression is not ElementAccessExpressionSyntax ea) return false;
             if (ea.Expression is not IdentifierNameSyntax baseId) return false;
             string elem = null;
-            if (_localPointerElemCpp.TryGetValue(baseId.Identifier.Text, out var lpe)) elem = lpe;
-            else if (_paramPointerElemCpp.TryGetValue(baseId.Identifier.Text, out var ppe)) elem = ppe;
-            if (elem == null) return false;
+            if (!TryGetPointerElemCpp(baseId, out elem)) return false;
             return elem != "float" && elem != "int" && elem != "unsigned char" && elem != "signed char"
                 && elem != "unsigned int" && elem != "short" && elem != "unsigned short" && elem != "bool";
         }
@@ -588,8 +734,8 @@ private VarKind ClassifyMemberAccess(MemberAccessExpressionSyntax memberAccess)
         private VarKind ClassifyInvocation(InvocationExpressionSyntax invocation)
         {
             var symbol = SymbolHelper.GetBoundSymbol(_semanticModel, invocation) as IMethodSymbol;
-            if (symbol == null || (symbol.ContainingType.ToDisplayString() != "EntJoy.Mathematics.math"
-                && !SystemMathCall.IsMapped(symbol)))
+            if (symbol == null || (!SimdMathCapabilities.IsEntJoyMath(symbol)
+                && !SimdMathCapabilities.IsMapped(symbol)))
                 return VarKind.Uniform;
 
             VarKind kind = VarKind.Uniform;
@@ -598,14 +744,14 @@ private VarKind ClassifyMemberAccess(MemberAccessExpressionSyntax memberAccess)
             return kind;
         }
 
-        private static string? GetLHSVariableName(ExpressionSyntax expr)
+        private bool SameVariable(ExpressionSyntax left, ExpressionSyntax right)
         {
-            return expr is IdentifierNameSyntax id ? id.Identifier.Text : null;
-        }
-
-        private static string? GetExprVariableName(ExpressionSyntax expr)
-        {
-            return expr is IdentifierNameSyntax id ? id.Identifier.Text : null;
+            if (left is not IdentifierNameSyntax leftId || right is not IdentifierNameSyntax rightId)
+                return false;
+            if (TryGetVariable(leftId, out var leftInfo) && TryGetVariable(rightId, out var rightInfo)
+                && ReferenceEquals(leftInfo, rightInfo))
+                return true;
+            return false;
         }
 
         private static VarKind Max(VarKind a, VarKind b)

@@ -45,6 +45,9 @@ namespace EntJoy.ECS
 
         public void PrintSchedule() => _graph.PrintSchedule();
 
+        internal System.Collections.Generic.List<System.Collections.Generic.List<SystemSlot>> InspectorLayers()
+            => _graph.GetLayers();
+
         public void Update()
         {
             TempAllocator.EnterFrame();

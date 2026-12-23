@@ -18,9 +18,11 @@ NativeTranspiler 回归另实际编译、运行 Debug/Release 的 Relationship C
 
 `tools/perf-guard/perf-guard.ps1` 是性能回归门控：固定 5 项负载（`ijob_ns_per_job`、`batch_single_ns_per_job`、`chunk_job_cpp_1024_us`、`query_foreach_100k_us`、`chunk_job_cpp_100k_us`），2 worker + 关分层编译，best-of-3 取最小，对 `baseline.json` 的比值超过 **1.5×** 退出码 1。它不在 CI 里，需手工跑（`powershell -NoProfile -File tools\perf-guard\perf-guard.ps1`）。
 
-`baseline.json` 记录在提交 `e33a4f05` 的树上，`note` 字段写明录制机器、时间、CPU 负载与 worker 数。其中 `ijob_ns_per_job`、`batch_single_ns_per_job` 两臂由 `tools/JobSubmitBench` 产出，该工具未纳入版本控制，因此这两臂的数字无法从历史复现，只有同一台机器、同一份本地工具下的前后对比才成立；另外三臂由已跟踪的 `tools/EcsComparison` 产出。改门控或改基线都按"带时间戳的主张"处理，不当作不变量。
+`baseline.json` 记录在提交 `e33a4f05` 的树上，`note` 字段写明录制机器、时间、CPU 负载与 worker 数。其中 `ijob_ns_per_job`、`batch_single_ns_per_job` 两臂由 `tools/JobSubmitBench` 产出，该工具现已随仓库跟踪；旧基线录制时其本地版本未入库，因此这两臂的数字仍只有同一台机器、同一份工具下的前后对比才成立；另外三臂由已跟踪的 `tools/EcsComparison` 产出。改门控或改基线都按"带时间戳的主张"处理，不当作不变量。
 
 最近一次读数与基线对照见 [性能基线（2026-12-01）](Performance-Baseline-20261201.md) 的 K 节：门控 PASS，三项 ECS 检查为基线的 1.29–1.47×。
+
+2026-12-20 在 AMD Ryzen 7 8845H 上于 pair 公有字段迁移后重跑完整门禁（`powershell -NoProfile -ExecutionPolicy Bypass -File tools\perf-guard\perf-guard.ps1`，3 reps best-of-each、`ENTJOY_JOB_WORKERS=2`、`DOTNET_TieredCompilation=0`、CPU 负载 26%）：9 个臂全部 `ok`，`PASS`，未重录基线。最大基线比为 `batch_single_ns_per_job` 的 1.497×（best 169.2 ns / 基线 113 ns），`ijob_ns_per_job` 为 1.218×，`chunk_job_cpp_1024_us` 为 1.041×，其余六个臂为 0.846–1.200×。完整输出保存在本次运行的 `%TEMP%\entjoy_perf_guard_full3.log`。跑门禁前须重建 `EcsComparison` 与 `JobSubmitBench` 的 Release 输出，并将同一 Release 构建的 `NativeDll.dll` 放入 `JobSubmitBench` 输出目录。
 
 ## 约定
 
@@ -191,6 +193,8 @@ batch 在核内顺序执行、空闲核按"偷一半"再平衡（[Unity 手册](
 > · `ENTJOY_LIST_RESTRICT` → 固定为**开**（仅当该 job 只有一个 NativeList 且其长度决定行程数；
 >   两个可能别名 ⇒ 加 restrict 就是说谎/UB）。
 > 三者都是已验收的默认档行为，删的只是"选另一支"的历史臂；详见 doc13 §5.4/§5.4b。
+
+`AutoSIMD.Enabled` 的 C++ 作业与静态数组循环统一进入 AutoSIMD 自动 lowering：入口按作业形态选择可用策略，统一的 provenance 为 `// AutoSIMD: vectorized`，拒绝时写 `// AutoSIMD: scalar fallback: <原因>`。`IJobParallelFor` / `IJobFor` 批函数、`IJob`、普通 `IJobChunk` 与静态数组循环都由同一 AutoSIMD 请求覆盖；不能安全向量化的形态发射标量 C++。`IJobEntity` 或显式 `ChunkEnabledMask` 组合报告 NT031 并使用标量意图。当前没有实验性环境开关或版本选择。完整状态与边界见 [AutoSIMD 实现交接](AutoSIMD-Implementation-Handoff.md) 和 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)。
 
 ⚠ **已删除、不要再引用**：`ENTJOY_PACK_SCALARS`（默认关且开启即构建失败，整条通路已删）、
 `ENTJOY_SCHED_PRIO`、`ENTJOY_COMPLETE_SPIN`(+`_ADAPT`/`_BIGNS`)、`ENTJOY_SPIN_HOT_US`、

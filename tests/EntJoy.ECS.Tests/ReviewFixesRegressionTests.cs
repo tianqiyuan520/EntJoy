@@ -483,7 +483,7 @@ namespace EntJoy.ECS.Tests
                 foreach (var entity in entities)
                     em.DestroyEntity(entity);
 
-                Assert.Equal(0, query.Chunks.Count);
+                Assert.Empty(query.Chunks);
                 Assert.Equal(2, view.Count);
             }
             finally

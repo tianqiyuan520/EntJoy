@@ -5,21 +5,22 @@ namespace NativeTranspiler.Analyzer
     /// <summary>
     /// IJobEntity（原生）Execute 体内的翻译器。
     ///
-    /// 与 IJob/IJobParallelFor 一样，把 job 字段里的容器映射到生成函数的形参：
-    /// `Out[i]` → `Out_ptr[i]`，`Out.Length` → `Out_length`，`Out.GetUnsafePtr()` → `Out_ptr`，
-    /// 指针字段 → `name_ptr`。
+    /// 与 IJob/IJobParallelFor 一样，把 job 字段里的容器映射到 NativeArrayView：
+    /// `Out[i]` → `__ej_view_Out.Data[i]`，`Out.Length` → `__ej_view_Out.Length`，
+    /// `Out.GetUnsafePtr()` → `__ej_view_Out.Data`；裸指针字段保留 `name_ptr`。
     ///
-    /// 与 <see cref="CppPointerStatementTranslator"/> 的唯一差别：不启用 wrap-safe int 算术
-    /// （IJobEntity 既有生成代码是裸算术，保持原形态以免无谓回归；IJobChunk 路径本来就带 wrap-safe）。
+    /// 沿用 <see cref="CppPointerStatementTranslator"/> 的指针与算术翻译，只增加实体路径入口。
     /// </summary>
     public sealed class CppEntityStatementTranslator : CppPointerStatementTranslator
     {
+        protected override bool ContextScalarFieldsByReference => true;
+
+        protected override bool SupportsNativeArrayForEach => false;
+
         public CppEntityStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
             bool useFastMath = false)
             : base(semanticModel, jobStruct, useFastMath)
         {
         }
-
-        protected override bool EnableWrapSafeIntArithmetic => false;
     }
 }

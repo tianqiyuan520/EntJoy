@@ -6,6 +6,8 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+		<EntJoySampleEntry Condition="'$(EntJoySampleEntry)' == ''">EntJoySample.MultiComponentBatch.MultiComponentBatchSample</EntJoySampleEntry>
+		<StartupObject>$(EntJoySampleEntry)</StartupObject>
 		<OutputPath>..\..\bin</OutputPath>
 		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
 

@@ -10,24 +10,64 @@ using NativeTranspiler.Analyzer.Common;
 namespace NativeTranspiler.Analyzer
 {
     /// <summary>
-    /// 指针语义层：把 C# 的数组/字段访问翻成 `_ptr` / `_length` 形态。
+    /// 指针语义层：job 数组字段通过 NativeArrayView 的 `.Data` / `.Length` 访问；
+    /// 裸指针字段保留 `_ptr` 绑定，静态方法的数组参数保留 `_ptr` / `_length` 形参。
     /// </summary>
     /// <remarks>
     /// ISPC 后端**继承**本类（`IspcStatementTranslator : CppPointerStatementTranslator`），
     /// 复用的是 11 个覆写方法背后的指针语义，不是偶然耦合：ISPC 语法本就属 C 家族。
     /// 因此这里改行为会同时影响 C++ 与 ISPC 两个后端 —— 改动必须两个后端的产物一起看。
     /// </remarks>
-    public class CppPointerStatementTranslator : StatementTranslator
+    public partial class CppPointerStatementTranslator : StatementTranslator
     {
-        protected readonly HashSet<string> _valueParameterNames;
-        protected readonly HashSet<string> _pointerParameterNames;
-        protected readonly HashSet<string> _nativeArrayListNames;
-        protected readonly HashSet<string> _nativeListNames;
+        protected readonly HashSet<ISymbol> _valueParameterSymbols = new(SymbolEqualityComparer.Default);
+        protected readonly HashSet<ISymbol> _pointerParameterSymbols = new(SymbolEqualityComparer.Default);
+        protected readonly HashSet<ISymbol> _nativeArrayListSymbols = new(SymbolEqualityComparer.Default);
+        protected readonly HashSet<ISymbol> _nativeListSymbols = new(SymbolEqualityComparer.Default);
         private readonly HashSet<ISymbol> _boundSymbols = new(SymbolEqualityComparer.Default);
+        private readonly Dictionary<SwitchStatementSyntax, string> _patternSwitchExitLabels = new();
+        private int _patternSwitchExitCounter;
+        private readonly bool _enableLoopReduction;
+        private readonly bool _contextScalarFieldsByReference;
         protected virtual bool EmitLoopUnrollHints => true;
+        protected virtual bool SupportsNativeArrayForEach => true;
+        protected virtual bool ContextScalarFieldsByReference => _contextScalarFieldsByReference;
+        internal string NativeArrayData(string name)
+            => ContextScalarFieldsByReference ? NativeArrayViewAccess.Data(name) : name + "_ptr";
+        internal string NativeArrayLength(string name)
+            => ContextScalarFieldsByReference ? NativeArrayViewAccess.Length(name) : name + "_length";
+
+        protected override void TranslateArgumentForCppCall(ExpressionSyntax argument, IParameterSymbol parameter)
+        {
+            if (parameter != null
+                && NativeTranspiler.IsEntJoyContainerNamed(parameter.Type, Config.NativeArray))
+            {
+                TranslateExpression(argument);
+                if (ContextScalarFieldsByReference)
+                {
+                    _builder.Append(".Data, ");
+                    TranslateExpression(argument);
+                    _builder.Append(".Length");
+                }
+                else
+                {
+                    _builder.Append("_ptr, ");
+                    TranslateExpression(argument);
+                    _builder.Append("_length");
+                }
+                return;
+            }
+            base.TranslateArgumentForCppCall(argument, parameter);
+        }
 
         protected override void TranslateForStatement(ForStatementSyntax forStmt)
         {
+            if (_enableLoopReduction && !_useFastMath
+                && SimdLoopReduction.TryCreate(forStmt, _semanticModel, IsReductionArray, out var reduction))
+            {
+                SimdLoopReduction.Emit(_builder, reduction, this);
+                return;
+            }
             if (EmitLoopUnrollHints && IsSmallFixedLoop(forStmt))
             {
                 _builder.AppendLine("#if defined(__clang__)");
@@ -36,6 +76,10 @@ namespace NativeTranspiler.Analyzer
             }
             base.TranslateForStatement(forStmt);
         }
+
+        protected virtual bool IsReductionArray(IdentifierNameSyntax identifier, ISymbol symbol)
+            => symbol is IFieldSymbol or IParameterSymbol
+                && _nativeArrayListSymbols.Contains(symbol);
 
         // 只展开短的最内层固定循环，限制复制量，避免放大外层热循环的寄存器压力。
         private bool IsSmallFixedLoop(ForStatementSyntax loop)
@@ -52,10 +96,8 @@ namespace NativeTranspiler.Analyzer
             : base(semanticModel, useFastMath, AttributeHelper.GetExplicitMathPrecision(method,
                 AttributeHelper.GetAttributeSymbol(semanticModel.Compilation)))
         {
-            _valueParameterNames = new HashSet<string>();
-            _pointerParameterNames = new HashSet<string>();
-            _nativeArrayListNames = new HashSet<string>();
-            _nativeListNames = new HashSet<string>();
+            _enableLoopReduction = false;
+            _contextScalarFieldsByReference = false;
             _boundSymbols.UnionWith(method.Parameters);
 
             foreach (var p in method.Parameters)
@@ -63,25 +105,27 @@ namespace NativeTranspiler.Analyzer
                 if (NativeTranspiler.IsEntJoyNativeContainerType(p.Type))
                 {
                     if (NativeTranspiler.IsEntJoyContainerNamed(p.Type, Config.NativeList))
-                        _nativeListNames.Add(p.Name);
+                        _nativeListSymbols.Add(p);
                     else
-                        _nativeArrayListNames.Add(p.Name);
+                        _nativeArrayListSymbols.Add(p);
                 }
                 else if (p.Type is IPointerTypeSymbol)
-                    _pointerParameterNames.Add(p.Name);
+                    _pointerParameterSymbols.Add(p);
                 else
-                    _valueParameterNames.Add(p.Name);
+                    _valueParameterSymbols.Add(p);
             }
         }
 
-        public CppPointerStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct, bool useFastMath = false)
+        public CppPointerStatementTranslator(SemanticModel semanticModel, INamedTypeSymbol jobStruct,
+            bool useFastMath = false, bool contextScalarFieldsByReference = false)
             : base(semanticModel, useFastMath, AttributeHelper.GetExplicitMathPrecision(jobStruct,
                 AttributeHelper.GetAttributeSymbol(semanticModel.Compilation)))
         {
-            _valueParameterNames = new HashSet<string>();
-            _pointerParameterNames = new HashSet<string>();
-            _nativeArrayListNames = new HashSet<string>();
-            _nativeListNames = new HashSet<string>();
+            _contextScalarFieldsByReference = contextScalarFieldsByReference;
+            _enableLoopReduction = AttributeHelper.GetEffectiveAutoSimd(
+                jobStruct,
+                AttributeHelper.GetAttributeSymbol(semanticModel.Compilation),
+                semanticModel.Compilation) == NativeTranspiler.AutoSIMD.Enabled;
 
             var fields = jobStruct.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic);
             _boundSymbols.UnionWith(fields);
@@ -90,14 +134,14 @@ namespace NativeTranspiler.Analyzer
                 if (NativeTranspiler.IsEntJoyNativeContainerType(f.Type))
                 {
                     if (NativeTranspiler.IsEntJoyContainerNamed(f.Type, Config.NativeList))
-                        _nativeListNames.Add(f.Name);
+                        _nativeListSymbols.Add(f);
                     else
-                        _nativeArrayListNames.Add(f.Name);
+                        _nativeArrayListSymbols.Add(f);
                 }
                 else if (f.Type is IPointerTypeSymbol)
-                    _pointerParameterNames.Add(f.Name);
+                    _pointerParameterSymbols.Add(f);
                 else
-                    _valueParameterNames.Add(f.Name);
+                    _valueParameterSymbols.Add(f);
             }
         }
 
@@ -109,18 +153,24 @@ namespace NativeTranspiler.Analyzer
         {
             string name = identifier.Identifier.Text;
             if (TryInlineConstant(identifier)) return;
+            var symbol = SymbolHelper.GetBoundSymbol(_semanticModel, identifier);
 
-            if (_nativeArrayListNames.Contains(name) || _nativeListNames.Contains(name))
+            if (symbol != null && _nativeArrayListSymbols.Contains(symbol))
+            {
+                _builder.Append(ContextScalarFieldsByReference ? NativeArrayViewAccess.View(name) : name);
+                return;
+            }
+            if (symbol != null && _nativeListSymbols.Contains(symbol))
             {
                 _builder.Append(name);
                 return;
             }
-            if (_valueParameterNames.Contains(name))
+            if (symbol != null && _valueParameterSymbols.Contains(symbol))
             {
                 _builder.Append(name);
                 return;
             }
-            if (_pointerParameterNames.Contains(name) && IsBoundSymbol(identifier))
+            if (symbol != null && _pointerParameterSymbols.Contains(symbol) && IsBoundSymbol(identifier))
             {
                 _builder.Append(name + "_ptr");
                 return;
@@ -128,101 +178,71 @@ namespace NativeTranspiler.Analyzer
             base.TranslateIdentifier(identifier);
         }
 
-        /// <summary>右值译文是否引用了目标这个存储（按目标最内层标识符名判断）。</summary>
-        private static bool MentionsSameStorage(ExpressionSyntax target, string rhsText)
-        {
-            var root = target.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().FirstOrDefault();
-            return root != null && rhsText.IndexOf(root.Identifier.Text, StringComparison.Ordinal) >= 0;
-        }
-
-        /// <summary>
-        /// 左值是否可安全重复发出：译文里出现两次，任何带副作用的子表达式（调用、赋值、自增自减、new、await）
-        /// 都会因此求值两遍。
-        /// </summary>
-        private static bool IsReEvaluationSafe(ExpressionSyntax target)
-            => !target.DescendantNodesAndSelf().Any(n => n
-                is InvocationExpressionSyntax
-                or AssignmentExpressionSyntax
-                or ObjectCreationExpressionSyntax
-                or AwaitExpressionSyntax
-                or PrefixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.PreIncrementExpression or (int)SyntaxKind.PreDecrementExpression }
-                or PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.PostIncrementExpression or (int)SyntaxKind.PostDecrementExpression });
-
-        /// <summary>
-        /// 值被丢弃时不需要 lambda 携带旧值：可安全重复求值的左值上，自增/自减/复合赋值直接发赋值形态，
-        /// 省掉 `([&]() { … return …; }())` 这一整套包装。
-        /// </summary>
-        protected override void TranslateDiscardedValue(ExpressionSyntax expr)
-        {
-            if (EnableWrapSafeIntArithmetic && TryEmitDiscardedStep(expr)) return;
-            base.TranslateDiscardedValue(expr);
-        }
-
-        private bool TryEmitDiscardedStep(ExpressionSyntax expr)
-        {
-            ExpressionSyntax? target = null;
-            string? op = null;
-            string? rhs = null;
-            bool adding = false;
-            if (expr is PostfixUnaryExpressionSyntax post
-                && (post.IsKind(SyntaxKind.PostIncrementExpression) || post.IsKind(SyntaxKind.PostDecrementExpression)))
-            {
-                target = post.Operand;
-                adding = post.IsKind(SyntaxKind.PostIncrementExpression);
-            }
-            else if (expr is PrefixUnaryExpressionSyntax pre
-                && (pre.IsKind(SyntaxKind.PreIncrementExpression) || pre.IsKind(SyntaxKind.PreDecrementExpression)))
-            {
-                target = pre.Operand;
-                adding = pre.IsKind(SyntaxKind.PreIncrementExpression);
-            }
-            else if (expr is AssignmentExpressionSyntax asg && asg.OperatorToken.Text is "+=" or "-=" or "*=")
-            {
-                // 短形态把"读目标"和"算右值"塞进同一个表达式，二者无先后保证；
-                // 右值可能有写入（调用/赋值/自增减）或引用目标本身时，退回 lambda（先读旧值再算右值）。
-                if (!IsReEvaluationSafe(asg.Right)) return false;
-                target = asg.Left;
-                op = asg.OperatorToken.Text.Substring(0, 1);
-                rhs = CaptureExpression(asg.Right);
-                if (MentionsSameStorage(target, rhs)) return false;
-            }
-
-            if (target == null || !IsReEvaluationSafe(target)) return false;
-            if (!CppIntegerSemantics.TryGetSignedStorage(GetExpressionSpecialType(target), out var signed, out var unsigned)) return false;
-
-            string left = CppIntegerSemantics.CastOperand(CaptureExpression(target));
-            _builder.Append(left).Append(" = (").Append(signed).Append(")((").Append(unsigned).Append(')').Append(left);
-            if (rhs != null)
-                _builder.Append(' ').Append(op).Append(" (").Append(unsigned).Append(')').Append(CppIntegerSemantics.CastOperand(rhs));
-            else
-                _builder.Append(' ').Append(adding ? '+' : '-').Append(" 1u");
-            _builder.Append(')');
-            return true;
-        }
-
         protected override void TranslateAssignment(AssignmentExpressionSyntax assignment)
         {
             string op = assignment.OperatorToken.Text;
-            if (EnableWrapSafeIntArithmetic && op is "+=" or "-=" or "*="
-                && CppIntegerSemantics.TryGetSignedStorage(GetExpressionSpecialType(assignment.Left), out var signed, out var unsigned))
+            if (op == "=" && assignment.Right.IsKind(SyntaxKind.DefaultLiteralExpression)
+                && SimpleMemberName(assignment.Left) is { } defaultedField
+                && IsNativeArrayMember(assignment.Left) && ContextScalarFieldsByReference)
+            {
+                _builder.Append(NativeArrayViewAccess.View(defaultedField)).Append(" = {};");
+                return;
+            }
+            if ((HasSideEffects(assignment.Left, _semanticModel) || HasSideEffects(assignment.Right, _semanticModel))
+                && op != "??=")
             {
                 string target = CaptureExpression(assignment.Left);
                 string rhs = CaptureExpression(assignment.Right);
-                _builder.Append("([&]() { auto&& __ej_target = ").Append(CppIntegerSemantics.CastOperand(target))
-                    .Append("; ").Append(signed).Append(" __ej_old = __ej_target; auto __ej_rhs = ")
-                    .Append(CppIntegerSemantics.CastOperand(rhs))
-                    .Append("; return __ej_target = (").Append(signed).Append(")((").Append(unsigned)
-                    .Append(")__ej_old ").Append(op[0]).Append(" (").Append(unsigned).Append(")__ej_rhs); }())");
+                _builder.Append("([&]() { auto&& __ej_target = ").Append(target)
+                    .Append("; ");
+                if (op == "=")
+                {
+                    _builder.Append("auto __ej_rhs = ").Append(rhs)
+                        .Append("; return __ej_target = __ej_rhs; }())");
+                }
+                else if (op == ">>>=")
+                {
+                    _builder.Append("auto __ej_rhs = ").Append(rhs)
+                        .Append("; return entjoy_unsigned_right_shift_assign(__ej_target, __ej_rhs); }())");
+                }
+                else if (op == "%=")
+                {
+                    _builder.Append("auto __ej_rhs = ").Append(rhs)
+                        .Append("; return entjoy_mod_assign(__ej_target, __ej_rhs); }())");
+                }
+                else
+                {
+                    _builder.Append("auto __ej_old = __ej_target; auto __ej_rhs = ").Append(rhs)
+                        .Append("; return __ej_target = (__ej_old ").Append(op.Substring(0, op.Length - 1))
+                        .Append(" __ej_rhs); }())");
+                }
+                return;
+            }
+            if (op == ">>>=")
+            {
+                string left = CaptureExpression(assignment.Left);
+                string right = CaptureExpression(assignment.Right);
+                _builder.Append("entjoy_unsigned_right_shift_assign(").Append(left).Append(", ").Append(right).Append(")");
+                return;
+            }
+            if (op == "%=")
+            {
+                string left = CaptureExpression(assignment.Left);
+                string right = CaptureExpression(assignment.Right);
+                _builder.Append("entjoy_mod_assign(").Append(left).Append(", ").Append(right).Append(")");
                 return;
             }
             if (assignment.Left is IdentifierNameSyntax id)
             {
                 string name = id.Identifier.Text;
-                if (_nativeArrayListNames.Contains(name) || _nativeListNames.Contains(name))
+                var symbol = SymbolHelper.GetBoundSymbol(_semanticModel, id);
+                if (symbol != null && _nativeArrayListSymbols.Contains(symbol))
+                    _builder.Append(ContextScalarFieldsByReference ? NativeArrayViewAccess.View(name) : name);
+                else if (symbol != null && _nativeListSymbols.Contains(symbol))
                     _builder.Append(name);
-                else if (_valueParameterNames.Contains(name))
+                else if (symbol != null && _valueParameterSymbols.Contains(symbol))
                     _builder.Append(name);
-                else if (_pointerParameterNames.Contains(name) && IsBoundSymbol(id))
+                else if (symbol != null && _pointerParameterSymbols.Contains(symbol) && IsBoundSymbol(id))
                     _builder.Append(name + "_ptr");
                 else
                     TranslateExpression(assignment.Left);
@@ -234,29 +254,6 @@ namespace NativeTranspiler.Analyzer
 
             _builder.Append(' ').Append(assignment.OperatorToken.Text).Append(' ');
             TranslateExpression(assignment.Right);
-        }
-
-        /// <summary>该成员访问是否处于"纯读"上下文（不是赋值/复合赋值的左值、也不是自增自减的操作数）。
-        /// 只有纯读才可换成返回值访问器；其余一律保留返回引用的访问器。</summary>
-        private static bool IsReadContext(MemberAccessExpressionSyntax memberAccess)
-        {
-            switch (memberAccess.Parent)
-            {
-                case AssignmentExpressionSyntax assign when assign.Left == memberAccess:
-                    return false;
-                case PrefixUnaryExpressionSyntax pre
-                    when (pre.IsKind(SyntaxKind.PreIncrementExpression)
-                       || pre.IsKind(SyntaxKind.PreDecrementExpression))
-                    && pre.Operand == memberAccess:
-                    return false;
-                case PostfixUnaryExpressionSyntax post
-                    when (post.IsKind(SyntaxKind.PostIncrementExpression)
-                       || post.IsKind(SyntaxKind.PostDecrementExpression))
-                    && post.Operand == memberAccess:
-                    return false;
-                default:
-                    return true;
-            }
         }
 
         /// <summary>
@@ -277,13 +274,18 @@ namespace NativeTranspiler.Analyzer
 
         protected override void TranslateStatement(StatementSyntax statement)
         {
-            // ① `unchecked { ... }`：C# 默认语义就是 unchecked，而本路径的 int `+ - *`／一元负号
-            //    本来就按 `(unsigned)` 环绕发（EnableWrapSafeIntArithmetic）⇒ 等价于普通块。
-            //    ⚠ 实体路径（CppEntityStatementTranslator，wrap-safe = false）不满足前提：
-            //      那边的算术是裸 C++（有符号溢出 UB）⇒ 由本属性保证仍走标记。
-            //    ⚠ `checked { }` 必须继续发标记：C++ 无法表达"溢出即抛"。
-            if (EnableWrapSafeIntArithmetic
-                && statement is CheckedStatementSyntax uncheckedStmt
+            if (statement is BreakStatementSyntax breakStatement
+                && TryGetPatternSwitchExitLabel(breakStatement, out var patternSwitchExit))
+            {
+                AppendIndent();
+                _builder.Append("goto ").Append(patternSwitchExit).AppendLine(";");
+                return;
+            }
+            if (statement is ForEachStatementSyntax forEach && TryTranslateNativeArrayForEach(forEach))
+                return;
+
+            // `unchecked { ... }` 按普通块发出；`checked { }` 无法在 C++ 中表达"溢出即抛"，继续发标记。
+            if (statement is CheckedStatementSyntax uncheckedStmt
                 && uncheckedStmt.Keyword.IsKind(SyntaxKind.UncheckedKeyword))
             {
                 TranslateBlock(uncheckedStmt.Block, skipOuterBraces: false);
@@ -299,433 +301,46 @@ namespace NativeTranspiler.Analyzer
             base.TranslateStatement(statement);
         }
 
-        /// <summary>
-        /// `switch` 语句 → C++ `switch`（仅常量 case + 整数/字符/布尔选择子）。任何不确定的形态
-        /// 都返回 false，由基类写唯一标记让构建失败（绝不静默降级）。
-        /// </summary>
-        private bool TryTranslateSwitchStatement(SwitchStatementSyntax switchStmt)
+        internal bool TryBuildNativeArrayForEach(ForEachStatementSyntax forEach,
+            out string header, out string itemDeclaration, out string indexName)
         {
-            var selectorType = _semanticModel.GetTypeInfo(switchStmt.Expression).Type;
-            if (selectorType == null || !IsSwitchableSelectorType(selectorType))
-                return false;
+            header = itemDeclaration = indexName = null;
+            if (!SupportsNativeArrayForEach || forEach.AwaitKeyword.RawKind != 0) return false;
+            var collectionType = _semanticModel.GetTypeInfo(forEach.Expression).Type;
+            if (collectionType == null
+                || !NativeTranspiler.IsEntJoyContainerNamed(collectionType, Config.NativeArray)) return false;
+            string fieldName = SimpleMemberName(forEach.Expression);
+            if (fieldName == null || !IsNativeArrayMember(forEach.Expression)) return false;
+            var elementType = _semanticModel.GetTypeInfo(forEach.Type).Type;
+            if (elementType == null || elementType.TypeKind == TypeKind.Error) return false;
+            string elementCpp = NativeTranspiler.MapCSharpTypeToCpp(elementType);
+            if (string.IsNullOrWhiteSpace(elementCpp) || elementCpp.Contains(UnsupportedMarkers.Prefix)) return false;
+            var usedNames = new HashSet<string>(forEach.SyntaxTree.GetRoot().DescendantTokens()
+                .Where(token => token.IsKind(SyntaxKind.IdentifierToken)).Select(token => token.ValueText));
+            string candidate = "__entjoy_foreach_index";
+            while (!usedNames.Add(candidate)) candidate += "_";
+            indexName = candidate;
+            header = $"for (int {indexName} = 0; {indexName} < {NativeArrayLength(fieldName)}; ++{indexName})";
+            itemDeclaration = $"{elementCpp} {forEach.Identifier.ValueText} = {NativeArrayData(fieldName)}[{indexName}];";
+            return true;
+        }
 
-            foreach (var section in switchStmt.Sections)
-            {
-                foreach (var label in section.Labels)
-                {
-                    if (label is DefaultSwitchLabelSyntax)
-                        continue;
-                    if (label is not CaseSwitchLabelSyntax caseLabel)
-                        return false;   // 模式 case（`case int x when ...`）/ `case var`
-                    if (!_semanticModel.GetConstantValue(caseLabel.Value).HasValue)
-                        return false;   // 非常量 case 值：C++ 要求整型常量表达式
-                }
-            }
-
+        private bool TryTranslateNativeArrayForEach(ForEachStatementSyntax forEach)
+        {
+            if (!TryBuildNativeArrayForEach(forEach, out var header, out var itemDeclaration, out _)) return false;
             AppendIndent();
-            _builder.Append("switch (");
-            TranslateExpression(switchStmt.Expression);
-            _builder.AppendLine(")");
+            _builder.AppendLine(header);
             AppendIndent();
             _builder.AppendLine("{");
             _indentLevel++;
-            foreach (var section in switchStmt.Sections)
-            {
-                foreach (var label in section.Labels)
-                {
-                    AppendIndent();
-                    if (label is CaseSwitchLabelSyntax caseLabel)
-                    {
-                        _builder.Append("case ");
-                        TranslateExpression(caseLabel.Value);
-                        _builder.AppendLine(":");
-                    }
-                    else
-                    {
-                        _builder.AppendLine("default:");
-                    }
-                }
-
-                _indentLevel++;
-                foreach (var sectionStatement in section.Statements)
-                    TranslateStatement(sectionStatement);
-                _indentLevel--;
-            }
-
+            AppendIndent();
+            _builder.AppendLine(itemDeclaration);
+            TranslateStatement(forEach.Statement);
             _indentLevel--;
             AppendIndent();
             _builder.AppendLine("}");
             return true;
         }
 
-        private static bool IsSwitchableSelectorType(ITypeSymbol type)
-        {
-            switch (type.SpecialType)
-            {
-                case SpecialType.System_Boolean:
-                case SpecialType.System_Char:
-                case SpecialType.System_SByte:
-                case SpecialType.System_Byte:
-                case SpecialType.System_Int16:
-                case SpecialType.System_UInt16:
-                case SpecialType.System_Int32:
-                case SpecialType.System_UInt32:
-                case SpecialType.System_Int64:
-                case SpecialType.System_UInt64:
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
-        protected override void TranslateMemberAccess(MemberAccessExpressionSyntax memberAccess)
-        {
-            // `this.X` ≡ 裸字段访问 `X`：先归一到标识符翻译，与裸写形态逐字一致
-            // （`X[k]` / `X.GetUnsafePtr()` / `X.Length` 都走与裸名相同的既定路径）。
-            // `/*__ENTJOY_UNSUPPORTED_EXPR__ThisExpression*/`（构建失败，独立验收 C21）。
-            if (memberAccess.Expression is ThisExpressionSyntax && memberAccess.Name is IdentifierNameSyntax thisMember)
-            {
-                if (_valueParameterNames.Contains(thisMember.Identifier.ValueText) && IsBoundSymbol(thisMember)
-                    && memberAccess.SyntaxTree == _semanticModel.SyntaxTree
-                    && _semanticModel.LookupSymbols(memberAccess.SpanStart, name: thisMember.Identifier.ValueText)
-                        .Any(symbol => symbol is ILocalSymbol or IParameterSymbol))
-                {
-                    _builder.Append("(*").Append(thisMember.Identifier.ValueText).Append("_ptr)");
-                    return;
-                }
-                TranslateIdentifier(thisMember);
-                return;
-            }
-
-            var exprType = _semanticModel.GetTypeInfo(memberAccess.Expression).Type;
-            string memberName = memberAccess.Name.Identifier.Text;
-
-            bool isNativeArray = exprType != null && NativeTranspiler.IsEntJoyContainerNamed(exprType, Config.NativeArray);
-            bool isNativeList = exprType != null && NativeTranspiler.IsEntJoyContainerNamed(exprType, Config.NativeList);
-
-            if (isNativeArray)
-            {
-                string fieldName = SimpleMemberName(memberAccess.Expression);
-
-                if (memberName == "Length")
-                {
-                    if (fieldName != null && _nativeArrayListNames.Contains(fieldName))
-                        _builder.Append(fieldName + "_length");
-                    else
-                    {
-                        TranslateExpression(memberAccess.Expression);
-                        _builder.Append(".length()");
-                    }
-                    return;
-                }
-                // GetUnsafePtr 作为属性访问（虽然它是方法，但可能作为成员访问出现，这里只处理属性，方法走 TranslateInvocation）
-                if (memberName == Config.GetUnsafePtr)
-                {
-                    // 不会进入这里，因为调用是 InvocationExpression，但以防万一
-                    if (fieldName != null && _nativeArrayListNames.Contains(fieldName))
-                        _builder.Append(fieldName + "_ptr");
-                    else
-                    {
-                        TranslateExpression(memberAccess.Expression);
-                        _builder.Append(".GetUnsafePtr()");
-                    }
-                    return;
-                }
-            }
-
-            if (isNativeList)
-            {
-                if (memberName == "Length")
-                {
-                    TranslateExpression(memberAccess.Expression);
-                    _builder.Append(".length()");
-                    return;
-                }
-                if (memberName == "Capacity")
-                {
-                    TranslateExpression(memberAccess.Expression);
-                    _builder.Append(".capacity()");
-                    return;
-                }
-            }
-
-            // 纯读上下文用值访问器 xr()/yr()：x()/y() 返回引用，会让 `float2 q = p[i]` 退化成两次 4 字节读。
-            // float2/int2/uint2 都提供值访问器；赋值/复合赋值/自增减这类左值必须保留引用版本。
-            if (memberName is "x" or "y" && IsReadContext(memberAccess))
-            {
-                TranslateExpression(memberAccess.Expression);
-                _builder.Append(memberName == "x" ? ".xr()" : ".yr()");
-                return;
-            }
-
-            base.TranslateMemberAccess(memberAccess);
-        }
-
-        protected override void TranslateElementAccess(ElementAccessExpressionSyntax elementAccess)
-        {
-            var exprType = _semanticModel.GetTypeInfo(elementAccess.Expression).Type;
-            if (exprType != null && NativeTranspiler.IsEntJoyContainerNamed(exprType, Config.NativeArray))
-            {
-                string fieldName = SimpleMemberName(elementAccess.Expression);
-
-                if (fieldName != null && _nativeArrayListNames.Contains(fieldName))
-                    _builder.Append(fieldName + "_ptr");
-                else
-                    TranslateExpression(elementAccess.Expression);
-
-                var args = elementAccess.ArgumentList.Arguments;
-                if (args.Count > 0)
-                {
-                    _builder.Append('[');
-                    TranslateExpression(args[0].Expression);
-                    _builder.Append(']');
-                }
-                else
-                {
-                    base.TranslateElementAccess(elementAccess);
-                }
-                return;
-            }
-            base.TranslateElementAccess(elementAccess);
-        }
-
-        protected override void TranslateInvocation(InvocationExpressionSyntax invocation)
-        {
-            var symbolInfo = _semanticModel.GetSymbolInfo(invocation);
-            if (symbolInfo.Symbol is IMethodSymbol methodSymbol)
-            {
-                // 新增：处理 NativeArray 的方法调用
-                if (NativeTranspiler.IsEntJoyContainerNamed(methodSymbol.ContainingType, Config.NativeArray))
-                {
-                    if (methodSymbol.Name == Config.GetUnsafePtr)
-                    {
-                        // 获取调用目标，例如 Counts.GetUnsafePtr() 中的 Counts（也支持 this.Counts）
-                        var targetExpr = (invocation.Expression as MemberAccessExpressionSyntax)?.Expression;
-                        string targetField = SimpleMemberName(targetExpr);
-                        if (targetField != null && _nativeArrayListNames.Contains(targetField))
-                        {
-                            _builder.Append(targetField + "_ptr");
-                        }
-                        else
-                        {
-                            // 如果不是简单字段，回退到常规翻译
-                            TranslateExpression(targetExpr);
-                            _builder.Append(".GetUnsafePtr()");
-                        }
-                        return;
-                    }
-                    // 其他 NativeArray 方法（如果有）可以继续添加
-                }
-
-                // 处理 UnsafeUtility.ArrayElementAsRef<T>(void*, int)
-                if (methodSymbol.ContainingType?.ToDisplayString() == "EntJoy.Collections.UnsafeUtility" &&
-                    methodSymbol.Name == Config.ArrayElementAsRef)
-                {
-                    var args = invocation.ArgumentList.Arguments;
-                    if (args.Count >= 2)
-                    {
-                        ITypeSymbol elementType = null;
-                        if (methodSymbol.ReturnType is INamedTypeSymbol namedReturn && namedReturn.TypeArguments.Length > 0)
-                            elementType = namedReturn.TypeArguments[0];
-                        else if (methodSymbol.TypeArguments.Length > 0)
-                            elementType = methodSymbol.TypeArguments[0];
-                        else
-                            elementType = _semanticModel.Compilation.GetSpecialType(SpecialType.System_Int32);
-
-                        var cppElementType = NativeTranspiler.MapCSharpTypeToCpp(elementType);
-                        _builder.Append("((").Append(cppElementType).Append("*)");
-                        TranslateExpression(args[0].Expression);
-                        _builder.Append(")[");
-                        TranslateExpression(args[1].Expression);
-                        _builder.Append(']');
-                        return;
-                    }
-                    base.TranslateInvocation(invocation);
-                    return;
-                }
-
-                // 处理 NativeList 的方法调用（Resize, Add 等）
-                if (NativeTranspiler.IsEntJoyContainerNamed(methodSymbol.ContainingType, Config.NativeList))
-                {
-                    TranslateNativeListMethodCall(methodSymbol, invocation);
-                    return;
-                }
-
-                // 其他情况交给基类（Math、Interlocked、用户自定义等）
-                base.TranslateInvocation(invocation);
-                return;
-            }
-
-            base.TranslateInvocation(invocation);
-        }
-
-        private void TranslateNativeListMethodCall(IMethodSymbol method, InvocationExpressionSyntax invocation)
-        {
-            var memberAccess = (MemberAccessExpressionSyntax)invocation.Expression;
-            TranslateExpression(memberAccess.Expression);
-            _builder.Append('.').Append(method.Name).Append('(');
-            var args = invocation.ArgumentList.Arguments;
-            for (int i = 0; i < args.Count; i++)
-            {
-                if (i > 0) _builder.Append(", ");
-                if (method.Name == Config.Resize && i == 1)
-                {
-                    _builder.Append("static_cast<EntJoy::Collections::NativeArrayOptions>(");
-                    TranslateExpression(args[i].Expression);
-                    _builder.Append(')');
-                }
-                else
-                {
-                    TranslateExpression(args[i].Expression);
-                }
-            }
-            _builder.Append(')');
-        }
-
-        // Wrap-safe int arithmetic (C# unchecked semantics)
-        //   C# `int` ops wrap on overflow (unchecked by default); naive C++ `a*b`
-        //   is signed-overflow UB — clang -O2 folds `x*2` / `-x` on INT_MIN to 0
-        //   (EC10/FZ3 remainder path). Emit unsigned arithmetic (well-defined wrap)
-        //   for int * + - and unary minus. Reinterpretation back to int is
-        //   implementation-defined but bit-preserving on all supported compilers.
-        //   ISPC subclasses disable this (ISPC has no `(unsigned)` cast).
-        protected virtual bool EnableWrapSafeIntArithmetic => true;
-
-        /// <summary>
-        /// C++（Windows/LLP64）字面量后缀修正：C# 的 <c>long</c>/<c>ulong</c> 是 64 位，而 C++ 的
-        /// <c>long</c>/<c>unsigned long</c> 是 32 位 ⇒ `1UL`/`1L` 必须译成 `1ULL`/`1LL`。
-        ///
-        /// 实测（框架自带样例可复现）：C# 写 `v | (1UL &lt;&lt; b)`（b 可达 32..63）→ 生成 C++ `1UL &lt;&lt; b`
-        /// ⇒ clang 报 `shift count &gt;= width of type`（UB，实际按 `&amp; 31` 折叠）⇒ 掩码/位图静默写错
-        /// （50,000 实体 enable 位图错 78%；`(1UL&lt;&lt;40)&gt;&gt;32` 由 256 变成 -4）。
-        /// </summary>
-        protected override string NormalizeNumericLiteral(string text)
-            => CppNumericLiteral.NormalizeSuffix(text);
-
-        /// <summary>C# 表达式类型（解析失败返回 <see cref="SpecialType.None"/>）。</summary>
-        private SpecialType GetExpressionSpecialType(ExpressionSyntax expr)
-            => SymbolHelper.GetBoundType(_semanticModel, expr)?.SpecialType ?? SpecialType.None;
-
-        protected override void TranslateExpression(ExpressionSyntax expr)
-        {
-            ExpressionSyntax? incremented = expr switch
-            {
-                PrefixUnaryExpressionSyntax prefix when prefix.IsKind(SyntaxKind.PreIncrementExpression) || prefix.IsKind(SyntaxKind.PreDecrementExpression) => prefix.Operand,
-                PostfixUnaryExpressionSyntax postfix when postfix.IsKind(SyntaxKind.PostIncrementExpression) || postfix.IsKind(SyntaxKind.PostDecrementExpression) => postfix.Operand,
-                _ => null
-            };
-            if (EnableWrapSafeIntArithmetic && incremented != null
-                && CppIntegerSemantics.TryGetSignedStorage(GetExpressionSpecialType(incremented), out var signed, out var unsigned))
-            {
-                bool adding = expr.IsKind(SyntaxKind.PreIncrementExpression) || expr.IsKind(SyntaxKind.PostIncrementExpression);
-                _builder.Append("([&]() { auto&& __ej_target = ")
-                    .Append(CppIntegerSemantics.CastOperand(CaptureExpression(incremented)))
-                    .Append("; ").Append(signed).Append(" __ej_old = __ej_target; __ej_target = (").Append(signed)
-                    .Append(")((").Append(unsigned).Append(")__ej_old ").Append(adding ? "+" : "-").Append(" 1u); return ")
-                    .Append(expr is PrefixUnaryExpressionSyntax ? "__ej_target" : "__ej_old").Append("; }())");
-                return;
-            }
-            // 枚举取反保持底层整数位宽，C++ 对窄整数的默认提升会改变结果。
-            if (expr is PrefixUnaryExpressionSyntax complement && complement.IsKind(SyntaxKind.BitwiseNotExpression)
-                && _semanticModel.GetTypeInfo(expr).Type is INamedTypeSymbol { TypeKind: TypeKind.Enum } enumType)
-            {
-                _builder.Append('(').Append(NativeTranspiler.MapCSharpTypeToCpp(enumType)).Append(")(~(");
-                TranslateExpression(complement.Operand);
-                _builder.Append("))");
-                return;
-            }
-            if (EnableWrapSafeIntArithmetic
-                && expr is PrefixUnaryExpressionSyntax pre
-                && pre.IsKind(SyntaxKind.UnaryMinusExpression))
-            {
-                if (CppIntegerSemantics.TryGetSignedStorage(GetExpressionSpecialType(pre), out var negativeType, out var negativeUnsigned))
-                {
-                    string operand = CaptureExpression(pre.Operand);
-                    _builder.Append('(').Append(negativeType).Append(")((").Append(negativeUnsigned).Append(")0 - (")
-                        .Append(negativeUnsigned).Append(')').Append(CppIntegerSemantics.CastOperand(operand)).Append(')');
-                    return;
-                }
-            }
-            base.TranslateExpression(expr);
-        }
-
-        /// <summary>该子表达式是否会由本翻译器发射成同宽度回绕算术（`(int)(…)`）。</summary>
-        private bool IsWrapExpression(ExpressionSyntax expression, string signed)
-        {
-            while (expression is ParenthesizedExpressionSyntax paren) expression = paren.Expression;
-            switch (expression)
-            {
-                case BinaryExpressionSyntax binary when binary.OperatorToken.Text is "+" or "-" or "*":
-                case PrefixUnaryExpressionSyntax unary when unary.IsKind(SyntaxKind.UnaryMinusExpression):
-                    return CppIntegerSemantics.TryGetSignedStorage(GetExpressionSpecialType(expression), out var childSigned, out _)
-                        && childSigned == signed;
-                default:
-                    return false;
-            }
-        }
-
-        /// <summary>
-        /// 把已译好的子表达式变成无符号回绕算术的操作数。
-        /// 子表达式本身是同宽度回绕（<c>(int)(…)</c>）时，值已经是无符号算术：去掉外层 `(unsigned)`
-        /// 与内层 `(int)` 这一对空转转换，只保留括号组（<paramref name="alreadyUnsigned"/> = true）。
-        /// 是否回绕由 AST 判定（<paramref name="knownWrap"/>），不能靠文本形状猜：用户写的 `(int)(expr)`
-        /// 与回绕输出同形，靠文本会把它的截断吞掉。
-        /// </summary>
-        private static string WrapOperand(string text, string signed, string unsigned, bool knownWrap, out bool alreadyUnsigned)
-        {
-            alreadyUnsigned = false;
-            if (!knownWrap) return CppIntegerSemantics.CastOperand(text);
-
-            string prefix = "(" + signed + ")(";
-            string candidate = text;
-            while (CppIntegerSemantics.IsWholeParenthesized(candidate))
-                candidate = candidate.Substring(1, candidate.Length - 2);
-
-            if (candidate.StartsWith(prefix, StringComparison.Ordinal) && candidate.EndsWith(")", StringComparison.Ordinal))
-            {
-                int depth = 0;
-                for (int i = prefix.Length - 1; i < candidate.Length; i++)
-                {
-                    if (candidate[i] == '(') depth++;
-                    else if (candidate[i] == ')')
-                    {
-                        depth--;
-                        if (depth == 0)
-                        {
-                            // 只有该括号正好收在末尾时整段才是"一个回绕表达式"。
-                            if (i == candidate.Length - 1)
-                            {
-                                alreadyUnsigned = true;
-                                return "(" + candidate.Substring(prefix.Length, i - prefix.Length) + ")";
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-            return CppIntegerSemantics.CastOperand(text);
-        }
-
-        protected override void TranslateBinaryExpression(BinaryExpressionSyntax binary)
-        {
-            string op = binary.OperatorToken.Text;
-            if (EnableWrapSafeIntArithmetic && op is "+" or "-" or "*"
-                && CppIntegerSemantics.TryGetSignedStorage(GetExpressionSpecialType(binary), out var signed, out var unsigned))
-            {
-                bool leftWrap = IsWrapExpression(binary.Left, signed);
-                bool rightWrap = IsWrapExpression(binary.Right, signed);
-                string left = WrapOperand(CaptureExpression(binary.Left), signed, unsigned, leftWrap, out bool leftUnsigned);
-                string right = WrapOperand(CaptureExpression(binary.Right), signed, unsigned, rightWrap, out bool rightUnsigned);
-                _builder.Append('(').Append(signed).Append(")(");
-                if (!leftUnsigned) _builder.Append('(').Append(unsigned).Append(')');
-                _builder.Append(left).Append(' ').Append(op).Append(' ');
-                if (!rightUnsigned) _builder.Append('(').Append(unsigned).Append(')');
-                _builder.Append(right).Append(')');
-                return;
-            }
-            base.TranslateBinaryExpression(binary);
-        }
-
     }
 }
-

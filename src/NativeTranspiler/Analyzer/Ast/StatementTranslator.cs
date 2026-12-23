@@ -30,6 +30,14 @@ namespace NativeTranspiler.Analyzer
         protected readonly bool _useFastMath;
         protected readonly NativeTranspiler.SimdMathPrecision? _mathPrecision;
         protected int _indentLevel = 0;
+        private string? _voidReturnReplacement;
+        private bool _markNestedVoidReturns;
+
+        internal void LowerVoidReturns(string replacement, bool markNestedAsUnsupported)
+        {
+            _voidReturnReplacement = replacement;
+            _markNestedVoidReturns = markNestedAsUnsupported;
+        }
 
         public StatementTranslator(SemanticModel semanticModel, bool useFastMath = false,
             NativeTranspiler.SimdMathPrecision? mathPrecision = null)

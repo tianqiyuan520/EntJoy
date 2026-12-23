@@ -4,7 +4,7 @@
 
 用 C# 编写数据与任务，用 C#、C++ 或 ISPC 执行。EntJoy 是不内置渲染器的游戏框架，可由 Godot、Unity 或自研引擎接入渲染层。
 
-[使用指南](docs/public/Native-Jobs-Guide.md) · [运行时契约](docs/public/Runtime-Contracts-and-Known-Limitations.md) · [Sample](#sample-导航) · [Tests 与 Tools](#tests-与-tools) · [DeepWiki](https://deepwiki.com/tianqiyuan520/EntJoy)
+[架构地图](docs/public/Architecture-and-Project-Layout.md) · [使用指南](docs/public/Native-Jobs-Guide.md) · [运行时契约](docs/public/Runtime-Contracts-and-Known-Limitations.md) · [Sample](#sample-导航) · [Tests 与 Tools](#tests-与-tools) · [DeepWiki](https://deepwiki.com/tianqiyuan520/EntJoy)
 
 ## 项目设计
 
@@ -119,13 +119,15 @@ foreach (var item in world.Query<Position, Velocity>())
 | [ECS Job](samples/EntJoySample/02_IJobChunkECS) | Chunk / Entity Job 与移动对比 |
 | [NativeTranspiler](samples/EntJoySample/03_NativeTranspiler) | C++ / ISPC 与 AutoSIMD |
 | [Collections](samples/EntJoySample/04_NativeCollections) | 原生容器与原子操作 |
-| [ECS](samples/EntJoySample/09_ECS) | 查询、System、事件、关系与快照 |
-| [Native Execution](samples/EntJoySample/16_NativeExecution/README.md) | 原生执行、依赖与列视图 |
+| [ECS](samples/EntJoySample/08_ECS) | 查询、System、事件、关系与快照 |
+| [Native Execution](samples/EntJoySample/15_NativeExecution/README.md) | 原生执行、依赖与列视图 |
 | [全部 Sample](samples/EntJoySample/README.md) | 可运行场景、专题源码与构建方式 |
 
 ## Tests 与 Tools
 
 `tests/` 验证正确性与使用契约；`tools/` 提供原生构建、端到端夹具、压力测试和性能测量。
+
+工具的运行方式、CI 覆盖与手动/历史边界见 [Tools 目录导览](tools/README.md)。
 
 | 入口 | 用途 |
 | --- | --- |

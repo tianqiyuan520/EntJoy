@@ -44,6 +44,11 @@ if (args is ["backend", var expectedBackend])
     return 0;
 }
 if (!NativeJobScheduler.CanUseTranspiledJobs) throw new InvalidOperationException("The native generator fixture requires generated kernels.");
+if (args is ["list-failure", var listProbe])
+{
+    NativeListFixture.RunAbortProbe(listProbe);
+    return 0;
+}
 if (args is ["reload", var stagingDirectory, ..])
 {
     try { ReloadFixture.Run(stagingDirectory, args.Length == 3 ? args[2] : null); }
@@ -138,6 +143,12 @@ if (args.Length > 0 && args[0] == "copy")
     finally { NativeJobScheduler.Shutdown(); }
     return 0;
 }
+if (args.Length > 0 && args[0] == "perf-paths")
+{
+    try { AutoSimdPathBenchmark.Run(args.Length > 1 ? args[1] : Path.Combine("artifacts", "autosimd-perf", "paired-paths.md")); }
+    finally { NativeJobScheduler.Shutdown(); }
+    return 0;
+}
 if (args.Length > 0 && args[0] == "ispc")
 {
 #if ENTJOY_FIXTURE_ISPC
@@ -159,6 +170,25 @@ GuardedElementFixture.Run();
 UserColumnFixture.Run();
 ListViewFixture.Run();
 TranslationSemanticsFixture.Run();
+IrScalarInductionFixture.Run();
+IrBoolValuesFixture.Run();
+AutoSimdLocalLoopFixture.Run();
+        AutoSimdBatchFallbackFixture.Run();
+        AutoSimdScalarFallbackFixture.Run();
+        NativeReferenceFixture.Run();
+        NativeHashMapFixture.Run();
+        NativeHashSetFixture.Run();
+        NativeQueueFixture.Run();
+        NativeContainerStaticFixture.Run();
+        NativeContainerScalarFixture.Run();
+        NativeListFixture.Run();
+StraightLineFixture.Run();
+StraightLineMathFixture.Run();
+StraightLineMaskedScatterFixture.Run();
+StraightLineFindWithinFixture.Run();
+StraightLineClosestPointFixture.Run();
+StraightLineComparisonFixture.Run();
+DoubleMathFixture.Run();
 Uint2SimdFixture.Run();
 DifferentialTranslationFixture.Run();
 DifferentialPairFixture.Run();
@@ -538,7 +568,7 @@ unsafe
 
 {
     int badBreak = 0, badContinue = 0, badReturn = 0, badNested = 0;
-    foreach (int length in new[] { 0, 1, 7, 8, 9, 19 })
+    foreach (int length in new[] { 0, 1, 7, 8, 9, 19, 33 })
     {
         using var output = new NativeArray<int>(Math.Max(1, length), Allocator.Persistent);
         for (int path = 0; path < 2; path++)

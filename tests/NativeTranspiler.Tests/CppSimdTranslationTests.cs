@@ -26,7 +26,7 @@ public struct IeeeJob : IJobParallelFor {
         foreach (var (file, kernel) in new[] { ("FastestJob", "Fastest"), ("HighJob", "High"), ("IeeeJob", "IEEE") })
         {
             string cpp = System.IO.File.ReadAllText(System.IO.Path.Combine(result.OutputDir, $"SharpNative_Job_g_{file}_Execute.cpp"));
-            Assert.Contains($"entjoy_simd_math::{kernel}::exp(", cpp);
+            Assert.Contains($"EntJoy::Mathematics::Simd::{kernel}::exp(", cpp);
             Assert.DoesNotContain("#define SIMD_MATH_PRECISION", cpp);
         }
     }
@@ -136,8 +136,8 @@ public struct Reduction : IJobParallelFor {
     public int* Data; public NativeArray<int> Output;
     public void Execute(int index) { int Data = index + 7; Output[index] = Data; }
 }");
-        Assert.Contains("Output_ptr[index] = Data;", result.Cpp);
-        Assert.DoesNotContain("Output_ptr[index] = Data_ptr;", result.Cpp);
+        Assert.Contains("__ej_view_Output.Data[index] = Data;", result.Cpp);
+        Assert.DoesNotContain("__ej_view_Output.Data[index] = __ej_view_Data.Data;", result.Cpp);
     }
 
     [Fact]
@@ -159,7 +159,9 @@ public struct Reduction : IJobParallelFor {
         Assert.DoesNotContain("v_other.m", result.Cpp);
         Assert.DoesNotContain("broadcast(v_", result.Cpp);
         Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", result.Cpp);
-        Assert.Matches(@"__logical_\d+ & ", result.Cpp);
-        Assert.Matches(@"__logical_\d+ \| ", result.Cpp);
+        Assert.Contains("simd_mask Active = ((index & 1) == 0);", result.Cpp);
+        Assert.Contains("simd_mask result = (Active & other);", result.Cpp);
+        Assert.Contains("simd_mask selected = (((other & Active) | (~(other) & ~Active)));", result.Cpp);
+        Assert.Contains(".store(__ej_view_Output.Data + autosimdOffset);", result.Cpp);
     }
 }

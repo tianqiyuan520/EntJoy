@@ -2,6 +2,7 @@ using System;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using EntJoy.JobSystem;
 
 namespace EntJoy.ECS
 {
@@ -14,6 +15,8 @@ namespace EntJoy.ECS
         private readonly string _origin;
         private int _disposed;
         private byte[] _snapshot;
+        private byte[] _schedule;
+        private byte[] _jobs;
 
         public WorldDebugServer(int port)
         {
@@ -34,12 +37,20 @@ namespace EntJoy.ECS
         }
 
         /// <summary>由 World 宿主线程在安全点调用；快照发布后才可通过 HTTP 读取。</summary>
-        public void Publish(World world)
+        public void Publish(World world, SystemRunner systems = null)
         {
             if (world == null) throw new ArgumentNullException(nameof(world));
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(WorldDebugServer));
-            Volatile.Write(ref _snapshot, world.EntityManager.ExportDebugJson());
+            byte[] worldJson = world.EntityManager.ExportDebugJson();
+            byte[] scheduleJson = systems == null
+                ? WorldInspectorDiagnostics.EmptySchedule
+                : WorldInspectorDiagnostics.BuildSchedule(systems.InspectorLayers());
+            JobProfiler.PullFrameData();
+            byte[] jobsJson = WorldInspectorDiagnostics.BuildTimeline(JobProfiler.GetCurrentFrameEntries());
+            Volatile.Write(ref _schedule, scheduleJson);
+            Volatile.Write(ref _jobs, jobsJson);
+            Volatile.Write(ref _snapshot, worldJson);
         }
 
         private async Task ServeAsync()
@@ -62,6 +73,23 @@ namespace EntJoy.ECS
                     if (!context.Request.IsLocal || (origin != null && !string.Equals(origin, _origin, StringComparison.OrdinalIgnoreCase)))
                         response.StatusCode = 403;
                     else if (context.Request.HttpMethod != "GET") response.StatusCode = 405;
+                    else if (context.Request.Url.AbsolutePath is "/" or "/inspector")
+                    {
+                        response.ContentType = "text/html; charset=utf-8";
+                        response.ContentLength64 = WorldInspectorPage.Html.Length;
+                        await response.OutputStream.WriteAsync(WorldInspectorPage.Html, 0, WorldInspectorPage.Html.Length, shutdown).ConfigureAwait(false);
+                    }
+                    else if (context.Request.Url.AbsolutePath is "/schedule" or "/jobs")
+                    {
+                        byte[] data = Volatile.Read(ref (context.Request.Url.AbsolutePath == "/schedule" ? ref _schedule : ref _jobs));
+                        if (data == null) response.StatusCode = 503;
+                        else
+                        {
+                            response.ContentType = "application/json; charset=utf-8";
+                            response.ContentLength64 = data.Length;
+                            await response.OutputStream.WriteAsync(data, 0, data.Length, shutdown).ConfigureAwait(false);
+                        }
+                    }
                     else if (context.Request.Url.AbsolutePath != "/world") response.StatusCode = 404;
                     else
                     {

@@ -153,6 +153,7 @@ namespace EntJoy.ECS
             // 的版本校验里永远判旧（写入被静默丢弃）。复用的实体 id 尤其会踩到。
             UpdateEntityLocation(entity.Id, arch, chunk, slot, entity.Version);
             GetEntityInfoRef(entity.Id).Version = entity.Version;
+            RecordEntityCreated(entity, arch);
             InvalidateStructuralQueries();
             return entity;
         }

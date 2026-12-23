@@ -10,7 +10,7 @@ namespace NativeTranspiler.Tests;
 public class UnsupportedStoreContractTests
 {
     [Fact]
-    public void PairElementCompoundAssignEmitsMarkerInsteadOfCrash()
+    public void PairElementCompoundAssign_FallsBackToScalarCode()
     {
         var result = GeneratorHarness.EmitFor(@"using NativeTranspiler; using EntJoy.JobSystem; using EntJoy.Collections; using EntJoy.Mathematics;
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
@@ -19,7 +19,9 @@ public struct PairCompoundJob : IJobParallelFor {
     public void Execute(int index) { Values[index] *= 2u; }
 }");
 
+        Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
         Assert.DoesNotContain(result.Diagnostics, d => d.Id == "NT026");
-        Assert.Contains("SIMD_StructCompoundAssign", result.Cpp);
+        Assert.DoesNotContain("SIMD_StructCompoundAssign", result.Cpp);
+        Assert.Contains("__ej_view_Values.Data[index] *= 2u;", result.Cpp);
     }
 }

@@ -46,43 +46,6 @@ namespace EntJoy.ECS
         internal int ArchetypeSetVersion => archetypeSetVersion;
         public ref readonly Archetype[] Archetypes => ref allArchetypes;
 
-        /// <summary>实体回收队列（对象池）</summary>
-        /// <summary>
-        /// 实体 Id 回收栈（非托管 LIFO，最近销毁的 Id 优先复用），创建与销毁路径零托管分配。
-        /// </summary>
-        private unsafe Entity* _recycleStack;
-        private int _recycleCount;
-        private int _recycleCapacity;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private unsafe void PushRecycled(Entity entity)
-        {
-            // 满容才走扩容：把分配/搬运隔离到不进内联的慢路径，热路径只剩比较加一次写。
-            if (_recycleCount == _recycleCapacity) GrowRecycleStack(checked(_recycleCount + 1));
-            _recycleStack[_recycleCount++] = entity;
-        }
-
-        private void ClearRecycled() => _recycleCount = 0;
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private unsafe void GrowRecycleStack(int needed)
-        {
-            // 容量够就直接返回：预留路径（关系删除前一次性预留）不改动已分配块。
-            if (needed <= _recycleCapacity) return;
-            long maxCapacity = Math.Min(int.MaxValue, nint.MaxValue / sizeof(Entity));
-            if (needed > maxCapacity) throw new OverflowException("Entity recycle stack exceeds addressable capacity.");
-            int newCapacity = (int)Math.Min(maxCapacity, Math.Max(needed, (long)_recycleCapacity * 2));
-            long byteCapacity = (long)newCapacity * sizeof(Entity);
-            var next = (Entity*)Marshal.AllocHGlobal((nint)byteCapacity);
-            if (_recycleStack != null)
-            {
-                Buffer.MemoryCopy(_recycleStack, next, byteCapacity, (long)_recycleCount * sizeof(Entity));
-                Marshal.FreeHGlobal((nint)_recycleStack);
-            }
-            _recycleStack = next;
-            _recycleCapacity = newCapacity;
-        }
-
         private EntityLocationTable _entityLocations = new();
 
         /// <summary>下一个 Archetype 编号（<see cref="Archetype.ArchetypeId"/> 的分配源）。</summary>
@@ -110,52 +73,8 @@ namespace EntJoy.ECS
         private int structuralVersion;
         public int StructuralVersion => structuralVersion;
         internal ChunkJobScheduler.WorldScheduleCaches? ScheduleCaches;
-        private readonly QueryBorrowVersion _structuralQueryVersion = new();
-        private readonly QueryBorrowVersion _relationshipQueryVersion = new();
-
-        internal QueryBorrowVersion GetQueryBorrowVersion(bool relationships)
-        {
-            CheckDisposed();
-            return relationships ? _relationshipQueryVersion : _structuralQueryVersion;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void InvalidateStructuralQueries()
-        {
-            structuralVersion++;
-            _structuralQueryVersion.Invalidate();
-            // 没有任何关系数据时关系查询结果不受影响，省掉一次令牌失效。
-            if (!_relationIndex.IsEmpty) _relationshipQueryVersion.Invalidate();
-        }
-
-        private void InvalidateRelationshipQueries(int changes = 1)
-        {
-            if (changes == 0) return;
-            _relationshipVersion += changes;
-            _relationshipQueryVersion.Invalidate();
-        }
 
         private bool _disposed;
-        private readonly object _activeJobLock = new();
-        private sealed class TrackedJob
-        {
-            internal readonly JobHandle Source;
-            internal readonly JobHandle Handle;
-
-            internal TrackedJob(JobHandle source, JobHandle handle)
-            {
-                Source = source;
-                Handle = handle;
-            }
-        }
-
-        private readonly List<TrackedJob> _activeJobs = new();
-        // archetype 归属未知的 Job（无法证明它不触碰目标 archetype）， 结构性变更必须保守等待。
-        // 现实来源：native entity-batch（IJobEntity/IJobChunk 的 raw 路径）注册时不带 archetypes。
-        private readonly List<TrackedJob> _unscopedJobs = new();
-        private readonly Dictionary<int, List<TrackedJob>> _archetypeJobs = new(); // Per-Archetype Job Tracking
-        private readonly Dictionary<TrackedJob, ComponentType[]> _jobWrittenComponents = new(); // Job → written components
-        private readonly Dictionary<JobHandle, TrackedJob> _trackedJobsBySource = new();
         private readonly object _structuralLock = new();  // 结构变更互斥（Monitor 可重入，回调内嵌套也安全）
         private readonly object _structuralOperationLock = new();
         // 单线程 World 跳过结构锁：调用方声明不跨线程使用，Observer 重入由调用栈保证。
@@ -405,18 +324,6 @@ namespace EntJoy.ECS
             if (_threadSafe) System.Threading.Monitor.Exit(_structuralLock);
         }
 
-        // 系统间依赖跟踪：组件类型 Id → 最后写入它的 Job（帧内跨系统传播，DOTS EntityDependencyManager 语义）。
-        // 由 SystemRunner 在每个系统结束后按 [Write] 声明维护；CompleteActiveJobs（全量）后清空。
-        private readonly Dictionary<int, TrackedJob> _lastWritePerComponent = new();
-        // 每种组件的读作业在写系统入站时统一合并。读系统可以并行。
-        private readonly Dictionary<int, List<TrackedJob>> _lastReadPerComponent = new();
-
-        // 关系反向索引（target.Id → sources），Add/Remove/级联删除同步维护
-        private RelationIndex _relationIndex = new();
-        // 多实例关系（[RelationshipComponent(Multiple = true)]）正向存储（source → targets 列表）；反向复用 _relationIndex
-        private RelationListStore _relationListStore = new();
-
-
         public EntityManager(bool threadSafe = true)
         {
             _threadSafe = threadSafe;
@@ -538,6 +445,8 @@ namespace EntJoy.ECS
             ChunkJobScheduler.ClearRawChunkScheduleCaches(this);
             _observers?.Clear();
             _observerCount = 0;
+            _addedEntitiesByType.Clear();
+            _removedEntitiesByType.Clear();
             ClearJobTrackingNoLock();
             _entityLocations.Dispose();
             allArchetypes = Array.Empty<Archetype>();
@@ -560,15 +469,6 @@ namespace EntJoy.ECS
                 allArchetypes[i] = null;
             }
             return errors;
-        }
-
-        private void FreeRecycleStack()
-        {
-            if (_recycleStack == null) return;
-            System.Runtime.InteropServices.Marshal.FreeHGlobal((IntPtr)_recycleStack);
-            _recycleStack = null;
-            _recycleCapacity = 0;
-            _recycleCount = 0;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -607,6 +507,7 @@ namespace EntJoy.ECS
             {
                 for (int i = 0; i < archetypeCount; i++)
                     allArchetypes[i]?.ClearAllChangedBitMasks();
+                ClearComponentEvents();
             }
             // 位清零后进入新世代：之后的写入世代一定大于任何清位前的快照值。
             unchecked { _changeVersion++; }

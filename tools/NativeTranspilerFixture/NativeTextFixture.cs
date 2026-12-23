@@ -60,7 +60,7 @@ internal static class NativeTextFixture
     {
         using var world = new World("NativeTextFixture");
         var em = world.EntityManager;
-        StringId title = world.Strings.Intern("铁卫");
+        StringId title = world.Strings.GetOrAdd("铁卫");
         var label = new NativeTextLabel
         {
             Title = title,

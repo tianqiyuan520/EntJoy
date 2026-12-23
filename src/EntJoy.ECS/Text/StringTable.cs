@@ -6,7 +6,7 @@ using System.Text;
 namespace EntJoy.ECS
 {
     /// <summary>
-    /// World 拥有的只增文本表。宿主线程调用；Intern 在表内去重，Resolve 只接受本表发出的 ID。
+    /// World 拥有的只增文本表。宿主线程调用；GetOrAdd 在表内去重，Get 只接受本表发出的 ID。
     /// 数值 ID 在恢复同一 World 快照时保持不变，不同 World 的表互不影响。
     /// </summary>
     public sealed class StringTable
@@ -19,7 +19,7 @@ namespace EntJoy.ECS
 
         public int Count => _strings.Count;
 
-        public StringId Intern(string value)
+        public StringId GetOrAdd(string value)
         {
             ArgumentNullException.ThrowIfNull(value);
             if (_ids.TryGetValue(value, out StringId existing)) return existing;
@@ -40,14 +40,14 @@ namespace EntJoy.ECS
             return id;
         }
 
-        public string Resolve(StringId id)
+        public string Get(StringId id)
         {
-            if (!TryResolve(id, out string value))
+            if (!TryGet(id, out string value))
                 throw new ArgumentOutOfRangeException(nameof(id), "StringId " + id.Value + " is not present in this world's string table.");
             return value;
         }
 
-        public bool TryResolve(StringId id, out string value)
+        public bool TryGet(StringId id, out string value)
         {
             if (id.Value > 0 && id.Value <= _strings.Count)
             {

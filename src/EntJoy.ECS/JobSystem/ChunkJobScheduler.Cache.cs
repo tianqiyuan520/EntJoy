@@ -46,7 +46,7 @@ namespace EntJoy.ECS.JobSystem
         // Dynamic chunk selections reuse the archetype query but own their per-submission payload.
         private static RawChunkScheduleCache GetRawChunkScheduleCache(EntityManager entityManager, QueryBuilder query, int[] requiredComponentTypeIds, out IDisposable lease, bool synchronousLease)
         {
-            if (query.HasRelationshipFilter || query.HasSharedFilter || query.HasChangeFilter)
+            if (query.HasRelationshipFilter || query.HasSharedFilter || query.HasChangeFilter || query.HasStructuralEventFilter)
                 return RetainTransient(BuildRawChunkScheduleCache(entityManager, query, requiredComponentTypeIds), synchronousLease, out lease);
             return GetCached(entityManager, query, requiredComponentTypeIds, static store => store.Raw,
                 BuildRawChunkScheduleCache, synchronousLease, out lease);
@@ -64,7 +64,7 @@ namespace EntJoy.ECS.JobSystem
         private static EntityBatchScheduleCache GetEntityBatchScheduleCache(EntityManager entityManager, QueryBuilder query, int[] requiredComponentTypeIds, out IDisposable lease, bool synchronousLease)
         {
             // Enabled bitmaps are read by the native job after its dependencies complete.
-            if (query.HasRelationshipFilter || query.HasSharedFilter || query.HasChangeFilter)
+            if (query.HasRelationshipFilter || query.HasSharedFilter || query.HasChangeFilter || query.HasStructuralEventFilter)
                 return RetainTransient(BuildEntityBatchScheduleCache(entityManager, query, requiredComponentTypeIds), synchronousLease, out lease);
             return GetCached(entityManager, query, requiredComponentTypeIds, static store => store.Batches,
                 BuildEntityBatchScheduleCache, synchronousLease, out lease);

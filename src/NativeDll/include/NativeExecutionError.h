@@ -5,7 +5,7 @@
 
 namespace EntJoy
 {
-    enum class ExecutionErrorKind : char { Argument = 1, Digits, RoundingMode, Overflow };
+enum class ExecutionErrorKind : char { Argument = 1, Digits, RoundingMode, Overflow, Arithmetic };
     inline constexpr char executionErrorTag = 0x1f;
     struct ExecutionError { ExecutionErrorKind kind; const char* message; };
 

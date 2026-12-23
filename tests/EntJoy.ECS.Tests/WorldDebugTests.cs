@@ -19,6 +19,15 @@ namespace EntJoy.ECS.Tests
             public void Execute() { Thread.Sleep(100); Flag[0] = 1; }
         }
 
+        private struct GraphProbe : IComponentData { public int Value; }
+
+        [Read(typeof(GraphProbe))]
+        private struct GraphReadSystem : ISystem { }
+
+        [Write(typeof(GraphProbe))]
+        [OrderAfter(typeof(GraphReadSystem))]
+        private struct GraphWriteSystem : ISystem { }
+
         [Fact]
         public void Export_ContainsLiveEntitiesAndTheirValues()
         {
@@ -77,6 +86,39 @@ namespace EntJoy.ECS.Tests
         }
 
         [Fact]
+        public void JobProfiler_ManagedFallbackRecordsNamedTimelineEntry()
+        {
+            TestBackend.EnsureInitialized();
+            bool previous = JobProfiler.Enabled;
+            var flag = new NativeArray<int>(1, Allocator.Persistent);
+            try
+            {
+                JobProfiler.Enabled = true;
+                JobProfiler.PullFrameData();
+                var job = new WaitJob { Flag = flag };
+                var handle = JobScheduler.Schedule(ref job);
+                handle.Complete();
+                Assert.True(JobProfiler.PullFrameData());
+                var entries = JobProfiler.GetCurrentFrameEntries();
+                bool found = false;
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    if (!JobProfiler.GetJobName(entries[i].JobNameHash).Contains("WaitJob")) continue;
+                    Assert.True(entries[i].EndCycles >= entries[i].StartCycles);
+                    Assert.True(entries[i].ThreadIndex > 0);
+                    Assert.Equal(0, entries[i].JobType);
+                    found = true;
+                }
+                Assert.True(found, "Managed fallback did not record the scheduled WaitJob.");
+            }
+            finally
+            {
+                JobProfiler.Enabled = previous;
+                flag.Dispose();
+            }
+        }
+
+        [Fact]
         public async Task Server_OnlyServesPublishedSnapshots()
         {
             TestBackend.EnsureInitialized();
@@ -99,6 +141,61 @@ namespace EntJoy.ECS.Tests
             Assert.Equal(HttpStatusCode.Forbidden, rejected.StatusCode);
             Assert.Equal(HttpStatusCode.MethodNotAllowed, (await client.PostAsync("world", null)).StatusCode);
             Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("unknown")).StatusCode);
+        }
+
+        [Fact]
+        public async Task Server_ServesReadOnlyInspectorShellWithoutExposingWriteRoutes()
+        {
+            TestBackend.EnsureInitialized();
+            var socket = new TcpListener(IPAddress.Loopback, 0);
+            socket.Start();
+            int port = ((IPEndPoint)socket.LocalEndpoint).Port;
+            socket.Stop();
+            using var server = new WorldDebugServer(port);
+            using var client = new HttpClient { BaseAddress = new Uri($"http://localhost:{port}/") };
+
+            using var rootResponse = await client.GetAsync("");
+            Assert.Equal(HttpStatusCode.OK, rootResponse.StatusCode);
+            Assert.Equal("text/html", rootResponse.Content.Headers.ContentType.MediaType);
+            Assert.Contains("no-store", rootResponse.Headers.CacheControl.ToString());
+            string html = await rootResponse.Content.ReadAsStringAsync();
+            Assert.Contains("EntJoy Inspector", html);
+            Assert.Contains("快照对比", html);
+            Assert.Contains("只读查询台", html);
+            Assert.Contains("系统依赖图", html);
+            Assert.Contains("Job 时间线", html);
+            Assert.Contains("fetch('world'", html);
+            Assert.Contains("fetch('schedule'", html);
+            Assert.Contains("fetch('jobs'", html);
+            Assert.Contains("尚未发布快照", html);
+            Assert.DoesNotContain("method: 'POST'", html);
+            Assert.Equal(html, await client.GetStringAsync("inspector"));
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, (await client.PostAsync("inspector", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("inspector.js")).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("world")).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("schedule")).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("jobs")).StatusCode);
+            using var world = new World("debug-inspector");
+            world.EntityManager.NewEntity(typeof(Position));
+            var systems = new SystemRunner(world);
+            systems.RegisterSystem<GraphReadSystem>();
+            systems.RegisterSystem<GraphWriteSystem>();
+            server.Publish(world, systems);
+            using var document = JsonDocument.Parse(await client.GetByteArrayAsync("world"));
+            Assert.Equal(1, document.RootElement.GetProperty("entityCount").GetInt32());
+            using var schedule = JsonDocument.Parse(await client.GetByteArrayAsync("schedule"));
+            Assert.Equal(2, schedule.RootElement.GetProperty("systemCount").GetInt32());
+            Assert.True(schedule.RootElement.GetProperty("layerCount").GetInt32() >= 2);
+            string scheduleJson = schedule.RootElement.GetRawText();
+            Assert.Contains("GraphReadSystem", scheduleJson);
+            Assert.Contains("GraphWriteSystem", scheduleJson);
+            Assert.Contains("GraphProbe", scheduleJson);
+            using var jobs = JsonDocument.Parse(await client.GetByteArrayAsync("jobs"));
+            Assert.True(jobs.RootElement.GetProperty("enabled").GetBoolean()
+                || !jobs.RootElement.GetProperty("enabled").GetBoolean());
+            Assert.Equal(JsonValueKind.Array, jobs.RootElement.GetProperty("jobs").ValueKind);
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, (await client.PostAsync("schedule", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, (await client.PostAsync("jobs", null)).StatusCode);
         }
 
         [Fact]

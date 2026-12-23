@@ -12,7 +12,7 @@
     <IsPackable>true</IsPackable>
     <PackageId>EntJoy.Collections</PackageId>
     <Title>EntJoy.Collections</Title>
-    <Description>EntJoy 原生容器与分配器：NativeArray / NativeList / UnsafeList / 原子操作与安全检查句柄。</Description>
+    <Description>EntJoy 原生容器、分配器与生命周期钩子：NativeArray、NativeList、UnsafeList、NativeReference、NativeHashMap、NativeHashSet、NativeQueue、NativeRingQueue 与安全检查句柄。</Description>
     <PackageTags>ecs;native;collections</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>

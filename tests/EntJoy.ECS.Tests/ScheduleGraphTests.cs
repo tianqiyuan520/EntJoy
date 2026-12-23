@@ -100,7 +100,7 @@ namespace EntJoy.ECS.Tests
 
             var layers = graph.GetLayers();
             // 无读写冲突，应该在同一层（并行）
-            Assert.Equal(1, layers.Count);
+            Assert.Single(layers);
             Assert.Equal(2, layers[0].Count);
         }
 
@@ -231,7 +231,7 @@ namespace EntJoy.ECS.Tests
             
             var slot = layers[0][0];
             Assert.Equal(4, slot.ReadComponents.Count);  // Position, Velocity, Health, Armor (去重)
-            Assert.Equal(1, slot.WriteComponents.Count); // Health
+            Assert.Single(slot.WriteComponents); // Health
         }
     }
 }

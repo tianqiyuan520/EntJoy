@@ -45,17 +45,16 @@ public struct OverlapClampJob : IJobParallelFor
 }";
 
         [Fact]
-        public void IndependentStore_GetsOverlapTail()
+        public void IndependentStore_SinFallsBackToScalarLoop()
         {
             var result = GeneratorHarness.EmitFor(IndependentStore);
             _out.WriteLine(result.Cpp);
 
-            Assert.Contains("total_end_ - g_simdWidthInt", result.Cpp);
-            // 读写两个数组同址时不能走重叠尾部，否则重叠 lane 会读到已写回的值
-            Assert.Contains("(const void*)Dst_ptr != (const void*)Src_ptr", result.Cpp);
-            // 别名守卫生效时标量循环必须兜住尾部，所以窄条件是析取式
-            Assert.Contains("(!full_width_ || __count < NSIMD_WIDTH || !(", result.Cpp);
-            Assert.Contains("__simd_exit_tail", result.Cpp);
+            Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+            Assert.Contains("SharpNative_Job_g_OverlapSourceJob_Execute", result.Cpp);
+            Assert.Contains("__ej_view_Dst.Data[index] = std::sin(__ej_view_Src.Data[index]);", result.Cpp);
+            Assert.DoesNotContain("total_end_ - g_simdWidthInt", result.Cpp);
+            Assert.DoesNotContain("__simd_exit_tail", result.Cpp);
         }
 
         private const string PointerAlias = @"
@@ -93,7 +92,7 @@ public struct OverlapPointerJob : IJobParallelFor
             _out.WriteLine(result.Cpp);
 
             Assert.DoesNotContain("total_end_ - g_simdWidthInt", result.Cpp);
-            Assert.Contains("for (int index = simd_end_;", result.Cpp);
+        Assert.Contains("for (int index = autosimdVectorEnd;", result.Cpp);
         }
     }
 }

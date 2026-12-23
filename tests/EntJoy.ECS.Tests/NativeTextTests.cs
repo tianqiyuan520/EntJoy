@@ -36,21 +36,21 @@ namespace EntJoy.ECS.Tests
         {
             using var first = new World("TextFirst");
             using var second = new World("TextSecond");
-            StringId title = first.Strings.Intern("铁卫");
-            Assert.Equal(title, first.Strings.Intern("铁卫"));
+            StringId title = first.Strings.GetOrAdd("铁卫");
+            Assert.Equal(title, first.Strings.GetOrAdd("铁卫"));
             Assert.NotEqual(StringId.None, title);
-            Assert.Equal("铁卫", first.Strings.Resolve(title));
+            Assert.Equal("铁卫", first.Strings.Get(title));
             Assert.Equal(1, first.Strings.Count);
 
-            StringId otherTitle = second.Strings.Intern("弓手");
-            Assert.Equal("铁卫", first.Strings.Resolve(title));
-            Assert.Equal("弓手", second.Strings.Resolve(otherTitle));
+            StringId otherTitle = second.Strings.GetOrAdd("弓手");
+            Assert.Equal("铁卫", first.Strings.Get(title));
+            Assert.Equal("弓手", second.Strings.Get(otherTitle));
             Assert.True(first.Strings.TryGetId("铁卫", out StringId lookup));
             Assert.Equal(title, lookup);
             Assert.False(first.Strings.TryGetId("弓手", out _));
             Assert.Equal(1, second.Strings.Count);
 
-            first.Strings.Intern("只属于第一个 World");
+            first.Strings.GetOrAdd("只属于第一个 World");
             Assert.Equal(2, first.Strings.Count);
             Assert.Equal(1, second.Strings.Count);
         }
@@ -59,14 +59,14 @@ namespace EntJoy.ECS.Tests
         public void StringTable_HandlesEmptyTextAndRejectsInvalidIds()
         {
             using var world = new World("TextInvalid");
-            StringId empty = world.Strings.Intern("");
+            StringId empty = world.Strings.GetOrAdd("");
             Assert.False(empty.IsNone);
-            Assert.Equal("", world.Strings.Resolve(empty));
-            Assert.Throws<ArgumentNullException>(() => world.Strings.Intern(null));
-            Assert.Throws<ArgumentException>(() => world.Strings.Intern("\uD800"));
-            Assert.Throws<ArgumentOutOfRangeException>(() => world.Strings.Resolve(StringId.None));
-            Assert.Throws<ArgumentOutOfRangeException>(() => world.Strings.Resolve(new StringId(999)));
-            Assert.False(world.Strings.TryResolve(new StringId(999), out string resolved));
+            Assert.Equal("", world.Strings.Get(empty));
+            Assert.Throws<ArgumentNullException>(() => world.Strings.GetOrAdd(null));
+            Assert.Throws<ArgumentException>(() => world.Strings.GetOrAdd("\uD800"));
+            Assert.Throws<ArgumentOutOfRangeException>(() => world.Strings.Get(StringId.None));
+            Assert.Throws<ArgumentOutOfRangeException>(() => world.Strings.Get(new StringId(999)));
+            Assert.False(world.Strings.TryGet(new StringId(999), out string resolved));
             Assert.Null(resolved);
         }
 
@@ -117,7 +117,7 @@ namespace EntJoy.ECS.Tests
             var em = world.EntityManager;
             var label = new UnitLabel
             {
-                Title = world.Strings.Intern("铁卫"),
+                Title = world.Strings.GetOrAdd("铁卫"),
                 DebugName = FixedString64.From("IronGuard"),
                 Description = FixedString128.From("守卫北境的三级重装单位"),
             };
@@ -163,8 +163,8 @@ namespace EntJoy.ECS.Tests
         public void Snapshot_RestoresStringTableWithStableIdsAndRollsBackNewEntries()
         {
             using var source = new World("TextSnapshotSource");
-            StringId title = source.Strings.Intern("铁卫");
-            StringId orphan = source.Strings.Intern("未被组件引用");
+            StringId title = source.Strings.GetOrAdd("铁卫");
+            StringId orphan = source.Strings.GetOrAdd("未被组件引用");
             string longText = new('长', 40);
             var label = new UnitLabel
             {
@@ -177,16 +177,16 @@ namespace EntJoy.ECS.Tests
             var snapshot = source.TakeSnapshot();
             int tableCount = source.Strings.Count;
 
-            source.Strings.Intern("快照之后新增");
+            source.Strings.GetOrAdd("快照之后新增");
             source.Restore(snapshot);
             Assert.Equal(tableCount, source.Strings.Count);
             Assert.False(source.Strings.TryGetId("快照之后新增", out _));
-            Assert.Equal("铁卫", source.Strings.Resolve(title));
-            Assert.Equal(orphan, source.Strings.Intern("未被组件引用"));
+            Assert.Equal("铁卫", source.Strings.Get(title));
+            Assert.Equal(orphan, source.Strings.GetOrAdd("未被组件引用"));
             Assert.Equal(longText, source.EntityManager.GetComponent<UnitLabel>(entity).Description.ToString());
 
             using var target = new World("TextSnapshotTarget");
-            target.Strings.Intern("目标原有条目");
+            target.Strings.GetOrAdd("目标原有条目");
             target.EntityManager.NewEntity(typeof(UnitLabel));
             target.Restore(snapshot);
 
@@ -194,10 +194,10 @@ namespace EntJoy.ECS.Tests
             Assert.False(target.Strings.TryGetId("目标原有条目", out _));
             UnitLabel restored = target.EntityManager.GetComponent<UnitLabel>(entity);
             Assert.Equal(title, restored.Title);
-            Assert.Equal("铁卫", target.Strings.Resolve(restored.Title));
+            Assert.Equal("铁卫", target.Strings.Get(restored.Title));
             Assert.Equal("IronGuard", restored.DebugName.ToString());
             Assert.Equal(longText, restored.Description.ToString());
-            Assert.Equal("未被组件引用", target.Strings.Resolve(orphan));
+            Assert.Equal("未被组件引用", target.Strings.Get(orphan));
             Assert.True(target.Strings.TryGetId("铁卫", out StringId targetTitle));
             Assert.Equal(title, targetTitle);
         }
@@ -210,7 +210,7 @@ namespace EntJoy.ECS.Tests
             var entity = em.NewEntity(typeof(UnitLabel));
             em.Set(entity, new UnitLabel
             {
-                Title = world.Strings.Intern("铁卫"),
+                Title = world.Strings.GetOrAdd("铁卫"),
                 DebugName = FixedString64.From("IronGuard"),
                 Description = FixedString128.From("守卫北境"),
             });
@@ -239,13 +239,13 @@ namespace EntJoy.ECS.Tests
         {
             using var world = new World("TextAllocation");
             var em = world.EntityManager;
-            StringId target = world.Strings.Intern("target");
+            StringId target = world.Strings.GetOrAdd("target");
             for (int i = 0; i < 256; i++)
             {
                 var entity = em.NewEntity(typeof(UnitLabel));
                 em.Set(entity, new UnitLabel
                 {
-                    Title = i % 2 == 0 ? target : world.Strings.Intern("other"),
+                    Title = i % 2 == 0 ? target : world.Strings.GetOrAdd("other"),
                     DebugName = FixedString64.From("name"),
                 });
             }

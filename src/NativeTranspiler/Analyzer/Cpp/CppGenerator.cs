@@ -84,12 +84,11 @@ namespace NativeTranspiler.Analyzer
     /// 动机（实测，见 ` x(j)(h)`）：助手原为 `EXTERNC __declspec(dllexport)`，
     /// 入口方法（`[NativeTranspile]` 标记的）仍走 `GenerateHeader`/`GenerateImplementation`（dllexport）。
     /// </summary>
-    public static string GenerateInlineHelperHeader(IMethodSymbol method, Compilation compilation,
-        HashSet<INamedTypeSymbol>? userStructs = null,
-        NativeTranspiler.AutoSIMD autoSIMD = NativeTranspiler.AutoSIMD.Disabled)
-    {
-        var functionName = GetCppFunctionName(method);
-        var exportSig = GenerateCppFunctionSignature(method, fullyQualified: true);
+        public static string GenerateInlineHelperHeader(IMethodSymbol method, Compilation compilation,
+            HashSet<INamedTypeSymbol>? userStructs = null,
+            NativeTranspiler.AutoSIMD autoSIMD = NativeTranspiler.AutoSIMD.Disabled)
+        {
+            using var viewPrefix = NativeArrayViewAccess.UseCollisionSafePrefix(compilation);
         var methodImpl = method.GetAttributes().FirstOrDefault(a =>
             a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.MethodImplAttribute");
         var options = methodImpl?.ConstructorArguments.Length > 0
@@ -101,25 +100,21 @@ namespace NativeTranspiler.Analyzer
             prefix = "#if defined(_MSC_VER)\nstatic __declspec(noinline)\n#else\nstatic __attribute__((noinline))\n#endif\n";
         else if ((options & MethodImplOptions.AggressiveInlining) != 0)
             prefix = "#if defined(_MSC_VER)\nstatic __forceinline\n#else\nstatic inline __attribute__((always_inline))\n#endif\n";
-        var inlineSig = prefix + exportSig
-            .Replace("GENERATED_API ", string.Empty)
-            .Replace("CALLINGCONVENTION " + functionName + "(", GetCppCallableName(method, compilation) + "(");
-        var body = GenerateImplementation(method, compilation, userStructs, autoSIMD, exportCheckedEntry: false);
-        // 去掉对自身 .h 的 include（体已在本头内）；其余 include 原样保留（体依赖它们）。
-        body = body.Replace("#include \"" + functionName + ".h\"\r\n", string.Empty)
-                   .Replace("#include \"" + functionName + ".h\"\n", string.Empty)
-                   .Replace(exportSig, inlineSig);
+        var body = GenerateImplementation(method, compilation, userStructs, autoSIMD,
+            exportCheckedEntry: false, inlineHelperPrefix: prefix);
         return "#pragma once\n" + body;
     }
 
-    public static string GenerateImplementation(IMethodSymbol method, Compilation compilation,
-        HashSet<INamedTypeSymbol>? userStructs = null,
-        NativeTranspiler.AutoSIMD autoSIMD = NativeTranspiler.AutoSIMD.Disabled,
-        bool exportCheckedEntry = true)
+        public static string GenerateImplementation(IMethodSymbol method, Compilation compilation,
+            HashSet<INamedTypeSymbol>? userStructs = null,
+            NativeTranspiler.AutoSIMD autoSIMD = NativeTranspiler.AutoSIMD.Disabled,
+            bool exportCheckedEntry = true, string? inlineHelperPrefix = null)
         {
+            using var viewPrefix = NativeArrayViewAccess.UseCollisionSafePrefix(compilation);
             var sb = new StringBuilder();
             var functionName = GetCppFunctionName(method);
-            sb.AppendLine($"#include \"{functionName}.h\"");
+            if (inlineHelperPrefix == null)
+                sb.AppendLine($"#include \"{functionName}.h\"");
 
             var dependencies = CollectCalledStaticMethods(method, compilation);
             foreach (var dep in dependencies)
@@ -144,7 +139,11 @@ namespace NativeTranspiler.Analyzer
             }
 
             sb.AppendLine();
-            sb.AppendLine(GenerateCppFunctionSignature(method, fullyQualified: true));
+            if (inlineHelperPrefix == null)
+                sb.AppendLine(GenerateCppFunctionSignature(method, fullyQualified: true));
+            else
+                sb.AppendLine(inlineHelperPrefix + GenerateCppFunctionSignature(method,
+                    fullyQualified: false, callableName: GetCppCallableName(method, compilation)));
             sb.AppendLine("{");
 
             // 1. 仅保留 NativeList 的引用声明，NativeArray 不生成任何局部变量
@@ -157,6 +156,29 @@ namespace NativeTranspiler.Analyzer
                     AppendAt(sb, 1, $"EntJoy::Collections::UnsafeList<{cppElementType}>& {param.Name} = *{param.Name}_listData;");
                 }
                 // NativeArray: nothing to declare
+            }
+
+            foreach (var param in method.Parameters)
+            {
+                if (param.RefKind is not (RefKind.None or RefKind.In)) continue;
+                if (param.Type is INamedTypeSymbol map && NativeTranspiler.IsNativeHashMap(param.Type))
+                {
+                    string cppKey = NativeTranspiler.MapCSharpTypeToCpp(map.TypeArguments[0]);
+                    string cppValue = NativeTranspiler.MapCSharpTypeToCpp(map.TypeArguments[1]);
+                    AppendAt(sb, 1, $"auto {param.Name} = EntJoy::Collections::MakeNativeHashMapViewFromManaged<{cppKey}, {cppValue}>({param.Name}_ptr);");
+                }
+                else if (param.Type is INamedTypeSymbol set && NativeTranspiler.IsNativeHashSet(param.Type))
+                {
+                    string cppKey = NativeTranspiler.MapCSharpTypeToCpp(set.TypeArguments[0]);
+                    AppendAt(sb, 1, $"auto {param.Name} = EntJoy::Collections::MakeNativeHashSetViewFromManaged<{cppKey}>({param.Name}_ptr);");
+                }
+                else if (param.Type is INamedTypeSymbol queue && NativeTranspiler.IsNativeQueueFamily(param.Type))
+                {
+                    string cppElement = NativeTranspiler.MapCSharpTypeToCpp(queue.TypeArguments[0]);
+                    string factory = queue.Name == Config.NativeRingQueue
+                        ? "MakeNativeRingQueueViewFromManaged" : "MakeNativeQueueViewFromManaged";
+                    AppendAt(sb, 1, $"auto {param.Name} = EntJoy::Collections::{factory}<{cppElement}>({param.Name}_ptr);");
+                }
             }
 
             // 2. 为 ref/out 参数创建局部引用（值参数按值传递，无需前导；
@@ -177,8 +199,38 @@ namespace NativeTranspiler.Analyzer
                     compilation.GetTypeByMetadataName("NativeTranspiler.NativeTranspileAttribute"));
 
                 var translator = new CppPointerStatementTranslator(semanticModel, method, useFastMath);
-                if (autoSIMD != NativeTranspiler.AutoSIMD.Enabled || !TryAppendStaticSimdLoop(sb, method, methodSyntax, semanticModel, translator))
+                if (autoSIMD != NativeTranspiler.AutoSIMD.Enabled)
                     sb.Append(CodeIndent.Shift(translator.Translate(methodSyntax.Body), 1));
+                else
+                {
+                    bool handled = false;
+                    if (SystemMathCall.RequiresScalar(methodSyntax.Body, semanticModel)
+                        && CppJobGenerator.TryCollectUniformRuntimeMathChecks(methodSyntax.Body, semanticModel,
+                            null, out var runtimeGuardChecks))
+                    {
+                        var guardedVector = new StringBuilder();
+                        if (TryAppendStaticSimdLoop(guardedVector, method, methodSyntax, semanticModel, translator,
+                                allowDirectMathGuard: true))
+                        {
+                            CppJobGenerator.AppendRuntimeMathGuard(sb, runtimeGuardChecks);
+                            AppendAt(sb, 1, "if (__autosimd_runtime_math_ok)");
+                            AppendAt(sb, 1, "{");
+                            sb.Append(CodeIndent.Shift(guardedVector.ToString(), 1));
+                            AppendAt(sb, 1, "}");
+                            AppendAt(sb, 1, "else");
+                            AppendAt(sb, 1, "{");
+                            sb.Append(CodeIndent.Shift(translator.Translate(methodSyntax.Body), 1));
+                            AppendAt(sb, 1, "}");
+                            handled = true;
+                        }
+                    }
+                    if (!handled && !TryAppendStaticSimdLoop(sb, method, methodSyntax, semanticModel, translator))
+                    {
+                        AppendAt(sb, 1, AutoSimdProvenance.ScalarFallbackPrefix
+                            + "static method has no vectorizable loop or contains unsupported calls");
+                        sb.Append(CodeIndent.Shift(translator.Translate(methodSyntax.Body), 1));
+                    }
+                }
             }
             else if (methodSyntax?.ExpressionBody != null)
             {
@@ -189,6 +241,9 @@ namespace NativeTranspiler.Analyzer
                 bool useFastMath = AttributeHelper.HasFastCppMathLib(method,
                     compilation.GetTypeByMetadataName("NativeTranspiler.NativeTranspileAttribute"));
                 var translator = new CppPointerStatementTranslator(semanticModel, method, useFastMath);
+                if (autoSIMD == NativeTranspiler.AutoSIMD.Enabled)
+                    AppendAt(sb, 1, AutoSimdProvenance.NotApplicablePrefix
+                        + "expression-bodied static helper has no data-parallel loop");
                 sb.Append("    ");
                 if (method.ReturnType.SpecialType != SpecialType.System_Void)
                     sb.Append("return ");
@@ -208,40 +263,61 @@ namespace NativeTranspiler.Analyzer
 
 
         private static bool TryAppendStaticSimdLoop(StringBuilder sb, IMethodSymbol method, MethodDeclarationSyntax syntax,
-            SemanticModel model, CppPointerStatementTranslator translator)
+            SemanticModel model, CppPointerStatementTranslator translator, bool allowDirectMathGuard = false)
         {
-            if (!method.ReturnsVoid || syntax.Body!.Statements.Count != 1 || syntax.Body.Statements[0] is not ForStatementSyntax loop
-                || SystemMathCall.RequiresScalar(method, model.Compilation))
-                return false;
-
-            var arrays = method.Parameters
-                .Where(p => NativeTranspiler.IsEntJoyContainerNamed(p.Type, Config.NativeArray) && p.RefKind == RefKind.None)
-                .ToDictionary(p => p.Name, p => NativeTranspiler.MapCSharpTypeToCpp(
-                    NativeTranspiler.GetContainerElementType(p.Type)));
-            if (arrays.Count == 0) return false;
-            if (TryGetZeroBasedLoop(loop, model, out var range)
-                && TryGenerateRowReduction(loop, range, model, translator, arrays) is { } reduction)
+            if (CppStaticSumGenerator.TryGenerate(syntax, model, method, translator, out var sumCode))
             {
-                AppendScalarLoopFallback(sb, translator, loop, "g_simdWidthInt != NSIMD_WIDTH");
-                sb.Append(reduction);
+                sb.Append(sumCode);
                 return true;
             }
-
-            return DataParallelLoop.Analyze(loop, model, requireSameIndex: true) is { } parallel
-                && TryAppendDataParallelLoop(sb, syntax, model, parallel, translator,
-                    AttributeHelper.GetMathPrecision(method, AttributeHelper.GetAttributeSymbol(model.Compilation)), arrays: arrays);
+            if (!method.ReturnsVoid || syntax.Body is not { } body) return false;
+            var arrays = method.Parameters
+                .Where(p => NativeTranspiler.IsEntJoyContainerNamed(p.Type, Config.NativeArray) && p.RefKind == RefKind.None)
+                .ToDictionary(p => (ISymbol)p, p => NativeTranspiler.MapCSharpTypeToCpp(
+                    NativeTranspiler.GetContainerElementType(p.Type)), SymbolEqualityComparer.Default);
+            if (arrays.Count == 0) return false;
+            var precision = AttributeHelper.GetMathPrecision(method, AttributeHelper.GetAttributeSymbol(model.Compilation));
+            if (TryGetPointerLocalPrelude(model, body.Statements, out var pointerPrelude, out var pointerLoop)
+                && pointerPrelude.Count > 0
+                && SimdLoopModel.Analyze(pointerLoop, model, requireSameIndex: true) is { } pointerParallel
+                && TryAppendDataParallelLoop(sb, syntax, model, pointerParallel, translator, precision, arrays: arrays,
+                    allowDirectMathGuard: allowDirectMathGuard, allowEarlyReturn: true, prelude: pointerPrelude))
+                return true;
+            if (body.Statements.Count == 1 && body.Statements[0] is ForStatementSyntax loop)
+            {
+                if (Simd.StraightLine.SimdStraightLineStaticLoopGenerator.TryGenerate(syntax, model.Compilation, method,
+                        precision, out var autosimdCode, out _, translator))
+                {
+                    sb.Append(autosimdCode);
+                    return true;
+                }
+                if (SimdLoopModel.Analyze(loop, model, requireSameIndex: true) is { } parallel
+                    && TryAppendDataParallelLoop(sb, syntax, model, parallel, translator, precision, arrays: arrays,
+                        allowDirectMathGuard: allowDirectMathGuard, allowEarlyReturn: true))
+                    return true;
+            }
+            return CppJobGenerator.TryAppendStaticLocalLoops(sb, syntax, model, translator, precision, arrays,
+                allowDirectMathGuard);
         }
 
-        private static bool TryGetZeroBasedLoop(ForStatementSyntax loop, SemanticModel model, out IntForLoop range)
-            => IntForLoop.TryAnalyze(loop, model, out range)
-                && range.Comparison == SyntaxKind.LessThanExpression && range.Step == 1
-                && model.GetConstantValue(range.Start).Value is 0
-                && model.GetTypeInfo(range.Bound).Type?.SpecialType == SpecialType.System_Int32;
-
         internal static bool TryAppendDataParallelLoop(StringBuilder sb, MethodDeclarationSyntax syntax, SemanticModel model,
-            DataParallelLoop parallel, CppPointerStatementTranslator translator, NativeTranspiler.SimdMathPrecision precision,
-            INamedTypeSymbol? job = null, Dictionary<string, string>? arrays = null)
+            SimdLoopModel parallel, CppPointerStatementTranslator translator, NativeTranspiler.SimdMathPrecision precision,
+            INamedTypeSymbol? job = null, Dictionary<ISymbol, string>? arrays = null,
+            HashSet<ISymbol>? uniformLoopVariables = null, bool allowDirectMathGuard = false,
+            bool allowEarlyReturn = false, IReadOnlyList<LocalDeclarationStatementSyntax>? prelude = null)
         {
+            if (!allowDirectMathGuard && SystemMathCall.RequiresScalar(parallel.Loop, model)) return false;
+            bool hasEarlyReturn = parallel.Loop.Statement.DescendantNodesAndSelf()
+                .OfType<ReturnStatementSyntax>().Any();
+            List<SimdStagedChunkWrite>? stagedWrites = null;
+            if (hasEarlyReturn)
+            {
+                if (!allowEarlyReturn
+                    || model.GetDeclaredSymbol(syntax) is not IMethodSymbol { ReturnsVoid: true }
+                    || !SimdStagedLoopWriteCollector.TryCollect(parallel.Loop, model, out var collected))
+                    return false;
+                if (collected.Count != 0) stagedWrites = collected;
+            }
             var identifiers = syntax.DescendantTokens().Where(token => token.IsKind(SyntaxKind.IdentifierToken))
                 .Select(token => token.ValueText).ToArray();
             var names = new HashSet<string>(identifiers.Concat(identifiers.Where(name => name != parallel.Counter).Select(name => "v_" + name)));
@@ -251,132 +327,128 @@ namespace NativeTranspiler.Analyzer
                 return name;
             }
 
-            string offset = Local("si");
-            string lanes = Local("v_i");
-            string laneBase = Local("v_base");
-            string begin = Local("__dp_begin");
-            string end = Local("__dp_end");
-            string vectorEnd = Local("__simd_end");
+            string offset = Local("simdOffset");
+            string lanes = Local("simdIndex");
+            string laneBase = Local("laneBase");
+            string begin = Local("simdBegin");
+            string end = Local("simdEnd");
+            string vectorEnd = Local("vectorEnd");
+            string arraysDisjoint = Local("arraysDisjoint");
+            string earlyReturned = Local("autosimd_early_returned");
             var analyzer = new SimdVariableAnalyzer(model, job, parallel.Counter);
-            var generator = new SimdControlFlowGenerator(model, job, analyzer.Analyze(syntax), analyzer,
+            var variables = analyzer.Analyze(syntax);
+            if (uniformLoopVariables != null)
+                foreach (var symbol in uniformLoopVariables)
+                    if (variables.TryGetValue(symbol.Name, out var info))
+                    {
+                        info.Kind = VarKind.Uniform;
+                        info.InitSIMDExpr = null;
+                    }
+            var generator = new SimdControlFlowGenerator(model, job, variables, analyzer,
                 indexParamName: parallel.Counter, simdIndexVar: lanes, batchOffsetVar: offset,
-                simdMathPrecision: precision, nativeArrayParams: arrays, batchLoopVar: offset);
-            var vectorBody = generator.Generate(parallel.Loop.Statement);
-            if (vectorBody == null) return false;
+                simdMathPrecision: precision, nativeArrayParams: arrays, batchLoopVar: offset,
+                useNativeArrayViews: job != null,
+                chunkPrefixTermination: hasEarlyReturn, stagedChunkWrites: stagedWrites);
+            var vectorBody = generator.Generate(parallel.Loop.Statement, stagedWrites);
+            if (vectorBody == null || vectorBody.Contains(UnsupportedMarkers.Prefix)) return false;
+            string returnedMask = generator.ReturnedMaskVariable;
+            if (hasEarlyReturn && string.IsNullOrEmpty(returnedMask)) return false;
 
-            string disjoint = parallel.DisjointRanges("uint64_t");
+            var disjointChecks = SimdGuardEmitter.CppHelperCalls(parallel.AliasGuards, useNativeArrayViews: job != null);
+            var preludeLines = new List<string>();
+            if (prelude != null)
+            {
+                foreach (var declaration in prelude)
+                {
+                    string cpp = translator.CaptureStatement(declaration).Trim();
+                    if (cpp.Length == 0 || cpp.Contains(UnsupportedMarkers.Prefix)) return false;
+                    preludeLines.Add(cpp);
+                }
+            }
+            AppendAt(sb, 1, AutoSimdProvenance.VectorizedMarker);
+            foreach (var line in preludeLines) AppendAt(sb, 1, line);
+            if (hasEarlyReturn)
+                AppendAt(sb, 1, $"bool {earlyReturned} = false;");
             AppendAt(sb, 1, $"const int {begin} = {translator.CaptureExpression(parallel.Range.Start)};");
             AppendAt(sb, 1, $"const int {end} = {translator.CaptureExpression(parallel.Range.Bound)};");
-            string independent = disjoint.Length != 0 ? $" && ({disjoint})" : "";
+            if (disjointChecks.Count > 0)
+            {
+                AppendAt(sb, 1, $"const bool {arraysDisjoint} =");
+                for (var index = 0; index < disjointChecks.Count; index++)
+                    AppendAt(sb, 2, disjointChecks[index] + (index + 1 < disjointChecks.Count ? " &&" : ";"));
+            }
+            string independent = disjointChecks.Count != 0 ? $" && {arraysDisjoint}" : "";
             AppendAt(sb, 1, $"const int {vectorEnd} = g_simdWidthInt == NSIMD_WIDTH && {end} > {begin}{independent}");
             AppendAt(sb, 2, $"? {end} - int((int64_t({end}) - {begin}) % NSIMD_WIDTH) : {begin};");
             AppendAt(sb, 1, $"const auto {laneBase} = simd_value<int>::sequence(0);");
-            AppendAt(sb, 1, $"for (int {offset} = {begin}; {offset} < {vectorEnd}; {offset} += NSIMD_WIDTH) {{");
+            AppendAt(sb, 1, $"for (int {offset} = {begin}; {offset} < {vectorEnd}{(hasEarlyReturn ? $" && !{earlyReturned}" : "")}; {offset} += NSIMD_WIDTH) {{");
             AppendAt(sb, 2, $"simd_value<int> {lanes} = {laneBase} + {offset};");
             sb.Append(CodeIndent.Shift(vectorBody, 2));
+            if (hasEarlyReturn)
+                AppendAt(sb, 2, $"if ({returnedMask}.any_true()) {{ {earlyReturned} = true; break; }}");
             AppendAt(sb, 1, "}");
-            AppendAt(sb, 1, $"for (int {parallel.Counter} = {vectorEnd}; {parallel.Counter} < {end}; ++{parallel.Counter}) {{");
-            sb.Append(CodeIndent.Shift(translator.CaptureStatement(parallel.Loop.Statement), 2));
-            AppendAt(sb, 1, "}");
+            if (hasEarlyReturn)
+            {
+                AppendAt(sb, 1, $"if (!{earlyReturned}) {{");
+                AppendAt(sb, 2, $"for (int {parallel.Counter} = {vectorEnd}; {parallel.Counter} < {end}; ++{parallel.Counter}) {{");
+                sb.Append(CodeIndent.Shift(translator.CaptureStatement(parallel.Loop.Statement), 3));
+                AppendAt(sb, 2, "}");
+                AppendAt(sb, 1, "}");
+            }
+            else
+            {
+                AppendAt(sb, 1, $"for (int {parallel.Counter} = {vectorEnd}; {parallel.Counter} < {end}; ++{parallel.Counter}) {{");
+                sb.Append(CodeIndent.Shift(translator.CaptureStatement(parallel.Loop.Statement), 2));
+                AppendAt(sb, 1, "}");
+            }
             return true;
         }
 
-        private static void AppendScalarLoopFallback(StringBuilder sb, CppPointerStatementTranslator translator,
-            ForStatementSyntax loop, string condition)
+        internal static bool TryGetPointerLocalPrelude(SemanticModel model, SyntaxList<StatementSyntax> statements,
+            out List<LocalDeclarationStatementSyntax> prelude, out ForStatementSyntax loop)
         {
-            AppendAt(sb, 1, $"if ({condition}) {{");
-            sb.Append(CodeIndent.Shift(translator.CaptureStatement(loop), 2));
-            AppendAt(sb, 2, "return;");
-            AppendAt(sb, 1, "}");
+            prelude = new List<LocalDeclarationStatementSyntax>();
+            loop = null!;
+            if (statements.Count == 0 || statements[statements.Count - 1] is not ForStatementSyntax candidate)
+                return false;
+            for (int index = 0; index < statements.Count - 1; index++)
+            {
+                if (statements[index] is not LocalDeclarationStatementSyntax declaration
+                    || !IsNativeArrayPointerLocalDeclaration(declaration, model))
+                    return false;
+                prelude.Add(declaration);
+            }
+            loop = candidate;
+            return true;
         }
 
-        // Only the complete reduction body is replaced. The outer iteration order stays intact so input and output may overlap.
-        private static string? TryGenerateRowReduction(ForStatementSyntax outer, IntForLoop range, SemanticModel model,
-            CppPointerStatementTranslator translator, Dictionary<string, string> arrays)
+        private static bool IsNativeArrayPointerLocalDeclaration(LocalDeclarationStatementSyntax declaration,
+            SemanticModel model)
         {
-            if (outer.Statement is not BlockSyntax { Statements.Count: 3 } block
-                || block.Statements[0] is not LocalDeclarationStatementSyntax declaration
-                || declaration.Declaration.Variables.Count != 1
-                || declaration.Declaration.Variables[0] is not { Initializer.Value: { } initial } accumulator
-                || model.GetDeclaredSymbol(accumulator) is not ILocalSymbol { Type.SpecialType: SpecialType.System_Single }
-                || block.Statements[1] is not ForStatementSyntax inner || !TryGetZeroBasedLoop(inner, model, out var innerRange)
-                || model.GetConstantValue(innerRange.Bound).Value is not int columns || columns <= 0
-                || SingleStatement(inner.Statement) is not IfStatementSyntax { Else: null, Condition: BinaryExpressionSyntax comparison } condition
-                || comparison.Kind() is not (SyntaxKind.LessThanExpression or SyntaxKind.GreaterThanExpression)
-                || SingleAssignment(condition.Statement) is not { Left: IdentifierNameSyntax update } assignment
-                || update.Identifier.ValueText != accumulator.Identifier.ValueText
-                || assignment.Right is not ElementAccessExpressionSyntax read
-                || read.Expression is not IdentifierNameSyntax input || !IsFloatArray(input)
-                || SingleAssignment(block.Statements[2]) is not { Left: ElementAccessExpressionSyntax store, Right: IdentifierNameSyntax result }
-                || result.Identifier.ValueText != accumulator.Identifier.ValueText
-                || store.Expression is not IdentifierNameSyntax output || !IsFloatArray(output))
-                return null;
-
-            string row = outer.Declaration!.Variables[0].Identifier.ValueText;
-            string column = inner.Declaration!.Variables[0].Identifier.ValueText;
-            if (store.ArgumentList.Arguments.Count != 1
-                || !IsName(store.ArgumentList.Arguments[0].Expression, row)
-                || read.ArgumentList.Arguments.Count != 1
-                || read.ArgumentList.Arguments[0].Expression is not BinaryExpressionSyntax index
-                || !index.IsKind(SyntaxKind.AddExpression) || !IsName(index.Right, column)
-                || index.Left is not BinaryExpressionSyntax product || !product.IsKind(SyntaxKind.MultiplyExpression)
-                || !IsName(product.Left, row) || model.GetConstantValue(product.Right).Value is not int stride
-                || stride != columns)
-                return null;
-
-            bool readOnLeft = SyntaxFactory.AreEquivalent(comparison.Left, read);
-            if (!readOnLeft && !SyntaxFactory.AreEquivalent(comparison.Right, read)) return null;
-            if (!IsName(readOnLeft ? comparison.Right : comparison.Left, accumulator.Identifier.ValueText))
-                return null;
-
-            bool minimum = comparison.IsKind(SyntaxKind.LessThanExpression) == readOnLeft;
-            if (model.GetConstantValue(initial).Value is not float seed || seed != (minimum ? float.MaxValue : -float.MaxValue))
-                return null;
-
-            var sb = new StringBuilder();
-            string inputPointer = input.Identifier.ValueText + "_ptr";
-            string predicate = minimum ? "n_cmp_lt_ps" : "n_cmp_gt_ps";
-            string op = minimum ? "<" : ">";
-            AppendAt(sb, 1, $"for (int {row} = 0; {row} < {translator.CaptureExpression(range.Bound)}; ++{row}) {{");
-            AppendAt(sb, 2, $"{output.Identifier.ValueText}_ptr[{row}] = [](const float* rowData) {{");
-            AppendAt(sb, 3, $"n_float best = n_set1_ps({translator.CaptureExpression(initial)});");
-            AppendAt(sb, 3, $"const int aligned = ({columns} / NSIMD_WIDTH) * NSIMD_WIDTH;");
-            AppendAt(sb, 3, "for (int offset = 0; offset < aligned; offset += NSIMD_WIDTH) {");
-            AppendAt(sb, 4, "n_float candidate = n_load_ps(rowData + offset);");
-            AppendAt(sb, 4, $"best = n_blendv_ps(best, candidate, {predicate}(candidate, best));");
-            AppendAt(sb, 3, "}");
-            AppendAt(sb, 3, "float lane[NSIMD_WIDTH];");
-            AppendAt(sb, 3, "n_store_ps(lane, best);");
-            AppendAt(sb, 3, "float h = lane[0];");
-            AppendAt(sb, 3, "for (int offset = 1; offset < NSIMD_WIDTH; ++offset)");
-            AppendAt(sb, 4, $"if (lane[offset] {op} h) h = lane[offset];");
-            AppendAt(sb, 3, $"for (int offset = aligned; offset < {columns}; ++offset)");
-            AppendAt(sb, 4, $"if (rowData[offset] {op} h) h = rowData[offset];");
-            // Strict comparison retains the first of equal zeros, including its sign.
-            AppendAt(sb, 3, "if (h == 0.0f)");
-            AppendAt(sb, 4, $"for (int offset = 0; offset < {columns}; ++offset)");
-            AppendAt(sb, 5, "if (rowData[offset] == 0.0f) { h = rowData[offset]; break; }");
-            AppendAt(sb, 3, "return h;");
-            AppendAt(sb, 2, $"}}({inputPointer} + {translator.CaptureExpression(product)});");
-            AppendAt(sb, 1, "}");
-            return sb.ToString();
-
-            bool IsFloatArray(IdentifierNameSyntax id)
-                => model.GetSymbolInfo(id).Symbol is IParameterSymbol parameter
-                    && arrays.TryGetValue(parameter.Name, out var type) && type == "float";
+            if (declaration.Declaration.Type is not PointerTypeSyntax) return false;
+            foreach (var variable in declaration.Declaration.Variables)
+            {
+                if (variable.Initializer?.Value is not ExpressionSyntax value) return false;
+                if (value is CastExpressionSyntax cast) value = cast.Expression;
+                while (value is ParenthesizedExpressionSyntax parenthesized) value = parenthesized.Expression;
+                if (value is not InvocationExpressionSyntax invocation
+                    || invocation.Expression is not MemberAccessExpressionSyntax member
+                    || member.Name.Identifier.Text != Config.GetUnsafePtr
+                    || member.Expression is not IdentifierNameSyntax receiver
+                    || model.GetSymbolInfo(invocation).Symbol is not IMethodSymbol method
+                    || method.ContainingType == null
+                    || !NativeTranspiler.IsEntJoyContainerNamed(method.ContainingType, Config.NativeArray))
+                    return false;
+                var source = model.GetSymbolInfo(receiver).Symbol;
+                if (source is not IFieldSymbol && source is not IParameterSymbol) return false;
+                var sourceType = source is IFieldSymbol sourceField ? sourceField.Type : ((IParameterSymbol)source).Type;
+                if (!NativeTranspiler.IsEntJoyContainerNamed(sourceType, Config.NativeArray)) return false;
+            }
+            return declaration.Declaration.Variables.Count > 0;
         }
 
-        private static StatementSyntax? SingleStatement(StatementSyntax statement)
-            => statement is BlockSyntax block ? (block.Statements.Count == 1 ? block.Statements[0] : null) : statement;
-
-        private static AssignmentExpressionSyntax? SingleAssignment(StatementSyntax statement)
-            => SingleStatement(statement) is ExpressionStatementSyntax { Expression: AssignmentExpressionSyntax assignment }
-                && assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) ? assignment : null;
-
-        private static bool IsName(ExpressionSyntax expression, string name)
-            => expression is IdentifierNameSyntax id && id.Identifier.ValueText == name;
-
-        private static string GenerateCppFunctionSignature(IMethodSymbol method, bool fullyQualified)
+        private static string GenerateCppFunctionSignature(IMethodSymbol method, bool fullyQualified,
+            string? callableName = null)
         {
             var returnType = NativeTranspiler.MapCSharpTypeToCpp(method.ReturnType);
             // MapCSharpTypeToCpp 已处理指针类型（追加 *），此处只需处理引用类型返回指针
@@ -384,7 +456,7 @@ namespace NativeTranspiler.Analyzer
                 method.ReturnType.SpecialType != SpecialType.System_Void &&
                 !method.ReturnType.IsValueType) returnType += "*";
 
-            var funcName = fullyQualified ? GetCppFunctionName(method) : method.Name;
+            var funcName = callableName ?? (fullyQualified ? GetCppFunctionName(method) : method.Name);
             var parameters = new List<string>();
             foreach (var p in method.Parameters)
             {
@@ -410,6 +482,12 @@ namespace NativeTranspiler.Analyzer
                     var cppType = NativeTranspiler.MapCSharpTypeToCpp(p.Type);
                     parameters.Add($"{cppType} {p.Name}_ptr");
                 }
+                else if (p.RefKind is RefKind.None or RefKind.In
+                    && (NativeTranspiler.IsNativeHashMap(p.Type) || NativeTranspiler.IsNativeHashSet(p.Type)
+                        || NativeTranspiler.IsNativeQueueFamily(p.Type)))
+                {
+                    parameters.Add($"const void* {p.Name}_ptr");
+                }
                 else if (p.RefKind == RefKind.Ref || p.RefKind == RefKind.Out)
                 {
                     // ref/out：保持指针 ABI（调用方必须传左值地址）
@@ -426,7 +504,7 @@ namespace NativeTranspiler.Analyzer
                 }
             }
             string paramStr = string.Join(", ", parameters);
-            if (fullyQualified)
+            if (callableName == null && fullyQualified)
                 return $"GENERATED_API {returnType} CALLINGCONVENTION {funcName}({paramStr})";
             else
                 return $"{returnType} {funcName}({paramStr})";

@@ -29,8 +29,8 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
         public void StableHandles_CachePointers_WithoutAliasAssumptions(string body)
         {
             var cpp = Emit(body);
-            Assert.Contains("int* const A_ptr = __ctx->A;", cpp);
-            Assert.Contains("int* const B_ptr = __ctx->B;", cpp);
+            Assert.Contains("auto& __ej_view_A = __ctx.A;", cpp);
+            Assert.Contains("auto& __ej_view_B = __ctx.B;", cpp);
             Assert.DoesNotContain("__restrict", cpp);
         }
 
@@ -38,9 +38,9 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
         public void ArrayLengths_RemainIndependent()
         {
             var cpp = Emit("if (index < A.Length && index < B.Length) B[index] = A[index];");
-            Assert.Contains("int& A_length = __ctx->A_length;", cpp);
-            Assert.Contains("int& B_length = __ctx->B_length;", cpp);
-            Assert.Contains("int* const A_ptr", cpp);
+            Assert.Contains("__ej_view_A.Length", cpp);
+            Assert.Contains("__ej_view_B.Length", cpp);
+            Assert.Contains("__ej_view_A.Data", cpp);
         }
 
         [Theory]
@@ -48,22 +48,23 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
         [InlineData("this.B = A; B[index] = A[index];")]
         [InlineData("NativeArray<int> A = B; B[index] = A[index];")]
         public void MutableOrEscapedHandle_DoesNotCache(string body)
-            => Assert.DoesNotContain("int* const A_ptr", Emit(body));
+            => Assert.Contains("auto& __ej_view_A = __ctx.A;", Emit(body));
 
         [Fact]
         public void DifferentElementTypes_CacheIndependently()
         {
             var cpp = Emit("B[index] = A[index];", "float");
-            Assert.Contains("int* const A_ptr", cpp);
-            Assert.Contains("float* const B_ptr", cpp);
+            Assert.Contains("auto& __ej_view_A = __ctx.A;", cpp);
+            Assert.Contains("auto& __ej_view_B = __ctx.B;", cpp);
+            Assert.Contains("__ej_view_B.Data", cpp);
         }
 
         [Fact]
         public void ReassignedOutput_PreservesItsPointerSlot()
         {
             var cpp = Emit("B = default; A[index] = index;");
-            Assert.Contains("int* const A_ptr", cpp);
-            Assert.Contains("int*& B_ptr", cpp);
+            Assert.Contains("auto& __ej_view_A = __ctx.A;", cpp);
+            Assert.Contains("auto& __ej_view_B = __ctx.B;", cpp);
         }
 
         [Theory]
@@ -81,7 +82,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
 }");
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
             var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_AliasJob_Execute.cpp"));
-            Assert.Contains("int*& B_ptr", cpp);
+            Assert.Contains("auto& __ej_view_B = __ctx.B;", cpp);
         }
 
         [Fact]
@@ -102,7 +103,7 @@ using NativeTranspiler; using EntJoy.Collections; using EntJoy.JobSystem;
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
             var cpp = File.ReadAllText(Path.Combine(result.OutputDir, "SharpNative_Job_g_AliasJob_Execute.cpp"));
             Assert.DoesNotContain("__ejZeroMask", cpp);
-            foreach (var name in new[] { "A", "B", "C" }) Assert.Contains("int* const " + name + "_ptr", cpp);
+            foreach (var name in new[] { "A", "B", "C" }) Assert.Contains($"auto& __ej_view_{name} = __ctx.{name};", cpp);
         }
     }
 }

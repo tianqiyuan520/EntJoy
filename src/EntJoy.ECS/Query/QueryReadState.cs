@@ -39,13 +39,13 @@ namespace EntJoy.ECS
     {
         private QueryBorrowToken _current;
         private long _generation;
-        private volatile bool _disposed;
+        private bool _disposed;
 
         internal QueryBorrowToken Borrow()
         {
             while (true)
             {
-                if (_disposed) throw InvalidatedException();
+                if (Volatile.Read(ref _disposed)) throw InvalidatedException();
                 long generation = Volatile.Read(ref _generation);
                 var token = Volatile.Read(ref _current);
                 if (token != null && token.Generation == generation)
@@ -93,12 +93,12 @@ namespace EntJoy.ECS
 
         internal void Dispose()
         {
-            _disposed = true;
+            Volatile.Write(ref _disposed, true);
             Invalidate();
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        internal Exception InvalidatedException() => _disposed
+        internal Exception InvalidatedException() => Volatile.Read(ref _disposed)
             ? new ObjectDisposedException(nameof(EntityManager))
             : new InvalidOperationException("Structural or relationship change invalidated the query or read-only view.");
     }

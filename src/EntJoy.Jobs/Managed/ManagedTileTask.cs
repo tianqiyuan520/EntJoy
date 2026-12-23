@@ -26,6 +26,12 @@ namespace EntJoy.JobSystem.Managed
         /// <summary>直接任务的范围长度；认领令牌不使用此值。</summary>
         public int Count;
 
+        /// <summary>JobProfiler 采样的稳定名称哈希；0 表示未采样。</summary>
+        public ulong ProfilerNameHash;
+
+        /// <summary>采样类型：0 = IJob，2 = IJobParallelFor。</summary>
+        public int ProfilerJobKind;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ManagedTileTask(
             object job,

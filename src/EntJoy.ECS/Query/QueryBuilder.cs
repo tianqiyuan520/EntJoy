@@ -14,6 +14,9 @@ namespace EntJoy.ECS
         public ComponentType[] Any { get => _rules.Any; set => _rules.Any = value; }
         public ComponentType[] None { get => _rules.None; set => _rules.None = value; }
         public ComponentType[] AllEnabled { get => _rules.AllEnabled; set => _rules.AllEnabled = value; }   // 必须存在且启用的组件
+        public ComponentType[] Added { get => _rules.Added; set => _rules.Added = value; }
+        public ComponentType[] Removed { get => _rules.Removed; set => _rules.Removed = value; }
+        public ComponentType[] Disabled { get => _rules.Disabled; set => _rules.Disabled = value; }
 
         // 变更追踪过滤
 
@@ -39,6 +42,8 @@ namespace EntJoy.ECS
 
         internal readonly bool HasChangeFilter
             => _rules.RequiresChanged || _rules.HasChangedSince || _rules.ChangedColumns is { Length: > 0 };
+        internal readonly bool HasStructuralEventFilter
+            => _rules.Added is { Length: > 0 } || _rules.Removed is { Length: > 0 } || _rules.Disabled is { Length: > 0 };
 
         public QueryBuilder()
         {
@@ -52,6 +57,41 @@ namespace EntJoy.ECS
         {
             AllEnabled = Append(AllEnabled, ComponentTypes<T>.Share);
             return this;
+        }
+
+        /// <summary>要求实体当前拥有 T 且自上次 ClearAllChangedBitMasks 以来添加过 T（仅普通组件，受管理查询使用）。</summary>
+        public QueryBuilder WithAdded<T>() where T : struct
+        {
+            var type = RequireTrackedComponentType<T>(nameof(WithAdded));
+            Added = Append(Added, new[] { type });
+            All = Append(All, new[] { type });
+            return this;
+        }
+
+        /// <summary>要求实体当前不含 T 且自上次 ClearAllChangedBitMasks 以来移除了 T（仅普通组件，受管理查询使用）。</summary>
+        public QueryBuilder WithRemoved<T>() where T : struct
+        {
+            var type = RequireTrackedComponentType<T>(nameof(WithRemoved));
+            Removed = Append(Removed, new[] { type });
+            None = Append(None, new[] { type });
+            return this;
+        }
+
+        /// <summary>要求实体拥有 T 且 T 的启用位为 false；全部列出类型都须为 disabled。</summary>
+        public QueryBuilder WithDisabled<T>() where T : struct, IEnableableComponent
+        {
+            var type = ComponentTypes<T>.Share;
+            Disabled = Append(Disabled, type);
+            All = Append(All, type);
+            return this;
+        }
+
+        private static ComponentType RequireTrackedComponentType<T>(string method) where T : struct
+        {
+            var type = ComponentTypeManager.GetComponentType(typeof(T));
+            if (type.IsShared || type.IsRelation)
+                throw new NotSupportedException($"{method}<T> supports ordinary components only; shared and relation components are not tracked.");
+            return type;
         }
 
         public QueryBuilder WithAll<T>()

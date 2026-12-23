@@ -35,7 +35,7 @@ public struct AdapterShapeJob : IJobEntity
             Assert.Contains("for (int __ejIdx = __ejFirst; __ejIdx < __ejEnd; __ejIdx++)", adapter);
             Assert.Contains("__ejEnabledMask.TryGetNextRange(ref __ejNext", adapter);
             // 体只出现一次：参数被改写成逐实体局部 ref/值。
-            Assert.Equal(1, System.Text.RegularExpressions.Regex.Matches(adapter, @"\+=").Count);
+            Assert.Single(System.Text.RegularExpressions.Regex.Matches(adapter, @"\+=").Cast<System.Text.RegularExpressions.Match>());
             Assert.Contains("__ejLocal0.Value", adapter);
             Assert.DoesNotContain("__EntJoyBody", adapter);
             Assert.DoesNotContain("TrailingZeroCount", adapter);

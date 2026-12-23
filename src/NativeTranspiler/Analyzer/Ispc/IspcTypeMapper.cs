@@ -8,7 +8,7 @@ namespace NativeTranspiler.Analyzer.Common
         public static string PointerTo(string cppElement, bool uniformAddress)
         {
             string element = cppElement.TrimEnd();
-            string target = element.EndsWith("*", StringComparison.Ordinal)
+            string target = TextScan.HasSuffix(element, "*")
                 ? PointerTo(element.Substring(0, element.Length - 1), true)
                 : element == "void" ? "void" : "uniform " + FromCpp(element);
             return target + " * " + (uniformAddress ? "uniform" : "varying");
@@ -16,7 +16,7 @@ namespace NativeTranspiler.Analyzer.Common
 
         public static string FromCpp(string type)
         {
-            if (type.EndsWith("*", StringComparison.Ordinal))
+            if (TextScan.HasSuffix(type, "*"))
                 return FromCpp(type.Substring(0, type.Length - 1).TrimEnd()) + "*";
             return type switch
             {
@@ -26,7 +26,8 @@ namespace NativeTranspiler.Analyzer.Common
                 "unsigned short" => "uint16",
                 "long long" => "int64",
                 "unsigned long long" => "uint64",
-                _ when type.Contains("::") => type.Substring(type.LastIndexOf("::", StringComparison.Ordinal) + 2),
+                _ when TextScan.FindSubstring(type, "::") >= 0
+                    => type.Substring(TextScan.FindLastSubstring(type, "::") + 2),
                 _ => type
             };
         }

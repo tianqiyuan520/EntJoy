@@ -15,10 +15,12 @@ namespace EntJoy.ECS
             bool found = false;
             foreach (int column in componentColumns)
             {
-                if (column < 0) continue;
-                ulong* bitmap = chunk.GetEnableBitMapPointer(column);
+                if (column == -1) continue;
+                bool disabled = column < -1;
+                int resolvedColumn = disabled ? -column - 2 : column;
+                ulong* bitmap = chunk.GetEnableBitMapPointer(resolvedColumn);
                 if (bitmap == null) continue;
-                result &= bitmap[wordIndex];
+                result &= disabled ? ~bitmap[wordIndex] : bitmap[wordIndex];
                 found = true;
                 if (result == 0) break;
             }

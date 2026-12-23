@@ -3,7 +3,7 @@
 # What it protects: a consumer referencing EntJoy.Collections / EntJoy.Jobs / EntJoy.Mathematics
 # plus the NativeTranspiler analyzer -- but NOT EntJoy.ECS -- must be able to use [NativeTranspile]
 # array jobs. Backed by the conditional emission in
-# src/NativeTranspiler/Analyzer/Common/BindingsGenerator.cs (ECS usings, ChunkJobFuncDelegate and the
+# src/NativeTranspiler/Analyzer/Common/Bindings/BindingsGenerator.cs (ECS usings, ChunkJobFuncDelegate and the
 # World parameter are emitted only when a chunk-scheduled job exists).
 #
 # Assertions:

@@ -112,6 +112,17 @@ namespace NativeTranspiler.Analyzer
                     var elem = named.TypeArguments[0];
                     return $"EntJoy::Collections::UnsafeList<{MapCSharpTypeToCpp(elem)}>";
                 }
+                if (IsNativeReference(type))
+                    return $"EntJoy::Collections::NativeArray<{MapCSharpTypeToCpp(named.TypeArguments[0])}>";
+                if (IsNativeHashMap(type))
+                    return $"EntJoy::Collections::NativeHashMapView<{MapCSharpTypeToCpp(named.TypeArguments[0])}, {MapCSharpTypeToCpp(named.TypeArguments[1])}>";
+                if (IsNativeHashSet(type))
+                    return $"EntJoy::Collections::NativeHashSetView<{MapCSharpTypeToCpp(named.TypeArguments[0])}>";
+                if (IsNativeQueueFamily(type))
+                {
+                    string view = named.Name == Config.NativeQueue ? "NativeQueueReadOnlyView" : "NativeRingQueueReadOnlyView";
+                    return $"EntJoy::Collections::{view}<{MapCSharpTypeToCpp(named.TypeArguments[0])}>";
+                }
             }
 
             var ns = GetNamespace(type);
@@ -171,6 +182,7 @@ namespace NativeTranspiler.Analyzer
         public static bool IsEntJoyNativeContainerType(ITypeSymbol? type)
         {
             if (IsReadOnlyNativeArray(type)) return true;
+            if (IsNativeReference(type)) return true;
             if (type is INamedTypeSymbol named && named.IsGenericType)
             {
                 var ns = named.ContainingNamespace?.ToDisplayString();
@@ -186,15 +198,33 @@ namespace NativeTranspiler.Analyzer
 
         /// <summary>
         /// 命名空间 + 名字双校验：判断类型是否为 EntJoy.Collections 下指定的容器成员名
-        /// （NativeArray / NativeList / UnsafeList）。用于替代散落各处"只看短名"的
+        /// （NativeArray、NativeList、UnsafeList、NativeReference、NativeHashMap、NativeHashSet、NativeQueue、NativeRingQueue）。用于替代散落各处"只看短名"的
         /// <c>.Name == Config.X</c> 判断，避免把用户自定义同名类型误判为 EntJoy 容器。
         /// </summary>
         public static bool IsEntJoyContainerNamed(ITypeSymbol? type, string memberName)
         {
             if (IsReadOnlyNativeArray(type)) return memberName == Config.NativeArray;
+            if (IsNativeReference(type)) return memberName == Config.NativeArray;
             return IsEntJoyNativeContainerType(type) &&
                    (type as INamedTypeSymbol)?.Name == memberName;
         }
+
+        public static bool IsNativeReference(ITypeSymbol? type)
+            => type is INamedTypeSymbol { Name: Config.NativeReference, IsGenericType: true } named
+                && named.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyCollections;
+
+        public static bool IsNativeHashMap(ITypeSymbol? type)
+            => type is INamedTypeSymbol { Name: Config.NativeHashMap, Arity: 2 } named
+                && named.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyCollections;
+
+        public static bool IsNativeHashSet(ITypeSymbol? type)
+            => type is INamedTypeSymbol { Name: Config.NativeHashSet, Arity: 1 } named
+                && named.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyCollections;
+
+        public static bool IsNativeQueueFamily(ITypeSymbol? type)
+            => type is INamedTypeSymbol { Arity: 1 } named
+                && named.ContainingNamespace?.ToDisplayString() == Config.NamespaceEntJoyCollections
+                && named.Name is Config.NativeQueue or Config.NativeRingQueue;
 
         public static bool IsReadOnlyNativeArray(ITypeSymbol? type)
             => type is INamedTypeSymbol { Name: "ReadOnly", ContainingType: { } owner }
@@ -251,6 +281,21 @@ namespace NativeTranspiler.Analyzer
                 void Walk(ITypeSymbol type)
                 {
                     if (type is IPointerTypeSymbol ptr) { Walk(ptr.PointedAtType); return; }
+                    if (IsNativeHashMap(type) && type is INamedTypeSymbol map)
+                    {
+                        foreach (var arg in map.TypeArguments) Walk(arg);
+                        return;
+                    }
+                    if (IsNativeHashSet(type) && type is INamedTypeSymbol set)
+                    {
+                        foreach (var arg in set.TypeArguments) Walk(arg);
+                        return;
+                    }
+                    if (IsNativeQueueFamily(type) && type is INamedTypeSymbol queue)
+                    {
+                        foreach (var arg in queue.TypeArguments) Walk(arg);
+                        return;
+                    }
                     if (type is INamedTypeSymbol generic && generic.IsGenericType && IsEntJoyNativeContainerType(type))
                     {
                         foreach (var arg in generic.TypeArguments) Walk(arg);
@@ -286,8 +331,12 @@ namespace NativeTranspiler.Analyzer
         public static bool IsBuiltinUnmanaged(ITypeSymbol type)
         {
             // 仅限值类型；string/object/array 等的 SpecialType != None 但非 unmanaged
-            return (type.IsValueType && type.SpecialType != SpecialType.None) ||
-                   type.ToDisplayString().StartsWith("EntJoy.Mathematics.");
+            if (type.IsValueType && type.SpecialType != SpecialType.None) return true;
+            for (var ns = type.ContainingNamespace; ns != null && !ns.IsGlobalNamespace; ns = ns.ContainingNamespace)
+                if (ns.Name == "Mathematics" && ns.ContainingNamespace is { Name: "EntJoy" } parent
+                    && parent.ContainingNamespace?.IsGlobalNamespace == true)
+                    return true;
+            return false;
         }
 
         public static string MapCSharpTypeToIspc(ITypeSymbol type)

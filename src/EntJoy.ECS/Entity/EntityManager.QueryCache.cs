@@ -1,9 +1,36 @@
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace EntJoy.ECS
 {
     public unsafe partial class EntityManager
     {
+        // 查询借用版本源：结构/关系写入推进版本并作废旧视图；缓存条目由 QueryCache 自身管理。
+        private readonly QueryBorrowVersion _structuralQueryVersion = new();
+        private readonly QueryBorrowVersion _relationshipQueryVersion = new();
+
+        internal QueryBorrowVersion GetQueryBorrowVersion(bool relationships)
+        {
+            CheckDisposed();
+            return relationships ? _relationshipQueryVersion : _structuralQueryVersion;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void InvalidateStructuralQueries()
+        {
+            structuralVersion++;
+            _structuralQueryVersion.Invalidate();
+            // 没有任何关系数据时关系查询结果不受影响，省掉一次令牌失效。
+            if (!_relationIndex.IsEmpty) _relationshipQueryVersion.Invalidate();
+        }
+
+        private void InvalidateRelationshipQueries(int changes = 1)
+        {
+            if (changes == 0) return;
+            _relationshipVersion += changes;
+            _relationshipQueryVersion.Invalidate();
+        }
+
         internal readonly Dictionary<QueryKey, EntityQuery> QueryCache = new();
         internal readonly object QueryCacheLock = new();
 

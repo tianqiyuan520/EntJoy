@@ -4,7 +4,6 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
-using System.Text.RegularExpressions;
 using NativeTranspiler.Analyzer.Common;
 
 namespace NativeTranspiler.Analyzer
@@ -94,7 +93,7 @@ namespace NativeTranspiler.Analyzer
                     string loopSavedMask = $"__saved_{_maskCounter++}";
                     AppendLine($"simd_mask {loopSavedMask} = {_currentMask};");
                     _currentMask = loopSavedMask;
-                    AppendLine($"for (int {ivName} = {startExpr}; {ivName} {csOpStr2} {endExpr}; {ivName} = (int)((unsigned){ivName} + {unchecked((uint)loop.Step)}u))");
+                    AppendLine($"for (int {ivName} = {startExpr}; {ivName} {csOpStr2} {endExpr}; {LoopIncrementorText(stmt.Incrementors[0], ivName, loop.Step)})");
                     AppendLine("{");
                     _indent++;
                     AppendLine($"simd_{ivName} = simd_value<int>::broadcast({ivName});");
@@ -107,9 +106,11 @@ namespace NativeTranspiler.Analyzer
                     // 循环体含 continue 时，逐 lane 跳过剩余语句需要一个每轮重置的 body mask：
                     //   continue 只影响本次迭代，不能改 tracker（那是 break 的语义）。
                     string bodyMaskB = "";
-                    if (bodyB.DescendantNodes().OfType<ContinueStatementSyntax>().Any())
+                    if (bodyB.DescendantNodes().OfType<ContinueStatementSyntax>().Any(cont =>
+                        cont.Ancestors().FirstOrDefault(a =>
+                            a is ForStatementSyntax or WhileStatementSyntax or DoStatementSyntax or ForEachStatementSyntax) == stmt))
                     {
-                        bodyMaskB = $"__bm_{_maskCounter++}";
+                bodyMaskB = $"__body_lanes_{_maskCounter++}";
                         AppendLine($"simd_mask {bodyMaskB} = {loopSavedMask};");
                     }
                     // Uniform loop with a per-lane break condition: the saved mask doubles
@@ -117,9 +118,10 @@ namespace NativeTranspiler.Analyzer
                     //   others (see GenerateBreakStatement).
                     _loopStack.Push(new LoopFrame { TrackerVar = loopSavedMask, IterActiveVar = "", ExitLabel = exitL, ContinueLabel = contL, BodyMaskVar = bodyMaskB });
                     // 标量循环变量在 C++ 里就是 `int <ivName>`：登记后下标 `v_i ± <ivName>` 可判连续。
-                    bool ivAdded = _uniformLoopVars.Add(ivName);
+                    var loopSymbol = DeclaredForVariable(stmt);
+                    bool ivAdded = loopSymbol != null && _uniformLoopVars.Add(loopSymbol);
                     GenerateStatement(stmt.Statement);
-                    if (ivAdded) _uniformLoopVars.Remove(ivName);
+                    if (ivAdded) _uniformLoopVars.Remove(loopSymbol!);
                     _loopStack.Pop();
                     _isUniformScalarLoop = outerScalarLoop;
                     if (_gotoTargets.Contains(contL))
@@ -137,10 +139,18 @@ namespace NativeTranspiler.Analyzer
             _currentMask = entryMask;
             if (!_returnedMaskVar.IsEmpty)
             {
-                string afterMask = $"__after_for_{_maskCounter++}";
-                AppendLine($"simd_mask {afterMask} = simd_mask{{ n_and_mask({entryMask}.m, n_not_mask({_returnedMaskVar}.m)) }};");
+                string afterMask = $"__after_for_lanes_{_maskCounter++}";
+                AppendLine($"simd_mask {afterMask} = {entryMask} & ~{_returnedMaskVar};");
                 _currentMask = afterMask;
             }
+        }
+
+        private static string LoopIncrementorText(ExpressionSyntax incrementor, string ivName, int step)
+        {
+            string unit = step > 0 ? "++" : "--";
+            if (incrementor is PostfixUnaryExpressionSyntax) return ivName + unit;
+            if (incrementor is PrefixUnaryExpressionSyntax) return unit + ivName;
+            return step > 0 ? $"{ivName} += {step}" : $"{ivName} -= {-step}";
         }
 
         // 短常量步长循环按原顺序展开，嵌套展开共用次数预算。
@@ -163,10 +173,13 @@ namespace NativeTranspiler.Analyzer
             string tracker = "";
             if (hasBreak || hasContinue)
             {
-                tracker = $"__unrolled_tracker_{_maskCounter++}";
+                tracker = $"__unrolled_active_lanes_{_maskCounter++}";
                 AppendLine($"simd_mask {tracker} = {savedMask};");
             }
 
+            var iterationSymbol = stmt.Declaration?.Variables.Count > 0
+                && SourceSyntax.Original(_semanticModel, stmt.Declaration.Variables[0]) is VariableDeclaratorSyntax sourceIteration
+                ? _semanticModel.GetDeclaredSymbol(sourceIteration) : null;
             for (int iteration = 0; iteration < count; iteration++)
             {
                 int i = (int)(start + (long)iteration * step);
@@ -195,12 +208,13 @@ namespace NativeTranspiler.Analyzer
                     if (savedMask.IsAllTrue)
                     {
                         string namedMask = $"__init_mask_{_labelCounter++}";
-                        AppendLine($"simd_mask {namedMask} = simd_mask{{ n_and_mask({_currentMask}.m, n_not_mask({_returnedMaskVar}.m)) }};");
+                        AppendLine($"simd_mask {namedMask} = {_currentMask} & ~{_returnedMaskVar};");
                         _currentMask = namedMask;
                     }
                     else
                     {
-                        AppendLine($"{_currentMask} = simd_mask{{ n_and_mask({_currentMask}.m, n_not_mask({_returnedMaskVar}.m)) }};");
+                        EnsureNamedCurrentMask();
+                        AppendLine($"{_currentMask} = {_currentMask} & ~{_returnedMaskVar};");
                     }
                     // Jump to the unrolled loop's exit label when all lanes have returned.
                     //   exitLabel (which would skip the post_mask init above → UB).
@@ -232,11 +246,16 @@ namespace NativeTranspiler.Analyzer
                 bool outerScalarLoop = _isUniformScalarLoop;
                 _isUniformScalarLoop = false;
 
-                bool hadConstant = _uniformIterationConstants.TryGetValue(ivName, out int previousConstant);
-                _uniformIterationConstants[ivName] = i;
+                int previousConstant = 0;
+                bool hadConstant = iterationSymbol != null
+                    && _uniformIterationConstants.TryGetValue(iterationSymbol, out previousConstant);
+                if (iterationSymbol != null) _uniformIterationConstants[iterationSymbol] = i;
                 GenerateStatement(stmt.Statement);
-                if (hadConstant) _uniformIterationConstants[ivName] = previousConstant;
-                else _uniformIterationConstants.Remove(ivName);
+                if (iterationSymbol != null)
+                {
+                    if (hadConstant) _uniformIterationConstants[iterationSymbol] = previousConstant;
+                    else _uniformIterationConstants.Remove(iterationSymbol);
+                }
 
                 _isUniformScalarLoop = outerScalarLoop;
                 if (hasBreak || hasContinue)
@@ -263,12 +282,13 @@ namespace NativeTranspiler.Analyzer
                 if (savedMask.IsAllTrue)
                 {
                     string postMaskVar = $"__post_mask_{_labelCounter++}";
-                    AppendLine($"simd_mask {postMaskVar} = simd_mask{{ n_and_mask({_currentMask}.m, n_not_mask({_returnedMaskVar}.m)) }};");
+                    AppendLine($"simd_mask {postMaskVar} = {_currentMask} & ~{_returnedMaskVar};");
                     _currentMask = postMaskVar;
                 }
                 else
                 {
-                    AppendLine($"{_currentMask} = simd_mask{{ n_and_mask({_currentMask}.m, n_not_mask({_returnedMaskVar}.m)) }};");
+                    EnsureNamedCurrentMask();
+                    AppendLine($"{_currentMask} = {_currentMask} & ~{_returnedMaskVar};");
                 }
                 // Skip default store ONLY when ALL lanes returned (post_mask is empty).
                 //   The goto is from AFTER post_mask init, so no UB.
@@ -290,7 +310,8 @@ namespace NativeTranspiler.Analyzer
         //   Mask scope fix: save _currentMask as named var BEFORE the for
         private void GenerateUniformReductionLoop(string ivName, string startExpr, string endExpr, ForStatementSyntax stmt, IntForLoop loop)
         {
-            bool alreadyUniform = !_uniformLoopVars.Add(ivName);
+            var reductionLoopSymbol = DeclaredForVariable(stmt);
+            bool alreadyUniform = reductionLoopSymbol != null && !_uniformLoopVars.Add(reductionLoopSymbol);
 
             string exitLabel = $"__uni_exit_{_labelCounter++}";
             string continueLabel = $"__uni_cont_{_labelCounter++}";
@@ -305,37 +326,14 @@ namespace NativeTranspiler.Analyzer
 
             string csOpStr = loop.Operator;
 
-            // Pre-scan for SIMD loop-invariant hoisting: detect v_i * N patterns
             var bodyBlock = stmt.Statement is BlockSyntax bs
                 ? bs
                 : Microsoft.CodeAnalysis.CSharp.SyntaxFactory.Block(stmt.Statement);
-            var hoistVars = new List<(string name, string expr)>();
-            foreach (var bin in bodyBlock.DescendantNodes().OfType<BinaryExpressionSyntax>())
-            {
-                if (bin.OperatorToken.Text == "*")
-                {
-                    string constVal = null;
-                    if (bin.Left is IdentifierNameSyntax hid && hid.Identifier.Text == _indexParamName
-                        && bin.Right is LiteralExpressionSyntax lit)
-                        constVal = lit.Token.Text;
-                    else if (bin.Right is IdentifierNameSyntax hid2 && hid2.Identifier.Text == _indexParamName
-                        && bin.Left is LiteralExpressionSyntax lit2)
-                        constVal = lit2.Token.Text;
-                    if (constVal != null)
-                    {
-                        string hn = $"__hoist_{_maskCounter++}";
-                        hoistVars.Add((hn, $"{_simdIndexVar} * {constVal}"));
-                    }
-                }
-            }
-            // Emit hoisted variables BEFORE the loop
-            foreach (var (hn, hexpr) in hoistVars)
-                AppendLine($"simd_value<int> {hn} = {hexpr};");
 
             AppendLine($"// Uniform-bound reduction: scalar for + broadcast SIMD");
             // Reevaluate the original bound each iteration, preserving <= without
             // adding one to its endpoint. The int counter uses C# unchecked wrap.
-            AppendLine($"for (int {ivName} = {startExpr}; {ivName} {csOpStr} {endExpr}; {ivName} = (int)((unsigned){ivName} + {unchecked((uint)loop.Step)}u))");
+            AppendLine($"for (int {ivName} = {startExpr}; {ivName} {csOpStr} {endExpr}; {LoopIncrementorText(stmt.Incrementors[0], ivName, loop.Step)})");
             AppendLine("{");
             _indent++;
             // simd_i for blend targets (bestIdx = simd_i)
@@ -349,7 +347,7 @@ namespace NativeTranspiler.Analyzer
             string bodyMaskVar = "";
             if (bodyBlock.DescendantNodes().OfType<ContinueStatementSyntax>().Any())
             {
-                bodyMaskVar = $"__bm_{_maskCounter++}";
+                    bodyMaskVar = $"__body_lanes_{_maskCounter++}";
                 AppendLine($"simd_mask {bodyMaskVar} = {savedMask};");
             }
 
@@ -364,26 +362,7 @@ namespace NativeTranspiler.Analyzer
                 BodyMaskVar = bodyMaskVar
             });
 
-            int hoistStart = _builder.Length;
             GenerateStatement(stmt.Statement);
-
-            // Replace v_i * N patterns in the generated body with hoisted variables
-            if (hoistVars.Count > 0)
-            {
-                string bodyText = _builder.ToString(hoistStart, _builder.Length - hoistStart);
-                foreach (var (hn, hexpr) in hoistVars)
-                {
-                    // Only replace exact pattern with delimiters: (v_i * N) or v_i * N+space
-                    // Avoids corrupting larger expressions like v_i * 500
-                    bodyText = bodyText.Replace($"({hexpr})", hn);
-                    bodyText = bodyText.Replace($"{hexpr},", $"{hn},");
-                    bodyText = bodyText.Replace($"{hexpr} ", $"{hn} ");
-                    bodyText = bodyText.Replace($"{hexpr})", $"{hn})");
-                    bodyText = bodyText.Replace($"{hexpr};", $"{hn};");
-                }
-                _builder.Length = hoistStart;
-                _builder.Append(bodyText);
-            }
 
             _loopStack.Pop();
 
@@ -395,7 +374,7 @@ namespace NativeTranspiler.Analyzer
             _currentMask = preLoopMask;
             if (_gotoTargets.Contains(exitLabel))
                 AppendLine($"{exitLabel}: ;");
-            if (!alreadyUniform) _uniformLoopVars.Remove(ivName);
+            if (!alreadyUniform && reductionLoopSymbol != null) _uniformLoopVars.Remove(reductionLoopSymbol);
         }
 
         // 只有不变的值边界才能提前计算行程；内存读取和控制转移走逐轮求值的 mask loop。
@@ -454,7 +433,7 @@ namespace NativeTranspiler.Analyzer
                 _hoistedSafeMaxVar = "v_sortedLast";
                 AppendLine($"simd_value<int> v_sortedLast = simd_value<int>::broadcast({sortedLenVar} - 1);");
             }
-            AppendLine($"{savedMask} = {savedMask} & simd_mask{{ n_cmp_lt_epi32(simd_{ivName}.v, simd_end_{ivName}.v) }};");
+            AppendLine($"{savedMask} = {savedMask} & (simd_{ivName} < simd_end_{ivName});");
             AppendLine($"simd_value<int> v_count{sid} = blend(simd_value<int>(0), simd_end_{ivName} - simd_{ivName}, {savedMask});");
             // 翻转符号位，把 unsigned 排序映射到 signed hmax。
             AppendLine($"unsigned maxIter{sid} = (unsigned)hmax(v_count{sid} ^ simd_value<int>((int)0x80000000u)) ^ 0x80000000u;");
@@ -462,13 +441,13 @@ namespace NativeTranspiler.Analyzer
             AppendLine("{");
             _indent++;
 
-            AppendLine($"{savedMask} = {savedMask} & simd_mask{{ n_cmp_lt_epi32(simd_{ivName}.v, simd_end_{ivName}.v) }};");
+            AppendLine($"{savedMask} = {savedMask} & (simd_{ivName} < simd_end_{ivName});");
             AppendLine($"simd_mask v_active{sid} = {savedMask};");
             // kill lanes that have already returned before using as active mask.
             //   Without this, returned lanes would re-activate each count-loop iteration
             //   (v_active is recomputed fresh each iter) and overwrite their result.
             if (!_returnedMaskVar.IsEmpty)
-                AppendLine($"v_active{sid} = simd_mask{{ n_and_mask(v_active{sid}.m, n_not_mask({_returnedMaskVar}.m)) }};");
+                AppendLine($"v_active{sid} = v_active{sid} & ~{_returnedMaskVar};");
 
             // Retain the enclosing branch mask for every reduction iteration.
             _currentMask = $"v_active{sid}";
@@ -503,19 +482,12 @@ namespace NativeTranspiler.Analyzer
         // Strategy 3: Standard SIMD loop (while-true + mask) — original pattern
         private void GenerateStandardSIMDLoop(string ivName, string startExpr, string endExpr, ForStatementSyntax stmt, IntForLoop loop)
         {
-            string tracker = $"__tracker_{_maskCounter++}";
-            string iterActive = $"__iter_active_{_maskCounter++}";
+            string tracker = $"__active_lanes_{_maskCounter++}";
+            string iterActive = $"__iteration_lanes_{_maskCounter++}";
             string exitLabel = $"__loop_exit_{_labelCounter++}";
             string continueLabel = $"__loop_continue_{_labelCounter++}";
 
             string preLoopMask = _currentMask;
-            string simdCmpFunc = loop.Comparison switch
-            {
-                SyntaxKind.LessThanExpression => "n_cmp_lt_epi32",
-                SyntaxKind.LessThanOrEqualExpression => "n_cmp_le_epi32",
-                SyntaxKind.GreaterThanExpression => "n_cmp_gt_epi32",
-                _ => "n_cmp_ge_epi32"
-            };
             AppendLine($"// SIMD mask-loop: step {loop.Step}");
             AppendLine($"simd_value<int> simd_{ivName} = {startExpr};");
             AppendLine($"simd_mask {tracker} = {preLoopMask};");
@@ -527,9 +499,9 @@ namespace NativeTranspiler.Analyzer
 
             AppendLine($"simd_value<int> simd_end_{ivName} = {endExpr};");
             // 已退出的 lane 不再参与后续条件求值；每轮 body mask 单独承接 continue。
-            AppendLine($"{tracker} = {tracker} & simd_mask{{ {simdCmpFunc}(simd_{ivName}.v, simd_end_{ivName}.v) }};");
+            AppendLine($"{tracker} = {tracker} & (simd_{ivName} {loop.Operator} simd_end_{ivName});");
             if (!_returnedMaskVar.IsEmpty)
-                AppendLine($"{tracker} = {tracker} & simd_mask{{ n_not_mask({_returnedMaskVar}.m) }};");
+                AppendLine($"{tracker} = {tracker} & ~{_returnedMaskVar};");
             AppendLine($"if (!{tracker}.any_true()) {{ break; }}");
             AppendLine($"simd_mask {iterActive} = {tracker};");
             _currentMask = iterActive;
@@ -586,19 +558,16 @@ namespace NativeTranspiler.Analyzer
             }
             else
             {
-                // 单条件：纯 uniform（如 while(k<16)）→ 标量化；纯 varying → 旧路径
+                // 单条件：纯 uniform（如 while(k<16)）→ 标量化；纯 varying 不由此路径接管
                 if (_varAnalyzer.ClassifyExpression(stmt.Condition) < VarKind.Varying)
                     uniformCond = stmt.Condition;
                 else
                     return false;
             }
 
-            // uniform 条件必须是纯标量表达式（翻译后不含 simd_value/n_cmp/v_）
             string uniformExpr = TranslateExpression(uniformCond!);
-            if (SimdExprShapes.Of(uniformExpr) != SimdExprTraits.None)
-                return false;
 
-            string tracker = $"__while_tracker_{_maskCounter++}";
+            string tracker = $"__while_active_lanes_{_maskCounter++}";
             string exitLabel = $"__while_exit_{_labelCounter++}";
             string continueLabel = $"__while_continue_{_labelCounter++}";
             string savedMask = $"__mask_{_maskCounter++}";
@@ -620,7 +589,7 @@ namespace NativeTranspiler.Analyzer
                 condVar = $"__wcond_{_maskCounter++}";
                 AppendLine($"simd_mask {condVar} = {condExpr};");
                 // tracker 更新：不满足 varying 条件的 lane 退出
-                AppendLine($"{tracker} = simd_mask{{ n_and_mask({tracker}.m, {condVar}.m) }};");
+                AppendLine($"{tracker} = {tracker} & {condVar};");
             }
             _currentMask = tracker;
 
@@ -642,6 +611,12 @@ namespace NativeTranspiler.Analyzer
             _currentMask = savedMaskIsAllTrue ? SimdMask.AllTrue : savedMask;
             AppendLine("}");
             _indent--;
+            if (!_returnedMaskVar.IsEmpty)
+            {
+                string afterMask = $"__after_while_lanes_{_maskCounter++}";
+                AppendLine($"simd_mask {afterMask} = {_currentMask} & ~{_returnedMaskVar};");
+                _currentMask = afterMask;
+            }
             if (_gotoTargets.Contains(exitLabel))
                 AppendLine($"{exitLabel}: ;");
 
@@ -655,7 +630,7 @@ namespace NativeTranspiler.Analyzer
                 return;
 
             // For general while, use while(true) + mask check pattern
-            string tracker = $"__while_tracker_{_maskCounter++}";
+            string tracker = $"__while_active_lanes_{_maskCounter++}";
             string exitLabel = $"__while_exit_{_labelCounter++}";
             string continueLabel = $"__while_continue_{_labelCounter++}";
 
@@ -678,16 +653,19 @@ namespace NativeTranspiler.Analyzer
 
             string condVar = $"__wcond_{_maskCounter++}";
             AppendLine($"simd_mask {condVar} = {condExpr};");
+            if (!_returnedMaskVar.IsEmpty)
+                AppendLine($"{tracker} = {tracker} & ~{_returnedMaskVar};");
 
             // 把组合掩码（current & cond & tracker）物化到单个变量，再赋给 _currentMask。
             //   否则 _currentMask 是 "a & b & c" 复合字符串，`.any_true()`/`.m` 会因运算符
             //   优先级错绑（`!a & b & c.any_true()`、`a & b & c.m`）→ 非法 C++。
             string combined = $"__wm_{_maskCounter++}";
             if (_currentMask.IsAllTrue)
-                AppendLine($"simd_mask {combined} = simd_mask{{ n_and_mask({condVar}.m, {tracker}.m) }};");
+                AppendLine($"simd_mask {combined} = {condVar} & {tracker};");
             else
-                AppendLine($"simd_mask {combined} = simd_mask{{ n_and_mask(n_and_mask({_currentMask}.m, {condVar}.m), {tracker}.m) }};");
+                AppendLine($"simd_mask {combined} = ({_currentMask}) & {condVar} & {tracker};");
             _currentMask = combined;
+            EnsureNamedCurrentMask();
             AppendLine($"if (!{_currentMask}.any_true()) {{ {_currentMask} = {savedMask}; break; }}");
 
             _loopStack.Push(new LoopFrame
@@ -710,38 +688,23 @@ namespace NativeTranspiler.Analyzer
             _currentMask = savedMaskIsAllTrue ? SimdMask.AllTrue : savedMask;
             AppendLine("}");
             _indent--;
+            if (!_returnedMaskVar.IsEmpty)
+            {
+                string afterMask = $"__after_while_lanes_{_maskCounter++}";
+                AppendLine($"simd_mask {afterMask} = {_currentMask} & ~{_returnedMaskVar};");
+                _currentMask = afterMask;
+            }
             if (_gotoTargets.Contains(exitLabel))
                 AppendLine($"{exitLabel}: ;");
         }
 
         // DoStatement
 
-        /// <summary>
-        /// 把循环条件表达式中的 n_set1_epi32/ps(字面量) 提升为循环外构造的 simd_value：
-        /// clang 对循环体内的逐轮 broadcast 会重生成 vpbroadcastd（C12 汇编实测每轮一次），
-        /// 提升后循环内直接复用寄存器。提升声明在调用点（循环头之前）即时输出。
-        /// </summary>
-        private string HoistConditionBroadcastConstants(string condExpr)
-        {
-            int count = 0;
-            condExpr = Regex.Replace(condExpr, @"n_set1_epi32\((-?\d+)\)", m =>
-            {
-                string bound = $"__bound_epi32_{count++}";
-                AppendLine($"simd_value<int> {bound}(n_set1_epi32({m.Groups[1].Value}));");
-                return $"{bound}.v";
-            });
-            condExpr = Regex.Replace(condExpr, @"n_set1_ps\((-?[\d.eE+-]+f?)\)", m =>
-            {
-                string bound = $"__bound_ps_{count++}";
-                AppendLine($"simd_value<float> {bound}(n_set1_ps({m.Groups[1].Value}));");
-                return $"{bound}.v";
-            });
-            return condExpr;
-        }
+        private string HoistConditionBroadcastConstants(string condExpr) => condExpr;
 
         private void GenerateDoStatement(DoStatementSyntax stmt)
         {
-            string tracker = $"__do_tracker_{_maskCounter++}";
+            string tracker = $"__do_active_lanes_{_maskCounter++}";
             string exitLabel = $"__do_exit_{_labelCounter++}";
             string continueLabel = $"__do_continue_{_labelCounter++}";
 
@@ -751,18 +714,23 @@ namespace NativeTranspiler.Analyzer
             string savedMask = $"__mask_{_maskCounter++}";
             bool savedMaskIsAllTrue = _currentMask.IsAllTrue;
             AppendLine($"simd_mask {savedMask} = {_currentMask};");
+            string condExpr = TranslateCondition(stmt.Condition);
+            string condVar = $"__dcond_{_maskCounter++}";
+            AppendLine($"simd_mask {condVar} = simd_mask::from_bool(false);");
 
             AppendLine("do");
             AppendLine("{");
             _indent++;
 
+            if (!_returnedMaskVar.IsEmpty)
+                AppendLine($"{tracker} = {tracker} & ~{_returnedMaskVar};");
             // 物化组合掩码（current & tracker），避免 _currentMask 变成 "a & b" 复合串
             //   （嵌套 if 里的 `.m`/`.any_true()` 会优先级错绑）。
             string combined = $"__dm_{_maskCounter++}";
             if (_currentMask.IsAllTrue)
                 AppendLine($"simd_mask {combined} = {tracker};");
             else
-                AppendLine($"simd_mask {combined} = simd_mask{{ n_and_mask({_currentMask}.m, {tracker}.m) }};");
+                AppendLine($"simd_mask {combined} = ({_currentMask}) & {tracker};");
             _currentMask = combined;
 
             _loopStack.Push(new LoopFrame
@@ -782,10 +750,17 @@ namespace NativeTranspiler.Analyzer
                 AppendLine($"{continueLabel}: ;");
             _currentMask = savedMaskIsAllTrue ? SimdMask.AllTrue : savedMask;
 
-            string condExpr = TranslateCondition(stmt.Condition);
-            string condVar = $"__dcond_{_maskCounter++}";
-            AppendLine($"simd_mask {condVar} = {condExpr};");
-            AppendLine($"}} while(({savedMask} & {condVar} & {tracker}).any_true());");
+            AppendLine($"{condVar} = {condExpr};");
+            string returnedFilter = _returnedMaskVar.IsEmpty ? "" : $" & ~{_returnedMaskVar}";
+            AppendLine($"{tracker} = {tracker} & {condVar}{returnedFilter};");
+            AppendLine($"}} while({tracker}.any_true());");
+            _currentMask = savedMaskIsAllTrue ? SimdMask.AllTrue : savedMask;
+            if (!_returnedMaskVar.IsEmpty)
+            {
+                string afterMask = $"__after_do_lanes_{_maskCounter++}";
+                AppendLine($"simd_mask {afterMask} = {_currentMask} & ~{_returnedMaskVar};");
+                _currentMask = afterMask;
+            }
             if (_gotoTargets.Contains(exitLabel))
                 AppendLine($"{exitLabel}: ;");
             _indent--;

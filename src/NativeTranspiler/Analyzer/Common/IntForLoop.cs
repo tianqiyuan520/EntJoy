@@ -12,6 +12,7 @@ namespace NativeTranspiler.Analyzer.Common
         public ExpressionSyntax Bound { get; }
         public SyntaxKind Comparison { get; }
         public int Step { get; }
+
         public string Operator => Comparison switch
         {
             SyntaxKind.LessThanExpression => "<",

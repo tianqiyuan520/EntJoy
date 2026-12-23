@@ -24,11 +24,11 @@ public struct LoopContractJob : IJobParallelFor {
         [InlineData("for (int k=0; k<4; k+=index) sum += k;")]
         [InlineData("for (int k=0; k<4; k*=2) sum += k;")]
         [InlineData("for (int k=0; k<4; k+=0) { sum++; break; }")]
-        public void UnsupportedLoopControl_ReportsDiagnostic(string loop)
+        public void UnsupportedLoopControl_FallsBackToScalarWithoutError(string loop)
         {
             var result = Emit(loop);
-            Assert.True(result.HasDiagnostic("NT031"),
-                GeneratorHarness.Fail(result, "SIMD must not replace this loop with an ascending unit-stride loop."));
+            Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
+            Assert.Contains("SharpNative_Job_g_LoopContractJob_Execute", result.Cpp);
         }
 
         [Fact]

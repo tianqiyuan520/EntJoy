@@ -5,7 +5,7 @@ namespace EntJoy.ECS.JobSystem
 {
     public static unsafe partial class ChunkJobCollector
     {
-        internal static void ValidateJobQuery(QueryBuilder query)
+        internal static void ValidateJobQuery(QueryBuilder query, bool nativeRaw = false)
         {
             if (query.HasRelationshipFilter && (query.RelationshipFilterType.Size < sizeof(RelationSlot)
                 || !query.RelationshipFilterType.IsRelation))

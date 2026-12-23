@@ -14,6 +14,20 @@ namespace EntJoy.ECS
 {
     public unsafe partial class EntityManager : IDisposable
     {
+        // Prefab 实例化
+
+        /// <summary>从 Prefab 模板复制创建 count 个实例（对齐 Unity Instantiate）：组件值独立复制，实例不带 Prefab 标记；
+        /// 持有资源的组件靠复制/析构 hook 转移，整批准备完成后才发布实体与关系。</summary>
+        public Entity[] SpawnFrom(Entity prefabEntity, int count)
+        {
+            CheckDisposed();
+            if (count <= 0) return Array.Empty<Entity>();
+            using var mutation = BeginStructuralMutation();
+            CompleteActiveJobs();
+            using var changes = BeginRelationChanges();
+            using (EnterStructural()) return CloneEntitiesCore(new[] { prefabEntity }, count, requirePrefab: true);
+        }
+
         public Entity NewEntity(params Type[] componentTypes)
         {
             // 延迟作用域内创建需要实体句柄重映射（Flecs 的 deferred entity ID），暂不支持。
@@ -43,6 +57,8 @@ namespace EntJoy.ECS
         public unsafe Entity NewEntity(Span<ComponentType> types)
         {
             CheckDisposed();
+            if (RequiredComponentRegistry.TryExpand(types, out ComponentType[] expanded))
+                types = expanded;
             using var mutation = BeginStructuralMutation();
             // 目标原型要在锁内取，所以有在飞 Job 时先等完。
             if (!JobBookkeepingIdle()) CompleteActiveJobs();
@@ -54,6 +70,7 @@ namespace EntJoy.ECS
                 AddNewEntityWithDefaultShared(targetArch, newEntity, ref sharedChunk, out var chunkIndex, out var slotInChunk);
                 InvalidateStructuralQueries();
                 UpdateEntityLocation(newEntity.Id, targetArch, chunkIndex, slotInChunk, newEntity.Version);
+                RecordEntityCreated(newEntity, targetArch);
 
                 DispatchAddedForNewEntity(newEntity, targetArch, types);
 
@@ -71,6 +88,8 @@ namespace EntJoy.ECS
         {
             CheckDisposed();
             if (count <= 0 || output == null || outputCapacity <= 0 || types == null) return 0;
+            if (RequiredComponentRegistry.TryExpand(types, out ComponentType[] expanded))
+                types = expanded;
             using var mutation = BeginStructuralMutation();
             if (count > outputCapacity) count = outputCapacity;
             CompleteActiveJobs();
@@ -84,6 +103,7 @@ namespace EntJoy.ECS
                     var newEntity = AllocateEntityId();
                     AddNewEntityWithDefaultShared(targetArch, newEntity, ref sharedChunk, out var chunkIndex, out var slotInChunk);
                     UpdateEntityLocation(newEntity.Id, targetArch, chunkIndex, slotInChunk, newEntity.Version);
+                    RecordEntityCreated(newEntity, targetArch);
                     output[created++] = newEntity;
                 }
                 InvalidateStructuralQueries();
@@ -229,6 +249,9 @@ namespace EntJoy.ECS
         {
             CheckDisposed();
             if (count <= 0) return Array.Empty<Entity>();
+            types ??= Array.Empty<ComponentType>();
+            if (RequiredComponentRegistry.TryExpand(types, out ComponentType[] expanded))
+                types = expanded;
             using var mutation = BeginStructuralMutation();
             CompleteActiveJobs();
             using (EnterStructural())
@@ -242,6 +265,7 @@ namespace EntJoy.ECS
                     var newEntity = AllocateEntityId();
                     AddNewEntityWithDefaultShared(targetArch, newEntity, ref sharedChunk, out var chunkIndex, out var slotInChunk);
                     UpdateEntityLocation(newEntity.Id, targetArch, chunkIndex, slotInChunk, newEntity.Version);
+                    RecordEntityCreated(newEntity, targetArch);
                     result[i] = newEntity;
                 }
 

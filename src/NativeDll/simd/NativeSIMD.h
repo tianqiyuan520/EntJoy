@@ -1296,6 +1296,17 @@ static inline n_mask n_cmp_ult_epi32(n_int a, n_int b) {
 #endif
 }
 
+// Unsigned int a > b, a <= b, a >= b
+static inline n_mask n_cmp_ugt_epi32(n_int a, n_int b) {
+    return n_cmp_ult_epi32(b, a);
+}
+static inline n_mask n_cmp_ule_epi32(n_int a, n_int b) {
+    return n_not_mask(n_cmp_ugt_epi32(a, b));
+}
+static inline n_mask n_cmp_uge_epi32(n_int a, n_int b) {
+    return n_not_mask(n_cmp_ult_epi32(a, b));
+}
+
 // Signed int a == b
 static inline n_mask n_cmp_eq_epi32(n_int a, n_int b) {
 #if defined(NSIMD_AVX512)

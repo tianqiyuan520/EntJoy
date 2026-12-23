@@ -41,6 +41,7 @@ samples/Godot/Godot.zip
 *.tlog
 *.idb
 *.log
+*.log.err
 *.vcxproj.user
 *.sln.docstates
 CMakeCache.txt
@@ -71,6 +72,7 @@ imgui.ini
 # Benchmarks & tooling (local-only; not part of library sources)
 # 例外：CI 依赖的工具必须入库（本地专属的不要加进来）。
 /tools/*
+!/tools/README.md
 !/tools/EcsComparison/
 !/tools/AutoSIMDShapeProbe/
 !/tools/JobSystemBugTests/
@@ -82,6 +84,7 @@ imgui.ini
 !/tools/MathUlpCheck/
 /tools/MathUlpCheck/build/
 !/tools/NativeTranspilerFixture/
+!/tools/InspectorE2E/
 !/tools/RelationshipValidation/
 !/tools/SafetyInterceptProbe/
 !/tools/JobSubmitBench/

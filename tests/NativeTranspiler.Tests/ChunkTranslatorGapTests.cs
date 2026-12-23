@@ -59,7 +59,7 @@ public struct UnsafePtrJob : IJobChunk
             string body = CppFunctionBody(result.Cpp, "SharpNative_Job_g_UnsafePtrJob_Execute");
 
             Assert.DoesNotContain("GetUnsafePtr", body);
-            Assert.Contains("arr_ptr", body);
+            Assert.Contains("__ej_view_arr.Data", body);
             Assert.Contains("= 1.0f;", body);
         }
 
@@ -99,7 +99,7 @@ public struct ThisFieldJob : IJobChunk
         [Fact]
         public void AliasIndexExpressions_AreReTranslated()
         {
-            // 索引是 NativeArray 字段：必须译成 `Idx_ptr[k]`，不能抄成 `Idx[k]`（未声明的 C# 名）。
+            // 索引是 NativeArray 字段：必须译成 `__ej_view_Idx.Data[k]`，不能抄成 `Idx[k]`（未声明的 C# 名）。
             var result = GeneratorHarness.EmitFor(@"
 using NativeTranspiler;
 using EntJoy.ECS;
@@ -125,8 +125,8 @@ public struct FieldIndexJob : IJobChunk
             string text = result.Cpp.Replace("\r\n", "\n");
 
             Assert.True(text.Contains("FieldIndexJob_Execute"), GeneratorHarness.Fail(result, "形状没有被生成"));
-            Assert.DoesNotContain("arr_ptr[Idx[k]]", text);
-            Assert.Contains("Idx_ptr[k]", text);
+            Assert.DoesNotContain("__ej_view_arr.Data[Idx[k]]", text);
+            Assert.Contains("__ej_view_Idx.Data[k]", text);
         }
 
         [Fact]
@@ -164,10 +164,9 @@ public struct UnsafeBlockJob : IJobChunk
         }
 
         [Fact]
-        public void UncheckedBlock_TranslatesInWrapSafePath_ButEntityKeepsMarker()
+        public void UncheckedBlock_TranslatesForChunkAndEntity()
         {
-            // C++ 后端（wrap-safe 算术开启）里 `unchecked { }` = 普通块；实体路径（wrap-safe 关闭）
-            // 不满足前提 ⇒ 必须继续发标记（不得静默丢掉 checked/unchecked 的语义区别）。
+            // `unchecked { }` 是普通块；`checked { }` 仍发标记。
             var chunk = GeneratorHarness.EmitFor(@"
 using NativeTranspiler;
 using EntJoy.ECS;
@@ -190,7 +189,7 @@ public struct UncheckedChunkJob : IJobChunk
             _out.WriteLine(chunk.Cpp);
             string body = CppFunctionBody(chunk.Cpp, "SharpNative_Job_g_UncheckedChunkJob_Execute");
             Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", body);
-            Assert.Contains("Result_ptr[0] =", body);
+            Assert.Contains("__ej_view_Result.Data[0] =", body);
 
             var entity = GeneratorHarness.EmitFor(@"
 using NativeTranspiler;
@@ -214,7 +213,8 @@ public struct UncheckedEntityJob : IJobEntity
             _out.WriteLine(entity.Cpp);
             string entityBody = CppFunctionBody(entity.Cpp, "SharpNative_Job_g_UncheckedEntityJob_Execute");
             Assert.True(entityBody.Length > 0, GeneratorHarness.Fail(entity, "entity 形状没有被生成"));
-            Assert.Contains("__ENTJOY_UNSUPPORTED", entityBody);
+            Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", entityBody);
+            Assert.Contains("p.V = p.V + 1;", entityBody);
         }
 
         [Fact]
@@ -254,13 +254,13 @@ public struct SwitchConstJob : IJobChunk
             _out.WriteLine(constant.Cpp);
             string body = CppFunctionBody(constant.Cpp, "SharpNative_Job_g_SwitchConstJob_Execute");
             Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", body);
-            Assert.Contains("switch (arr_ptr[k])", body);
+            Assert.Contains("switch (__ej_view_arr.Data[k])", body);
             Assert.Contains("case 1:", body);
             Assert.Contains("case 2:", body);
             Assert.Contains("case 3:", body);
             Assert.Contains("default:", body);
 
-            // 模式 case（`case int x when ...`）→ 必须继续标记，不得猜译。
+            // 声明模式变量由 C++ if-init 绑定选择子，guard 与 section 共享该变量。
             var pattern = GeneratorHarness.EmitFor(@"
 using NativeTranspiler;
 using EntJoy.ECS;
@@ -287,7 +287,9 @@ public struct SwitchPatternJob : IJobChunk
 ");
             string patternBody = CppFunctionBody(pattern.Cpp, "SharpNative_Job_g_SwitchPatternJob_Execute");
             Assert.True(patternBody.Length > 0, GeneratorHarness.Fail(pattern, "pattern 形状没有被生成"));
-            Assert.Contains("__ENTJOY_UNSUPPORTED", patternBody);
+            Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", patternBody);
+            Assert.Contains("int x = ", patternBody);
+            Assert.Contains("x > 0", patternBody);
         }
 
         [Fact]
@@ -318,8 +320,8 @@ public struct PropertyIndexJob : IJobChunk
             string text = result.Cpp.Replace("\r\n", "\n");
 
             Assert.True(text.Contains("PropertyIndexJob_Execute"), GeneratorHarness.Fail(result, "形状没有被生成"));
-            Assert.Contains("e = arr_ptr[", text);
-            Assert.DoesNotContain("Result_ptr[k] = arr_ptr[", text);
+            Assert.Contains("e = __ej_view_arr.Data[", text);
+            Assert.DoesNotContain("__ej_view_Result.Data[k] = __ej_view_arr.Data[", text);
         }
     }
 }

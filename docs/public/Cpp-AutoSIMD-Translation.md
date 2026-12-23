@@ -1,259 +1,77 @@
 # C++ 与 AutoSIMD 转译
 
-C++ 后端按源语句生成标量代码；AutoSIMD 在可向量化的批内生成向量值、活动掩码及标量余量。优化以符号、类型和循环控制分析为依据。入口调度、上下文布局、语句翻译各自负责一层语义。
+C++ 后端按源语句生成标量代码。`AutoSIMD.Enabled` 是 C++ 作业与静态方法的唯一向量化请求：没有版本选择，入口按作业形态自动选择可用的 lowering 策略；不能证明语义等价时生成标量 C++。
+
+所有成功向量化的生成物含 `// AutoSIMD: vectorized`；拒绝时写 `// AutoSIMD: scalar fallback: <原因>`；无候选循环的表达式体 helper 写 `// AutoSIMD: not applicable: <原因>`。覆盖统计区分“向量化 / 标量回退 / 不适用”，不区分内部 lowering 策略。
+
+## 入口与自动选择
+
+| 入口 | 自动尝试 | 拒绝后 |
+|---|---|---|
+| `IJobParallelFor` / `IJobFor` | 先试 straight-line 批 lowering，拒绝后试 control-flow 批 lowering（`while`/`do` 等） | 标量并写回退原因 |
+| `IJob` 的整段数据并行循环或 Block/`if` 分支/外层 `for`、`while`、`do` 体内局部循环、普通 `IJobChunk` | control-flow / Chunk lowering | 标量并写回退原因 |
+| `[NativeTranspile]` 静态方法 | 对候选循环子树检查标量数学门（含被调静态辅助方法），再尝试静态整数求和归约、straight-line 静态循环、control-flow 静态/局部循环 | 标量并写回退原因；无候选循环的表达式体 helper 标为 not applicable |
+
+`IJobEntity` 的 AutoSIMD 请求和显式读取 `ChunkEnabledMask` 的 `IJobChunk` 组合报告 NT031，使用标量入口。内部策略包括 `src/NativeTranspiler/Analyzer/Simd/` 的结构化直线 lowering、控制流/循环 lowering、Chunk 适配与 `CppStaticSumGenerator` 静态整数归约；它们共用 AutoSIMD 入口与 provenance，不是版本。
 
 ## 执行与数值规则
 
-- 普通 C++ 入口保留源循环顺序、值拷贝和字段回写。索引入口的 `return` 结束当前索引。
-- 原语法树中的字段、参数、局部变量按 Roslyn 符号绑定；同名局部变量保持局部含义，`this.Field` 访问 Job 字段。Chunk 改写节点通过 `SourceSyntax` 来源注解查询原树的符号、类型和循环控制；新建节点使用显式声明及容器参数表。
-- 标量 C++ 的 `int`、`long` 加减乘、取负、自增自减和相应复合赋值使用同宽无符号运算表达回绕。`long` 使用 `long long`，字面量使用 `LL/ULL`；混合 `int/uint` 运算采用 C# 的结果位宽。复合赋值先确定左值并读取旧值，再求右值，各求值一次。
-- AutoSIMD 的 varying `bool` 存为 0/1 整数向量；条件使用 `simd_mask`，两种表示在消费位置转换。逻辑运算和布尔条件不依赖生成文本中是否包含某个名字。
-- 条件取反直接反转最终掩码；浮点条件更新保留比较与掩码选择，NaN、相等值和符号零按源分支选择。
-- 每条数组写入使用所在语句的活动掩码；同一函数中的其它写入保留各自的条件与顺序。标量余量复用 C++ 语句翻译。
-- C++ 生成器从用在循环体内条件表达式的只读布尔字段中选择最多两个做特化。`Run` 和调度共用适配器的变体选择，其他布尔字段按普通运行时值处理。
-- `AutoSIMD.Enabled` 生成手写 SIMD 向量体，`Disabled` 生成标量体；向量体的数学按所选 `MathPrecision` 档验证，标量体与向量体共用同一套内核（`IEEE` 档才调 libm）。手工 SIMD intrinsic 的误差界按所选数学模式验证，逐位一致性需要单独验证。
-- `AutoSIMD.Enabled` 的实现与适配器共用精确浮点编译选项；这些单元作为对象库完整链接，按名称解析的入口保留在最终动态库中。
-- 带失败边界的数学调用通过原生执行错误通道传回托管异常。有限 `float2` 的长度与归一化使用双精度中间量。托管和标量 C++ 示例见 [MathRuntimeExample.cs](../../samples/EntJoySample/10_SIMD/MathRuntimeExample.cs)。
+- C++ job 的上下文 ABI 位于同目录私有 `<job>.abi.inl`：其中包含 `entjoy_generated::job_<Type>_<stableHash>` 命名空间、`Context` 结构体和布局 `static_assert`；主 `.cpp` 只 include 后用短别名引用。`.abi.inl` 带 `#pragma once`，由生成器自动清理，不是独立编译单元；ISPC wrapper 仍使用内联 context。
+- 多数组运行时 guard 使用 `EntJoy::Simd::AutoSimd::ranges_disjoint(...)`；同元素类型且索引表达式完全相同（含相同偏移或跨步）的数组对使用 `ranges_disjoint_or_same_view(...)`，区间不相交或两个 view 完全相同时才进入向量循环，不同索引表达式和混合元素类型仍要求严格不相交；数据并行/control-flow 与静态 straight-line 多数组循环（含跨步循环）共享 `SimdIndexExpression.IsInjectiveCounterIndex` 判定，只读数组对不生成互斥 guard。helper 定义在 `NativeAutoSimdSupport.h`；数据并行/批回退循环的临时变量使用 `simdBegin`、`simdEnd`、`vectorEnd`、`arraysDisjoint`、`simdOffset`、`laneBase`、`simdIndex` 等语义名；straight-line 批/静态循环使用 `autosimdFullWidth`、`autosimdVectorEnd`、`autosimdLaneBase`、`autosimdOffset`。
+- 普通 C++ 入口保留源循环顺序、值拷贝和字段回写。索引入口 `return` 结束当前索引；批适配器中的 `return` 只结束当前 Chunk。
+- `IJob` 的 Execute 递归扫描 Block、`if`/`else`、`switch` section、`unchecked`/`unsafe` 块、`foreach` over `NativeArray` 以及未命中向量化的外层 `for`/`while`/`do` 体：逐个 `for` 独立做数据并行/别名/依赖判定，命中的循环单独向量化并包在独立作用域内，周围语句和未命中分支保持标量；循环前声明的 uniform 标量和外层标量 `for` 归纳变量可进入向量体。静态 `void` 方法同样递归扫描局部循环。`try`/`lock`/`using` 仍缺标量 C++ 翻译；`NativeList` 仍无枚举器；候选循环仍仅限 `for`。
+- 候选循环的 fallible math（含同程序集静态辅助方法调用）按候选循环子树判定：标量兄弟语句的可抛出数学调用不阻止干净局部循环；候选循环内部有 fallible math 时保持标量且不生成不支持标记。直接 `Math.Sign(float/doubleArray[i])` 的静态 straight-line、批入口、IJob、Chunk 源使用 NaN 预扫描，发现 NaN 时整循环/整个入口回退标量，保持逐项写入与 `ArithmeticException` 顺序；直接 `Math.Abs` 的 sbyte/short/int32 数组元素（IJob/批字段及 Chunk 组件有符号整数叶字段）在批入口、IJob、Chunk 按各自 MinValue 预扫描，静态 straight-line 只接受 int32 数组元素，命中时回退标量并保持溢出异常与部分写入顺序；入口守卫计划按调用组合多个直接类型与 uniform 运行时检查，以独立标志和合取条件共同生效，间接调用仍按共享门禁回退标量，静态 straight-line 的窄数组元素及 long/decimal 保持标量。批入口、IJob、Chunk 与静态方法的 `Math.Clamp` 只读 uniform job 字段/静态值参数 min/max（或常量）先校验 min<=max，`MathF.Round(float,int)` 的只读 uniform digits（或有效常量）先校验 float 0..6 / double 0..15，失败时整入口回退标量；运行期 MidpointRounding mode 的只读 uniform 字段/静态值参数（含整数源显式枚举转换）先校验 0..4，并与 digits、Clamp 边界及直接预扫描同入口合取；varying/数组边界、单赋值只读局部别名归一到只读字段/静态参数；被改写局部别名、varying/数组边界及其它非常量别名保持标量。`IJobParallelFor`/`IJobFor` 批入口仍按整个方法体候选，整方法含其它 fallible math 时写 `AutoSIMD: scalar fallback: fallible math requires scalar execution`；ISPC 保留整方法门禁。
+- Chunk 结构体副本在写回同一列前，对同一列的再次纯读取仍看到原始列值；根副本与别名使用独立字段槽位，别名在声明时快照，根/别名本地修改互不污染。普通词法块、多 declarator、别名链与同声明多个副本均按局部符号拆解；跨组件或别名写回按结构体符号物化并提交全部实例字段，字段类型不能编码时整体回退标量。索引局部可按顺序仿射改写（`idx = i + c`、`idx += c`、`idx++/--`），条件/内层循环中改写则回退。Chunk 嵌套结构体字段只读链（如 `links[i].Target.TargetId`）按叶字段和最外层结构体 stride 发射词 gather；链上写、整结构体读取或不支持的叶字段保持标量。通用 control-flow 的 struct-local 字段改写只在同一 NativeArray/索引、无提前退出与嵌套循环、单次最终写回的 copy 形态放行；其余形态保持标量。Chunk 与通用多 `return` 循环中出现多个独立 int/uint/float/double 整列写入时，各写入独立 staged 变量并延迟到最早返回 lane（含）前提交；写后读通过 staged 值 blend 支持（直接计数器索引），同列多个简单整列写入按源码顺序依次 staged 并在读取时顺序 blend；支持的复合赋值（int：`+=` `-=` `*=` `/=` `&=` `|=` `^=` `%=` `<<=` `>>=` `>>>=`；float：`+=` `-=` `*=` `/=` `%=`；double：`+=` `-=` `*=` `/=`；`<<=`/`>>=`/`>>>=` 均支持任意 RHS）同样 staged，语句形式 `++`/`--` 以及 staged Chunk 整列上作为值使用的 prefix/postfix 自增/自减同样 staged；其它非局部自增作为值仍按通用门禁回退，不支持的复合赋值、非 int/float 或 struct copy 写回保持标量。
+- `float2` / `int2` / `uint2` 在 C++ 侧使用公有字段 `x`、`y`，与 C# 字段布局一致；标量与 SIMD 生成统一发射 `.x/.y`，读写、复合赋值和取引用遵循 C++ 公共字段左值语义。
+- 字段、参数、局部变量按 Roslyn 符号绑定；同名局部变量保持局部含义，`this.Field` 访问 Job 字段。Chunk 改写节点通过 `SourceSyntax` 来源注解查询原树符号、类型和循环控制。
+- C++ 上下文以类型化引用绑定；单 IJob、批处理与 Chunk 适配器的标量字段直接使用该引用，局部同名遮蔽下的 `this.Field` 也直接使用该引用，不再生成字段指针中转；编排按源码标识符选择无碰撞的上下文变量名，标量按值与引用快照规则保留，ISPC 后端仍使用原有指针绑定。
+- C++ job context 的 NativeArray 槽位使用 `EntJoy::Collections::NativeArrayView<T>`（`Data` / `Length`），C# 写入侧仍按指针对与长度写入；静态断言核对 `Context` 偏移与 `Length` 偏移，ISPC context 保持原始双字段布局。
+- C++ job 生成体用 `auto& <前缀><字段> = <上下文>.<字段>` 绑定数组视图，访问统一写 `.Data` / `.Length`；编排按编译单元源码标识符选择无碰撞的视图前缀。静态方法参数仍是 `T* ..._ptr, int ..._length` ABI。
+- 标量 C++ 的算术、取负、自增自减和复合赋值按 C# 运算符直接转译；`long` 使用 `long long`，字面量使用 `LL/ULL`。生成目标启用 `-fwrapv`；混合 `int/uint` 运算显式提升到 C# 结果位宽。带副作用的赋值先确定左值并读取旧值，再求右值，各求值一次。
+- AutoSIMD 的 varying `bool` 存为 0/1 整数向量；条件使用 `simd_mask`，两种表示在消费位置转换。逻辑与条件不依赖生成文本中的某个名字。条件取反直接反转最终掩码；浮点条件保留比较与掩码选择，NaN、相等值和符号零按源分支选择。
+- 每条数组写入使用所在语句的活动掩码；同一函数中的其它写入保留各自条件与顺序。标量余量复用 C++ 语句翻译。
+- `AutoSIMD.Enabled` 的向量体按所选 `MathPrecision` 档及具体函数映射到 `EntJoy::Mathematics::Simd` 或运行时 helper；标量余量/回退保持同一数学规则。带失败边界的数学调用通过原生执行错误通道传回托管异常。有限 `float2` 的长度与归一化使用双精度中间量。
+- 连续 `float2/int2/uint2` pair 支持局部/字段、gather/scatter、分量、转换、同类算术、与标量混合的已测运算及数学 helper；顶层 word-aligned 结构体数组元素局部按字段偏移拆成 int/uint/float 词 gather；顶层 `NativeArray.GetUnsafePtr()` 标量指针局部作为数组 gather 视图。
+- 循环支持常量步长固定循环展开、uniform runtime-bound 循环、varying-bound mask loop、varying break/continue/return 的逐 lane 屏蔽、动态边界与活动 mask 重算；`?:`、`&&`、`||` 及 masked 分支的 RHS/index 使用活动 mask，masked gather 只读取活动 lane，整数除法/取模对非活跃 lane 使用安全除数，if/else 局部更新用嵌套 select 保持非活跃 lane 旧值。`unchecked(expr)` 透明降低；int/uint 向量 `~` 使用 xor -1。
+- 静态方法支持字面量正步长 `i += c` 的仿射索引、`<`/`<=` int 参数界限、块体和固定内循环；多 NativeArray 在运行时按 `uint64_t` 区间检查两两不相交，重叠时执行原标量循环。静态整数数组求和走向量累加、`hsum` 横向归约与标量余量。
+- overlap-tail 只对独立连续向量写入启用：满宽写完后重算最后一个满宽向量，并用已处理 lane 掩码避免重复写；读改写、含 mask/循环/分支/局部副作用的形态保留标量余数。
 
-## 循环选择
+## 当前覆盖与标量边界
 
-`IntForLoop` 识别单个只读 `int` 计数器、关系条件和常量非零步长。计数器在循环体中被写入、取址或作为引用暴露时，不进入该优化。
+Release fixture：185 个 `AutoSIMD.Enabled` 任务中 **184 个向量化、1 个故意标量回退**（`AutoSimdScalarFallbackJob` 验证 `Output[index - 1]` 读、`Output[index]` 写的跨索引递推）；44 个静态方法中 **43 个向量化、1 个 not applicable（`CheckedRound`）**。直接 `Math.Abs` 的 sbyte/short/int32 在批入口、IJob、Chunk 直接数组元素及 int32 静态 straight-line 上按各自 MinValue 预扫描向量化，命中时回退标量；批/IJob/Chunk 与静态方法的 uniform 运行时 Clamp 边界、Round digits 与 MidpointRounding mode 在入口校验通过时向量化，失败时整入口回退标量；同一入口的多个直接预扫描与运行时校验按合取条件共同生效，失败时整入口回退标量。覆盖按统一 provenance 统计，不区分内部策略；名单与回退原因由 `tools/NativeTranspilerFixture/simd-coverage.ps1` 与 `simd-ir-stats.ps1` 输出。通用 control-flow 向量循环体与 Chunk 向量体支持 uniform/varying `switch`（selector 包含 int/uint/bool、底层 int/uint 的 enum 与窄整数；常量/关系/类型/声明模式、guard、非空 section、无 fallthrough，uint 关系比较使用无符号掩码；switch-local `break` 含顶层/嵌套/条件与非终态 break 后不可达语句截断；Chunk 循环内的 varying 列/局部选择子同样向量化）与单个或多个 void `return;` 的 early-return 前缀终止；IJob、静态方法 sole loop 与 Chunk 共用 int/uint/float/double 列/字段及同型 struct 整元素/字段 `=` copy staged 写回（uint 以位模式存入 `simd_value<int>`，支持 `=`、`+=` `-=` `*=` `/=` `&=` `|=` `^=` `%=` `<<=` `>>=` `>>>=`（`>>=` 逻辑移位，`/=`/`%=` 用无符号除模 helper）与自增自减；byte/sbyte/short/ushort/char 以 `simd_trunc_u8/s8/u16/s16` 归一化 staged 值，`bool` 以 0/1 存入 `simd_value<int>` 并支持 `=`、`|=`、`&=`、`^=`；基础数值字段及独立语句 `++`/`--` 支持 `=` 与对应复合赋值（float `%=` 用 fmod，double `%=` 走 std::fmod，uint `>>=` 用逻辑右移、`/=`/`%=` 用无符号除模 helper），基础数值/窄整数/bool 字段支持 `=`、复合赋值与前缀/后缀 `++`/`--`（独立语句及作为值返回截断后的旧/新值；窄/bool 经 `entjoy_gather_field` 宽化读取）；同计数器字段写后读/多次写入按顺序 staged blend；纯数值 switch 表达式（int/uint/bool/enum/窄整数 selector，常量/关系/类型/discard 及 and/or/not/括号模式、可选 when，带无 guard discard 臂或 bool true/false（含 and/or/not/括号组合、and 链受约束声明/类型模式及三值短路覆盖全集）、整数型 selector（含 char）的关系/常量/and/or/not 及 and 链一个或多个声明模式区间并集覆盖完整值域（如 >c/<=c、多段区间或 int y and >=0 / <0）、同类型无约束 declaration/type 穷尽臂）生成掩码 blend 临时值，标量余量生成 if 链 lambda（支持 int/uint/窄整数/bool/float/double 结果与臂内映射系统 Math/MathF 纯调用及 EntJoy.Mathematics.math 已映射纯调用（uniform 标量参数随 varying 调用广播为对应 simd_value）；系统 Math.Min/Max/Clamp 混合 varying/uniform 参数广播为 SIMD 向量，并支持 uint 与 byte/sbyte/short/ushort 的 Min/Max/Clamp（uint 无符号比较，非 int 整数标量 Clamp 用校验 lambda 保持 ExecutionError 语义；Math.Sign 支持 sbyte/short 非抛整数重载（归一化 int 符号 blend），`MathF.Round` digits/mode/三参数与 `Floor/Ceiling/Truncate` 的 varying 输入按 lane 经 `map_simd_float` 映射）；支持与 selector 同类型的一个或多个声明模式（and 链内声明、discard、when 守卫与结果引用））；通用 IJob/静态方法支持循环前的显式指针局部前导（`T* p = (T*)array.GetUnsafePtr()`，含自定义结构体指针），前导保留在向量循环前，缓冲/别名守卫回溯到源 NativeArray，字段访问使用结构体 gather 与 staged 标量写入；多 return 下全部写入按最早返回 lane 提交）。其它 `switch` 与复杂 copy 形态保持标量；外围循环 `continue`（含 uniform/varying `switch` 内）按每轮 skip mask 向量化。
 
-| 条件 | 生成方式 |
-|---|---|
-| 完整行程和最后一次增量可证明安全，且满足展开预算 | 按源顺序展开 |
-| uniform 边界 | 标量计数器与每 lane 的循环体掩码，每轮重新求边界 |
-| varying 归约，`<`、步长 1，值边界不变且无 `break/return` | 无符号行程计数与单调活动掩码；翻转符号位后使用 signed `hmax` 求最大行程 |
-| 其它已识别的 varying `for` | 每轮重新求边界的 mask loop，保留 `<=`、`>=` 及退出状态 |
+以下形态生成语义正确的标量 C++，不应假设有向量收益：
 
-行程预计算只接受可证明不变的局部值或值参数表达式。内存读取、可变边界、引用别名和包含端点的循环使用逐轮条件。`break` 移除该 lane 的后续迭代，`continue` 只结束本次循环体，`return` 还影响循环后的语句。
+- 未实现的数学函数或混合数值类型（例如部分 double 取整/舍入与部分未后缀 double 字面量混合）以及标量-only 数学调用；`Math.Sign` 的 int 向量已支持，float/double `Sign` 在静态 straight-line、批入口、IJob、Chunk 直接数组源上以 NaN 预扫描向量化，double/float `IEEERemainder` 已支持，直接 `Math.Abs` 的 sbyte/short/int32 经各自 MinValue 预扫描支持（静态 straight-line 限 int32），uniform 运行时 Clamp 边界与 Round digits 经入口校验支持（运行时 mode、varying/数组边界与实例局部别名参数仍标量）；
+- 未接通的 pair 混合运算或组件写回；
+- 未覆盖的复合控制流（如 masked loop 内的多语句 `else`、嵌套 varying-bound 循环）或不能满足循环/别名/每次迭代依赖安全条件的形态；
+- 含跨迭代依赖、共享元素副作用、标量索引但无法按数据并行循环规范化的循环；
+- varying switch 的未支持形态：selector 不是 int/uint/bool、底层为 int/uint 的 enum 或 byte/sbyte/short/ushort/char 窄整数、空 section、fallthrough，或递归/其它复杂模式 case（C# 在 `not`/`or` 内声明变量报 CS8780）；窄整数 selector 按 int32 lane 处理；常量模式、关系模式（`<`、`<=`、`>`、`>=`）、精确 selector 类型或 `object` 的类型模式（`TypePatternSyntax`）、`and`/`or`/`not`/括号组合及 `when` guard 支持向量化；switch-local `break`（含嵌套/条件）按最近循环/`switch` 目标退出，非终态 `break` 后的不可达语句不生成；varying switch 内被写入的局部变量即使只赋常量也会提升为 varying；
+- uniform selector 的 pattern switch 在 guard uniform 时以标量 if/else 链生成，guard varying 时以 broadcast selector 的掩码链生成；uniform selector 的一个或多个同类型/`_` 声明模式（也可在 `and` 链中与其它模式组合）通过 C++ if-init 绑定选择子，变量在 guard 与 section 共享；varying selector 的一个或多个同类型/`_` 声明模式（可带 varying `when`，也可在 `and` 链中组合）把模式变量映射到 selector lane 值并参与掩码链。
+- 数据并行 early-return 循环中存在其它非 int/uint/byte/sbyte/short/ushort/char/float/double 列或复杂 bool 表达式、复杂来源、不同索引字段读写或有后续依赖的 struct copy 写回、其它非局部自增作为值等需要完整事务化的列写入形态；同型 struct 的整元素/字段 `=` copy 可由同索引 NativeArray 元素或同型字段作来源进入 staged 写回（Chunk 按列/字段依赖校验，通用循环对目标同数组后续访问保守回退）；复杂 switch 表达式（模式变量绑定、无 guard discard 且非可证明穷尽、赋值/自增/未映射调用/嵌套结果）与非字段宽指针解引用回退标量；静态 `CheckedRound` 是无数组、无循环的标量数学 helper（无数据并行维度，标为 not applicable）；
+- `IJobEntity` 的 AutoSIMD 请求与 `IJobChunk` 显式 `ChunkEnabledMask` 组合（NT031）。
 
-Chunk SIMD 接受单个从 0 开始、步长 1、以组件视图长度或 `chunk.Count` 为界的完整实体循环；循环外仅有组件视图绑定，组件访问使用当前实体索引。内层 int 循环复用原树分析，支持固定、可变、包含端点与反向步长，以及内层 `break/continue`。
+## 重构收口状态
 
-通过存储隔离检查的结构体副本拆为局部字段向量，循环内保留局部值，仅在源写回位置提交修改过的字段。局部变量按原始符号生成内部名字，相邻作用域可复用不同类型的同名变量。字段读取和写回区分 32 位整数、浮点及对应双分量类型，gather 按组件实际步幅寻址。
+- AutoSIMD 数据并行循环的边界、存储读写、索引关系、guard 义务、批入口控制转移与 job 状态写入由共享源级模型给出；`DataParallelLoop` 仅保留为 ISPC 兼容外壳，静态 straight-line 不独立扫描数组别名。
+- Chunk 的列身份、字段路径、读写、副本/别名版本与索引事实由 `SimdChunkModel` 提供；列、参数、计数器和副本按符号绑定。支持带符号常量起点、缩短范围、只读组件混合固定偏移、写入组件统一偏移、顺序仿射索引改写、普通词法块循环、同声明多副本、任意别名链独立快照、全字段提交与跨组件/别名写回。
+- `SimdMathCapabilities` 集中数学映射、可向量化函数名、varying 参数类型、可抛性与精度核名；`SystemMathCall`、`SimdVectorizability`、straight-line、变量分析和 control-flow 发射均按绑定符号/接收者类型和能力表分类，不再维护彼此矛盾的标识符名单。
+- `SimdControlFlowGenerator` 是通用表达式后端，`SimdStraightLine` 是内部快速编码路径；两者共享源级合法性与数学能力规则，不能编码的形态通过不支持标记或显式拒绝整体回退标量。字段类型、switch、内层循环、分支内索引改写和未映射调用均保持完整回退，不生成半截向量代码。
+- straight-line 只保留 typed IR、校验与 C++ 打印；共享事实由 `SimdLoopModel` / `SimdChunkModel` / `SimdMathCapabilities` 提供。
+- 保留的安全边界：条件/内层循环内改写索引、非普通词法块的控制流位置、整值逃逸、不可编码字段类型或未映射调用继续走标量。直接 float/double `Sign` 的 NaN 预扫描、直接 sbyte/short/int32 `Abs` 的 MinValue 预扫描与 uniform 运行时 Clamp/Round 校验由可组合入口守卫计划共同管理，同一入口可同时使用多类检查并按合取条件进入向量路径；经辅助方法间接调用、静态 straight-line 窄数组 Abs、单赋值只读局部别名归一到只读字段/静态参数；被改写局部别名、varying/数组边界及其它非常量别名仍回退标量。
+- 生成路径不在 C++/ISPC 文本上做形态匹配或替换：Chunk scalar remainder 通过结构化翻译参数指定循环变量、起点和计数变量；return 在翻译到目标语句时按 chunk/batch/lane 上下文输出 `goto`/`break`/拒绝标记；结构体字段 gather 分量由 AST 分量 helper 按指针偏移直接生成；向量化调用按绑定方法符号分类，hoist/pair 接收者按原始 AST 与语义类型判断，内联逐 lane 循环由发射点显式标记格式化。Chunk 摊平槽文本后处理、未使用 mask 文本清理、循环乘数/条件 broadcast 文本 hoist、生成表达式形态解析均已移除。
+- AutoSIMD 变量分析与 straight-line 局部分析以 Roslyn 声明符号绑定规范名，表达式读取先按符号命中；Chunk 元素别名、根/副本声明、实体循环与 `chunk.Count` 重写、C++ uniform 候选和间接写检查按原符号或来源标注匹配。外部 .NET/EntJoy API 由 `NativeApiSurface` 按绑定方法/属性符号与元数据身份识别。源码变量可任意改名，不要求 `i`、`index`、`length` 等命名；固定 API 成员名（如 `NativeArray.Length`、`Span.Length`）属于外部符号契约。生成名映射仍保存规范字符串用于输出 C++，语义判断不依赖用户选择的名字。
 
-逐 Chunk 副作用、退出实体循环、跨索引依赖、可观察的副本别名、未支持的字段宽度、SendEvent 等使用原树生成标量入口。批适配器中的 `return` 只结束当前 Chunk。代码生成异常由生成器诊断报告。
-
-## 实现职责
-
-| 文件 | 职责 |
-|---|---|
-| `CppJobGenerator`、`.Entries` | 后端和入口分派、各类 Job 的执行函数 |
-| `CppJobGenerator.Fields`、`.AdapterFields` | 字段用途分析、上下文与适配器字段绑定 |
-| `CppJobGenerator.Adapters`、`.RangeAdapters`、`.ChunkAdapters` | C ABI 入口与上下文解码 |
-| `CppJobGenerator.Types`、`.ChunkSimd` | 依赖类型收集、Chunk 预处理与 SIMD 入口 |
-| `CppPointerStatementTranslator`、`CppBatchStatementTranslator` | 标量语句、符号绑定、批参数映射及整数语义 |
-| `SimdVariableAnalyzer`、`SimdVectorizability` | 值分类与向量化能力判定 |
-| `SimdExpressionTranslator`、`.Operators` | 表达式分派、符号、布尔表示、运算与条件值 |
-| `SimdExpressionTranslator.Memory`、`.Stores`、`.Calls` | 内存读取、掩码写入、函数与数学调用 |
-| `SimdControlFlowGenerator`、`.Branches`、`.Locals` | 语句分派、分支掩码、变量与广播提升、lane 的退出状态 |
-| `SimdLoopGenerator` | 循环条件、步长、展开和归约行程 |
-| `SymbolHelper.GetBoundSymbol/GetBoundType`、`IntForLoop`、`CppIntegerSemantics` | 原树语义查询边界、循环契约与整数位宽 |
-
-新增语法放入对应翻译模块，新增类型扩展现有类型映射。修改向量化能力时，同步检查校验与发射路径。生成文本中的局部改写只处理固定的入口衔接；存储语义直接在语法节点处决定。
-
-## 支持边界与验证
-
-这是一组已实现的 C# 子集规则。原始用户标识符仍需能直接用于目标语言，例如 C++ 关键字 `signed` 不适合作为局部变量名。AutoSIMD 的宽整数、引用、调用副作用、跨 lane 共享写入及其它复杂形态以现有能力校验和生成标记为边界，不能从标量 C++ 的支持推断其向量版本也受支持。无检查整数规则不提供 C# 的溢出异常。
-
-边界诊断见 [NativeTranspiler-Boundaries-and-Diagnostics.md](NativeTranspiler-Boundaries-and-Diagnostics.md)。生成结构测试位于 `tests/NativeTranspiler.Tests`；原生结果对照包括 `TranslationSemanticsFixture` 的掩码、同名绑定、布尔值、求值顺序、整数极值与循环边界。
-
-### 2 分量向量元素
-
-`float2` / `int2` / `uint2` 元素可以进向量路径：整元素按 gather 读、整元素按两个分量各取 lane 写回，寄存器类型统一为 `simd_value<float2>` / `simd_value<int2>`（`uint2` 与 `int2` 同布局，指针按位重新解释）。字段级读写（结构体里的 `uint2` 字段）走 `n_gather_*` 与字段偏移。
-
-`uint2` 的无符号语义由 helper 承担：`/`、`%`、`>>` 在任一侧是无符号时映射到 `simd_div_u32` / `simd_mod_u32` / `simd_shr_u32`，标量与 pair 共用同一组重载。`+`、`-`、`*` 走补码运算，与原语义一致。复合赋值（`Values[i] *= 2`）与带对象初始化器的整体结构体赋值不在支持范围，生成 `SIMD_StructCompoundAssign` / `SIMD_ObjectInitializerStore` 标记，构建期失败而不是静默错值。
+## 验证
 
 ```powershell
-dotnet test tests/NativeTranspiler.Tests/NativeTranspiler.Tests.csproj -c Release
-dotnet run --project tools/NativeTranspilerFixture/NativeTranspilerFixture.csproj -c Release -p:FixtureIspc=true
-dotnet build samples/EntJoySample/EntJoySample.csproj -c Release -t:Rebuild
-dotnet run --project tools/AutoSIMDVerify/AutoSIMDVerify.csproj -c Release
-dotnet run --project tools/AutoSIMDEdgeCases/AutoSIMDEdgeCases.csproj -c Release
+dotnet test tests/NativeTranspiler.Tests/NativeTranspiler.Tests.csproj -c Debug --no-restore
+dotnet build tools/NativeTranspilerFixture/NativeTranspilerFixture.csproj -c Debug --no-restore --no-incremental -m:1 -p:UseSharedCompilation=false
+dotnet run --project tools/NativeTranspilerFixture/NativeTranspilerFixture.csproj -c Debug --no-restore --no-build
+powershell -NoProfile -File tools/NativeTranspilerFixture/simd-ir-stats.ps1 -Configuration Debug
+powershell -NoProfile -File tools/NativeTranspilerFixture/simd-coverage.ps1 -Configuration Debug
+dotnet build samples/EntJoySample/EntJoySample.csproj -c Release --no-restore -m:1
+powershell -NoProfile -File tools/perf-guard/perf-guard.ps1
 ```
 
-两个 `AutoSIMD*` 工具从仓库 `bin/` 拷贝 `Native*.dll` 到自己的输出目录；日志里 `fallback=none` 才说明跑的是原生产物。32 位脚本用 `-m32` 编译一个包含 `NativeGeneratedSupport.h` 的探针，必须被 `static_assert` 拦下。
-
-性能比较冻结两套完整产物，保持调度器二进制、输入、预热和测量帧数相同，交替运行多轮。单一负载的结果只说明该负载，不能作为所有 Job 都更快的结论。
-
-### Fastest 档的实测误差
-
-口径与 libm 测试一致：`err = |bits(out) - bits(ref)|`，`ref` 是 double 参考值按 round-to-nearest 折回的 float；结果次正规或为 0 时按 2^-149 的绝对误差计（AVX2、`NSIMD_WIDTH=8`、`/fp:precise`，`tools/MathUlpCheck`）。
-
-| 函数 | 输入域 | max ULP | p99.9 | 均值 |
-|---|---|---|---|---|
-| sin | [-π, π] | 1.00 | 1.00 | 0.12 |
-| sin | 到 ±1e4、1e6..1e7 | 1.00 | 1.00 | 0.16 |
-| cos | [-π, π] / ±1e4 / 1e6..1e7 | 2.00 | 1.00 | 0.16 |
-| log | [1e-37, 1e38] | 1.00 | 1.00 | 0.31 |
-| exp | [-87, 88] | 1.00 | 1.00 | 0.06 |
-| tan | [-1.5, 1.5] | 3.00 | 2.00 | 0.41 |
-| atan | [-20, 20] | 2.00 | 1.00 | 0.36 |
-| asin | [-1, 1] | 2.00 | 2.00 | 0.34 |
-| acos | [-1, 1] | 3.00 | 2.00 | 0.44 |
-| sinh | [-10, 10] | 2.00 | 1.00 | 0.27 |
-| cosh | [-10, 10] | 1.00 | 1.00 | 0.23 |
-| tanh | [-5, 5] | 2.00 | 2.00 | 0.27 |
-| atan2 | 全象限 | 2.00 | 2.00 | 0.37 |
-| pow | 底数 [0.01,10]，指数 [-3,3] | 1.00 | 1.00 | 0.02 |
-
-sin/cos 的 `|x|` 归约在 double 里完成（三段 π/2），`|x| > 1e7` 时改走 libm 逐 lane 精确归约。log 在 `|x-1| <= 0.25` 走 `log(1+t)` 级数，其余用尾数归约加两段 ln2。asin/acos 的 `1-x²` 按 `(1-x)(1+x)` 计算，sinh/cosh/tanh 在 `|x| < 0.25` 走 Taylor，pow 走 SLEEF 的 exp2(y·log2 x) 路线：指数与尾数在 float 域取出，log2 只对 [1,2) 的尾数展开，log2/exp2 都在 double 里算，最后折回 float。
-```powershell
-dotnet test tests/NativeTranspiler.Tests/NativeTranspiler.Tests.csproj -c Release
-dotnet run --project tools/NativeTranspilerFixture/NativeTranspilerFixture.csproj -c Release -p:FixtureIspc=true
-dotnet build samples/EntJoySample/EntJoySample.csproj -c Release -t:Rebuild
-dotnet run --project tools/AutoSIMDVerify/AutoSIMDVerify.csproj -c Release
-dotnet run --project tools/AutoSIMDEdgeCases/AutoSIMDEdgeCases.csproj -c Release
-```
-
-两个 `AutoSIMD*` 工具从仓库 `bin/` 拷贝 `Native*.dll` 到自己的输出目录；日志里 `fallback=none` 才说明跑的是原生产物。32 位脚本用 `-m32` 编译一个包含 `NativeGeneratedSupport.h` 的探针，必须被 `static_assert` 拦下。
-
-性能比较冻结两套完整产物，保持调度器二进制、输入、预热和测量帧数相同，交替运行多轮。单一负载的结果只说明该负载，不能作为所有 Job 都更快的结论。
-
-### Fastest 档的实测误差
-
-精度档只作用于向量 lane 路径：生成代码的标量段（尾部元素、未向量化的 job）通过 `EJ_*` 入口调用与向量体同一套实现（精度档为 `IEEE` 时才是 libm），因此同一 job 内不会出现两套精度。`NativeSIMD_math.h` 的 `SIMD_MATH_PRECISION == 1` 分支里 `sin`/`cos`/`log`/`exp` 是内联多项式（AVX2），`log10`/`tan`/`asin`/`acos`/`atan`/`atan2`/`sinh`/`cosh`/`tanh`/`pow`/`sincos` 由它们组合而成；只有 AVX512 与非 AVX2 平台仍走逐 lane 标量回退。实测（AVX2、8 宽、`/fp:precise`，`tools/MathUlpCheck`）：
-
-| 函数 | 输入域 | absULP 最大 | absULP 均值 | relULP 最大 |
-|---|---|---|---|---|
-| sin | [-π, π] | 1.00 | 0.10 | 2.00 |
-| cos | [-π, π] | 1.00 | 0.11 | 2.00 |
-| sin | [0, 8π] | 12.06 | 2.59 | 11943 |
-| sin | [-100, 100] | 60.00 | 11.85 | 53848 |
-| sin | [-1000, 1000] | 508.00 | 107.37 | 370352 |
-| sin | [-10000, 10000] | 8185.50 | 1183.35 | 4511307 |
-| cos | [-10000, 10000] | 8174.63 | 1177.24 | 4333430 |
-| log | [1e-37, 1e38] | 128.00 | 16.57 | 8428 |
-| log | [0.999, 1.001] | 10.30 | 4.05 | 9606 |
-| exp | [-1, 1] | — | — | 1.99 |
-| exp | [-87, 88] | — | — | 2.00 |
-| log10 | [1e-37, 1e38] | 128.00 | 11.68 | — |
-| tan | [-1.5, 1.5] | 32.00 | 1.02 | 4.00 |
-| atan | [-20, 20] | 2.00 | 0.69 | 2.53 |
-| asin | [-1, 1] | 14.00 | 0.29 | 9.02 |
-| acos | [-1, 1] | 16.00 | 1.06 | — |
-| atan2 | 全象限 | 4.00 | 0.79 | 2.55 |
-| sinh | [-10, 10] | 16384 | 287 | 51.9 |
-| cosh | [-10, 10] | 16384 | 226 | 325 |
-| tanh | [-5, 5] | 1.00 | 0.26 | — |
-| pow (x>0) | 底数 [0.01,10] | — | — | 26.4 |
-
-`absULP = |out - ref| / 2^-24`，`relULP = (|out - ref| / |ref|) / 2^-24`。sin/cos 的绝对误差随 `|x|` 线性增长：三次 π/2 归约在 float 下精度有限，`|x|` 越大残余误差越大。log 的相对误差在 75 个数量级上均值 0.55 ULP，接近 1 时由绝对误差主导。
-### High 档
-
-`SIMD_MATH_PRECISION == 2` 是 double 中间精度实现（AVX2）：8 个 float lane 拆成两组 4 lane double，算完折回 float。逐函数实测（同口径标准 ULP）：
-
-| 函数 | max ULP | 相对 libm |
-|---|---|---|
-| sin / cos | 1.00 | 1.6–3.4× |
-| tan | 1.00 | 1.61× |
-| log | 1.00 | 2.96× |
-| exp | 0.00 | 2.92× |
-| atan / asin / acos | 0.00 | 1.17–2.96× |
-| sinh / cosh / tanh | 0.00 | 2.40–3.36× |
-| pow | 1.00 | 2.71× |
-
-表中 0.00 表示该域内全部样本与正确舍入结果的位模式一致。High 档在 AVX2/AVX512/NEON 上是 double lane 实现；SSE4.1 无 FMA 且只有 4 lane，High 档用 float 域实现（1–3 ULP）；AArch32 与其它平台逐 lane libm。
-### 端到端加速的构成
-
-当前重跑载体是 `tools/JobLibsBenchmark --codegen`：同一份 C# `Execute` 由转译器生成 C++ 标量、ISPC 与 AutoSIMD 三份后端产物，同一调度参数、同进程逐场景计时。三份产物共用输入与调度器，所以差值是后端差异，不是调度差异。总加速包含两段，必须分开看：去掉接口分发与逐元素边界检查（标量 C++ 相对托管）、以及向量化（SIMD 相对标量 C++）。完整表与命令见 [性能基线（2026-12-01）](Performance-Baseline-20261201.md) 的 A 节 codegen 产物。
-
-2026-12-01 会话的逐场景读数（ms/样本，9 轮取中位），`Codegen-Cpp` → `Codegen-Simd`：
-
-| 场景 | Cpp 标量 | AutoSIMD | 比值 |
-|---|---|---|---|
-| `SinF32` | 0.6509 | 0.3388 | 1.92× |
-| `SinCosLogF32` | 1.7247 | 0.3646 | 4.73× |
-| `Window2F32` | 0.7253 | 0.3305 | 2.19× |
-| `Loop8F32` | 0.3850 | 0.3115 | 1.24× |
-| `S5-Xorshift` | 10.5488 | 1.3261 | 7.95× |
-| `S6-Branch` | 43.0528 | 3.6757 | 11.71× |
-| `FmaF32` | 0.3284 | 0.3220 | 1.02× |
-| `CopyU8` | 0.0928 | 0.0911 | 1.02× |
-| `GatherF32` | 0.3368 | 0.3119 | 1.08× |
-| `SelectF32` | 0.3312 | 0.3158 | 1.05× |
-
-收益集中在计算密集与分支密集场景：`S6-Branch` 11.7×、`S5-Xorshift` 7.95×、`SinCosLogF32` 4.73×。纯拷贝（`CopyU8`）与纯 FMA 已经撞内存带宽，向量化只有 2%；`AddU8` 上 AutoSIMD 反而比标量慢（0.0939 对 0.0874），这类宽度不足 8 lane 的短循环不要指望 SIMD。读数随机器负载浮动，跨运行不可相减。
-### 平台覆盖
-
-| 平台 | Fastest | High |
-|---|---|---|
-| AVX2 | 内联多项式，全函数覆盖（1–3 ULP） | double 中间精度，全函数（0–1 ULP） |
-| AVX512 | 复用 AVX2 内核（16 lane 拆两组 8 lane），全函数；组合函数用 `__mmask16` + `mask_blend` | 复用 AVX2 的 `__m256` 实现，全函数 |
-| NEON (aarch64) | 双精度归约＋float 多项式，全函数（1–3 ULP） | double lane 实现，全函数（0–1 ULP） |
-| SSE4.1 | 双精度归约＋float 多项式，全函数（1–3 ULP；`pow` 走 libm） | 同一套 float 域实现（1–3 ULP，`pow` 走 libm） |
-| AArch32 / 其它 | 逐 lane libm | 逐 lane libm |
-
-NEON 路径要求 aarch64：实现用到 `vdivq_f32` 与 `vrnd*q_f32` 等 ARMv8 指令，
-`NSIMD_NEON` 的判定只看 `__aarch64__` / `_M_ARM64`，AArch32 走标量路径。
-
-加速比（相对逐 lane libm，同进程交替 7 轮取中位，单位 ns/元素）：
-
-| 函数 | AVX2 (8-wide) | SSE4.1 (4-wide) |
-|---|---|---|
-| exp | 0.33 vs 1.90 → 5.7x | 0.90 vs 1.72 → 1.9x |
-| log | 0.54 vs 2.06 → 3.8x | 1.6 vs 1.96 → 1.2x |
-| tan | 0.61 vs 1.91 → 3.1x | 1.96 vs 1.90 → 1.0x |
-| atan | 0.29 vs 2.54 → 8.6x | 1.09 vs 2.54 → 2.3x |
-| asin | 0.65 vs 2.95 → 4.6x | 2.06 vs 2.98 → 1.4x |
-| acos | 0.74 vs 2.90 → 3.9x | 2.45 vs 2.82 → 1.1x |
-| sinh | 0.81 vs 3.26 → 4.0x | 2.2 vs 3.26 → 1.5x |
-| cosh | 0.81 vs 2.96 → 3.7x | 2.24 vs 3.0 → 1.3x |
-| tanh | 0.59 vs 2.87 → 4.9x | 1.46 vs 2.9 → 2.0x |
-| pow | 2.14 vs 4.31 → 2.0x | libm 回退 |
-
-SSE4.1 只有 4 lane 且没有 FMA，`tan`/`log`/`acos` 基本没有收益（≤1.2x）；
-AVX2 全函数都在 2x 以上。
-
-SSE4.1 的 High 档用 float 域实现（精度 1–3 ULP，不追求 ~1 ULP）：同一套算法的
-2 条 double lane 版本在本机测得 0.32–0.79x（比 libm 慢），因此不采用。
-float 域版本实测 1.02–2.11x（exp 1.81x / atan 2.11x / tanh 2.03x / tan 1.02x）。
-
-AVX512 与 NEON 的数值验证依赖模拟：本机 CPU 不支持 AVX512，也没有 ARM 设备。AVX512 在本地 Windows SDE 10.13.1 下跑通全部数学门禁；NEON 由 CI 用 `qemu-aarch64` 运行。两者都另有交叉编译的类型检查。
-
-### 定义域与特殊值
-
-定义域不逐函数手写，统一收敛到 `src/NativeDll/NativeSIMD_math.h` 顶部的一组策略函数，各平台的 `N_EXP` / `N_LOG` / `N_TANH` / `N_ATAN2` 宏在调用内核后再套一层：
-
-| 函数 | 规则 |
-|---|---|
-| `_n_dom_exp` | `+inf → +inf`，`-inf → 0`，NaN 透传；`2^n` 拆成两段等量因子，`2^128` 尾段不再少一半 |
-| `_n_dom_log` | `0 → -inf`，负数 → NaN，`+inf → +inf`，NaN 透传 |
-| `_n_dom_tanh` | `|x| > 20` → 带符号的 1，NaN 透传 |
-| `_n_dom_asin` / `_n_dom_acos` | `|x| > 1` → NaN；`acos(1)` 精确为 `+0` |
-| `_n_dom_atan2` | `±inf` 组合（`±π/2`、`±π/4`、`±3π/4`、`±0`、`±π`）与 `y = ±0` 的符号 |
-| `_n_dom_pow` | `y = ±0` 或 `x = 1` → 1；`±inf` 底数与零底数按奇偶给 `±inf` / `±0` |
-| `_n_dom_odd_zero` | `sin`/`tan`/`atan`/`asin`/`sinh`/`tanh` 在 `±0` 处返回输入，保留符号 |
-
-新增内核只要走宏就自动获得这些行为，不会出现某个精度档漏一处。
-
-float 次正规在 `log` 上先放大 2^24、结果补回 `24·ln2`，Fastest 与 High 两档一致（`log(1.4e-45) = -103.279`）。
-
-`pow` 的内核（AVX2 / NEON / libm 回退）只算 `|x|^y`，符号、奇偶、零底数、±inf 与 NaN 全部由 `_n_dom_pow` 判定：整数指数按奇偶给符号，`|y| ≥ 2^23` 视为偶数整数，因此 `pow(-0, 3) = -0`、`pow(-0, -3) = -inf`、`pow(-2, 2^23) = +inf`。
-
-奇函数（`sin`/`tan`/`atan`/`asin`/`sinh`/`tanh`）在 `x = ±0` 时返回输入本身，零的符号得以保留。`sin`/`cos` 的 Cody-Waite 归约在 `|x| > 1e7` 时改为按 lane 调 libm；`tan` 在同一阈值整条走 libm，因为分别回退的 `sin`/`cos` 相除会在极值处得到 `0/0` 或 `inf`（`tan(1e38)` 由此得到正确值）。
-
-宏层的 `N_*` 用 `[&](n_float _v){ ... }((a))` 接收实参，操作数只求值一次，带副作用的表达式也安全；`domain.cpp` 里用计数用例守住这条。
-
-### 跨平台数值门禁
-
-两个工具都跑 Fastest / High / IEEE（逐 lane libm）三档，任一断言失败时进程退出码非零：
-
-| 工具 | 覆盖 | 判定口径 |
-|---|---|---|
-| `tools/MathUlpCheck` | 各函数在连续区间上的 ULP 分布 | `|bits(out) - bits(ref)|`，次正规按 `2^-149` 计的绝对误差；非有限参考值不计入（区间采样里溢出属正常） |
-| `tools/MathUlpCheck/domain.cpp` | 223 项定点用例：`0`/`±0`/负数/`±inf`/NaN/次正规、`exp` 溢出边界、`pow` 定点、`atan2` 十四象限、`N_SINCOS`、`N_LOG10`，并校验宏参数只求值一次 | 按结果类别比对（NaN / `±inf` / `±0` / 有限值），类别不符即失败 |
-
-`ENTJOY_MATH_ISA` 选择目标指令集。`.github/workflows/native-math.yml` 五个作业：
-
-| 作业 | 指令集 | 运行方式 |
-|---|---|---|
-| `avx2` | AVX2 | 托管 runner 原生运行，Fastest 与 High 两档的 ULP 与定义域门禁 |
-| `avx512` | AVX512 | 编译门禁严格；数值执行经 Intel SDE，托管 runner 上 SDE 会 SIGSEGV，因此该步只是 best effort（同一产物在本地 Windows SDE 10.13.1 上跑通） |
-| `sse41` | SSE4.1 | `-msse4.1 -mno-avx` 原生运行，Fastest / High / IEEE 三档门禁 |
-| `neon` | NEON (aarch64) | `aarch64-linux-gnu-g++` 交叉编译后由 `qemu-aarch64` 运行，Fastest 与 High 两档门禁（IEEE 档在 avx2/sse41 上验证） |
-| `arm32` | AArch32 | `-mfpu=neon -mfloat-abi=hard` 后由 `qemu-arm` 运行；数学走标量回退，验证回退路径 |
-
-`pow` 在 SSE4.1 与 AArch32 上回退 libm；NEON 的 High 档 `pow` 也回退 libm，Fastest 档是内联实现。回退实现与内联内核一样只返回 `|x|^y`，符号由 `_n_dom_pow` 补，避免同一结果被处理两次。
-
-发布门禁 `EntJoy Release Gate` 里的 `math-gate` 作业跑同一套 Fastest / High / IEEE 三档门禁，并在最终 `needs` 里，因此改数学会挡住发布。
+数值与特殊值语义由 `NativeSIMD_math.h` 的标量/向量共用实现及 fixture 的原生运行比对保证；新增向量化形态必须同时补单元测试、真实原生编译/运行对照和相应断言。`simd-ir-stats.ps1`、`simd-coverage.ps1` 只报告覆盖、标量回退与 not applicable，不代表数值正确性或性能。当前实现说明与交接见 [AutoSIMD 设计](AutoSIMD-Design.md) 与 [AutoSIMD 交接](AutoSIMD-Implementation-Handoff.md)；各 AutoSIMD 入口的泛化必要性、语义边界与优先级见 [AutoSIMD 泛化审计](AutoSIMD-Generalization-Audit.md)。

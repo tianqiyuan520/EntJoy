@@ -167,17 +167,18 @@ namespace EntJoy.ECS.JobSystem
 
         private static EntityFilterData WriteFilter(ref PayloadLayout layout, Chunk chunk, QueryBuilder query)
         {
-            int words = query.HasRelationshipFilter ? ChunkEnabledMask.GetWordCount(chunk.EntityCount) : 0;
+            bool structural = query.HasStructuralEventFilter;
+            int words = query.HasRelationshipFilter || structural ? ChunkEnabledMask.GetWordCount(chunk.EntityCount) : 0;
             var filter = new EntityFilterData
             {
                 relationshipBits = layout.Take<ulong>(words),
-                enabledCount = query.AllEnabled?.Length ?? 0
+                enabledCount = structural ? 0 : query.AllEnabled?.Length ?? 0
             };
             filter.enabledBitMaps = (void**)layout.Take<nint>(filter.enabledCount);
             if (filter.relationshipBits != null)
             {
                 var bits = new Span<ulong>(filter.relationshipBits, words);
-                ComputeChunkMask(chunk, null, query, bits).Bits.CopyTo(bits);
+                ComputeChunkMask(chunk, structural ? query.AllEnabled : null, query, bits).Bits.CopyTo(bits);
                 chunk.Archetype.Owner.CheckRelationshipPreparation("job-filter-bits");
             }
             if (filter.enabledBitMaps != null)

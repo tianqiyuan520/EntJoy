@@ -98,6 +98,62 @@ namespace EntJoy.Collections
         public int Length => _length;
         public T this[int index] { get { return default; } set { } }
     }
+    public struct NativeReference<T> where T : unmanaged
+    {
+        private NativeArray<T> _value;
+        private long _layout0;
+        private long _layout1;
+        public int Length => _value.Length;
+        public T Value { get => default; set { } }
+        public unsafe T* GetUnsafePtr() => null;
+    }
+    public struct NativeHashMap<K, V> where K : unmanaged where V : unmanaged
+    {
+        private NativeArray<int> _header;
+        private long _layout0;
+        private long _layout1;
+        public bool IsCreated => false;
+        public int Capacity => 0;
+        public int Count => 0;
+        public bool TryAdd(K key, V value) => false;
+        public bool TryGetValue(K key, out V value) { value = default; return false; }
+        public bool ContainsKey(K key) => false;
+        public bool TrySetValue(K key, V value) => false;
+        public bool Remove(K key) => false;
+        public void Clear() { }
+        public unsafe void* GetUnsafeEntriesPtr() => null;
+    }
+    public struct NativeHashSet<T> where T : unmanaged
+    {
+        private NativeArray<int> _header;
+        private long _layout0;
+        private long _layout1;
+        public bool IsCreated => false;
+        public int Capacity => 0;
+        public int Count => 0;
+        public bool Add(T item) => false;
+        public bool Contains(T item) => false;
+        public bool Remove(T item) => false;
+        public void Clear() { }
+        public unsafe void* GetUnsafeEntriesPtr() => null;
+    }
+    public struct NativeQueue<T> where T : unmanaged
+    {
+        public bool IsCreated => false;
+        public bool IsEmpty => false;
+        public int Capacity => 0;
+        public int Count => 0;
+        public bool TryPeek(out T item) { item = default; return false; }
+    }
+    public struct NativeRingQueue<T> where T : unmanaged
+    {
+        public bool IsCreated => false;
+        public bool IsEmpty => false;
+        public bool IsFull => false;
+        public int Capacity => 0;
+        public int Count => 0;
+        public bool TryPeek(out T item) { item = default; return false; }
+    }
 }
 namespace EntJoy.Mathematics
 {
@@ -237,11 +293,8 @@ namespace EntJoy.ECS
         }
 
         /// <summary>
-        /// 跑一次生成器并返回全部产物文本 + 诊断。
-        /// <paramref name="autoSimdMeasured"/> 默认 <c>true</c>：测试夹具的绝大多数用例就是**为验证
-        /// AutoSIMD 产物**而存在，等价于"已由本夹具/AutoSIMDVerify 量过"；默认关闭时的行为（NT024 error）
-        /// 由 NT05 的专项用例显式传 false 覆盖。
-        /// </summary>
+        /// 跑一次生成器并返回全部产物文本 + 诊断。测试夹具的绝大多数用例验证 AutoSIMD 产物，
+        /// 默认视为已测量放行。</summary>
         public static EmitResult EmitFor(string userSource, string extraSource = null, bool autoSimdMeasured = true,
             IReadOnlyDictionary<string, string> extraProperties = null, string existingProjectDir = null)
         {

@@ -327,6 +327,8 @@ namespace EntJoy.ECS
             InvalidateStructuralQueries();
             if (edges.Count > 0) InvalidateRelationshipQueries();
             foreach (var notification in notifications) CommitRelationNotification(notification);
+            foreach (var item in items)
+                RecordEntityCreated(item.Entity, item.Archetype);
         }
 
 

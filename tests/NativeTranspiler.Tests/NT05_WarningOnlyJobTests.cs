@@ -5,22 +5,9 @@ using Xunit.Abstractions;
 namespace NativeTranspiler.Tests
 {
     /// <summary>
-    /// NT-05（High）：只报 warning 的 job 必须照常生成绑定/调度。
-    ///
-    /// 文档 docs/public/NativeTranspiler-Boundaries-and-Diagnostics.md §4 末尾：
-    /// 「warning 不阻断生成：NativeTranspilerGenerator 只在存在 error 时终止」。
-    ///
-    /// 现场症状（历史）：`[NativeTranspile(AutoSIMD = AutoSIMD.Enabled)] struct X : IJobParallelFor`
-    /// 只报 NT024（当时是 warning），但 ValidateJobStruct 用 `diagnostics.Count == 0` 判定有效 ⇒
-    /// X 被塞进 invalidJobs、从 validJobs 摘掉 ⇒ 不生成 Schedule 绑定 ⇒ 调用点 CS0103 + 误导性 NT028。
-    ///
-    /// ★ B3 变更（2026-09-27）：NT024 已经从 warning 升为 **error**（AutoSIMD = Enabled 在
-    /// IJobParallelFor/IJobFor/IJob 上实测慢 ~10%，要开必须显式声明 EntJoyAutoSimdMeasured=true）。
-    /// 因此本文件拆成：
-    ///   · 默认（未声明"已量过"）⇒ NT024 error + job 被排除（红/绿都断言）；
-    ///   · 声明后 ⇒ 无 NT024、正常出绑定；
-    ///   · warning-only 的回归守卫改用仍然是 warning 的 NT032（`EntJoyJobIntent=warn` 下清点托管 job）。
-    ///   · B3 ①：body 含不可向量化构造 ⇒ NT031 error（原先静默退回 per-lane 标量）。
+    /// 诊断分级回归：warning 不阻断绑定生成；error 必须排除 job。
+    /// AutoSIMD.Enabled 的 IJobParallelFor StraightLine 不支持形态走标量回退且无 error；
+    /// IJobEntity 显式 AutoSIMD.Enabled 报 NT031 error。
     /// </summary>
     public class NT05_WarningOnlyJobTests
     {
@@ -105,7 +92,7 @@ public struct ManagedOnlyJob : IJobParallelFor
 
         /// <summary>B3 ①：body 含 Interlocked ⇒ 发射侧整段退回 per-lane 标量 ⇒ 现在必须报 NT031（error）。</summary>
         [Fact]
-        public void AutoSimdBody_FallsBackToPerLane_IsError()
+        public void AutoSimdUnsupportedBody_FallsBackToScalarWithoutError()
         {
             var result = GeneratorHarness.EmitFor(@"
 using System.Threading;
@@ -126,13 +113,9 @@ public struct AtomicJob : IJobParallelFor
 ");
             _out.WriteLine(result.DiagnosticSummary);
 
-            Assert.True(result.HasDiagnostic("NT031"),
-                GeneratorHarness.Fail(result, "预期 NT031（per-lane 退回，error）出现"));
-            Assert.All(result.Of("NT031"), d => Assert.Equal(Microsoft.CodeAnalysis.DiagnosticSeverity.Error, d.Severity));
-            // 报错信息必须指名道姓（否则又变成"只说要改、不说改哪"）
-            Assert.Contains("Interlocked.Add", string.Join(" || ", result.Of("NT031").SelectMessage()));
-
-            Assert.DoesNotContain("Schedule_AtomicJob", result.Bindings);
+            Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+            Assert.Contains("Schedule_AtomicJob", result.Bindings);
+            Assert.DoesNotContain("simd_value<", result.Cpp);
         }
 
         /// <summary>B3 ①反向守卫：可向量化的 body 不得误报 NT031（否则等于用报错替代静默）。</summary>
@@ -167,24 +150,22 @@ public struct PlainJob : IJobParallelFor
         [Fact]
         public void ErrorJob_IsStillExcludedFromBindings()
         {
-            // 反向守卫：真正的 error（这里用 AutoSIMD.Enabled + 不可向量化构造 ⇒ NT031）仍必须
-            // 把该 job 排除出绑定集，并报 NT028 —— 修 warning 门控不得顺手放过 error。
+            // 反向守卫：Entity 上显式 AutoSIMD.Enabled 仍是 error ⇒ job 被排除出绑定集并报 NT028。
             var result = GeneratorHarness.EmitFor(@"
-using System.Threading;
 using NativeTranspiler;
 using EntJoy.JobSystem;
 using EntJoy.Collections;
+using EntJoy.ECS;
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
-public struct AtomicVectorizeJob : IJobParallelFor
+public struct BadEntityJob : IJobEntity
 {
-    public NativeArray<float> Out;
-    public void Execute(int index) { Interlocked.Increment(ref Out[index]); }
+    public void Execute(Entity entity) { }
 }
 ");
             _out.WriteLine(result.DiagnosticSummary);
             Assert.True(result.HasDiagnostic("NT031"), GeneratorHarness.Fail(result, "预期 NT031（error）出现"));
-            Assert.DoesNotContain("Schedule_AtomicVectorizeJob", result.Bindings);
+            Assert.DoesNotContain("Schedule_BadEntityJob", result.Bindings);
         }
     }
 

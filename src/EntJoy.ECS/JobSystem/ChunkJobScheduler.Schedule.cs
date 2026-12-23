@@ -160,7 +160,7 @@ namespace EntJoy.ECS.JobSystem
             using var queryLease = mode == ChunkScheduleMode.ImmediateNative
                 ? entityManager.EnterQueryIteration()
                 : entityManager.EnterScheduledQueryIteration();
-            ChunkJobCollector.ValidateJobQuery(query);
+            ChunkJobCollector.ValidateJobQuery(query, nativeRaw: true);
             CompleteChangeFilterDependency(query, ref dependsOn);
             if (funcPtr == IntPtr.Zero)
                 throw new ArgumentException("Native chunk scheduling requires a function pointer.", nameof(funcPtr));
@@ -204,7 +204,7 @@ namespace EntJoy.ECS.JobSystem
             using var queryLease = useScheduleAndComplete
                 ? entityManager.EnterQueryIteration()
                 : entityManager.EnterScheduledQueryIteration();
-            ChunkJobCollector.ValidateJobQuery(query);
+            ChunkJobCollector.ValidateJobQuery(query, nativeRaw: true);
             CompleteChangeFilterDependency(query, ref dependsOn);
             if (funcPtr == IntPtr.Zero)
                 throw new ArgumentException("Native entity batch raw scheduling requires a function pointer.", nameof(funcPtr));

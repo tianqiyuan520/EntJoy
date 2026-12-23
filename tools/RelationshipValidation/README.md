@@ -46,4 +46,4 @@ CI 结果校验拒绝缺少样本、未完成、后端不符、运行规模不�
 
 三个样本都必须满足预算。调用线程分配单独统计，核对和清理位于计时外；时间保存原始样本，不用共享 runner 的毫秒数判定性能回归。峰值工作集、私有字节、完整 GC 后存活堆、活跃 slab 和块池保留量各有含义，不能互换。
 
-该门禁覆盖所列形态与上界，不承诺任意关系图、任意系统内存耗尽或真实游戏的帧预算。功能建模与 API 用法见 [Relationship 场景](../../samples/EntJoySample/17_Relationship/README.md)。
+该门禁覆盖所列形态与上界，不承诺任意关系图、任意系统内存耗尽或真实游戏的帧预算。功能建模与 API 用法见 [Relationship 场景](../../samples/EntJoySample/16_Relationship/README.md)。

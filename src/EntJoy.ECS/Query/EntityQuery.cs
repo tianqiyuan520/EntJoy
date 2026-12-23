@@ -40,7 +40,7 @@ namespace EntJoy.ECS
     /// Archetype 匹配集合跨版本复用（仅新建原型时重扫），结构变更只重收 chunk。
     /// 查询访问时检查管理器版本，版本不符即重建。
     /// </summary>
-    public sealed unsafe class EntityQuery
+    public sealed unsafe partial class EntityQuery
     {
         private readonly EntityManager _entityManager;
         private readonly QueryBuilder _builder;
@@ -235,7 +235,8 @@ namespace EntJoy.ECS
             }
         }
 
-        private bool NeedsEntityFilter => _builder.HasRelationshipFilter || (_builder.AllEnabled != null && _builder.AllEnabled.Length > 0);
+        private bool NeedsEntityFilter => _builder.HasRelationshipFilter || (_builder.AllEnabled != null && _builder.AllEnabled.Length > 0)
+            || _builder.HasStructuralEventFilter;
 
         public int CalculateEntityCount()
         {
@@ -256,6 +257,56 @@ namespace EntJoy.ECS
                 total = checked(total + CountMask(mask));
             }
             return total;
+        }
+
+        /// <summary>返回满足当前完整过滤规则的实体独立副本；调用方拥有并负责释放返回数组。</summary>
+        public NativeArray<Entity> ToEntityArray(Allocator allocator = Allocator.Persistent)
+        {
+            EnsureUpToDate();
+            Span<ulong> stackScratch = stackalloc ulong[64];
+            int total = 0;
+            foreach (var chunk in _chunks)
+                total = checked(total + CountMask(ComputeChunkMask(chunk, stackScratch)));
+            var result = new NativeArray<Entity>(total, allocator);
+            int destination = 0;
+            foreach (var chunk in _chunks)
+            {
+                var mask = ComputeChunkMask(chunk, stackScratch);
+                int next = 0;
+                while (mask.TryGetNextRange(ref next, out int start, out int end))
+                {
+                    int count = end - start;
+                    long bytes = (long)count * sizeof(Entity);
+                    Unsafe.CopyBlock((byte*)result.GetUnsafePtr() + (long)destination * sizeof(Entity),
+                        (byte*)chunk.GetEntityPointer() + (long)start * sizeof(Entity), checked((uint)bytes));
+                    destination += count;
+                }
+            }
+            return result;
+        }
+
+        /// <summary>对当前查询匹配的实体快照批量添加/覆盖同一普通组件，返回成功处理数。</summary>
+        public int AddComponents<T>(in T value) where T : struct
+        {
+            using var entities = ToEntityArray(Allocator.Temp);
+            EntityManager.AddComponents(entities.AsSpan(), in value);
+            return entities.Length;
+        }
+
+        /// <summary>对当前查询匹配的实体快照批量移除组件，原本缺少的项为空操作，返回处理数。</summary>
+        public int RemoveComponents<T>() where T : struct
+        {
+            using var entities = ToEntityArray(Allocator.Temp);
+            EntityManager.RemoveComponents<T>(entities.AsSpan());
+            return entities.Length;
+        }
+
+        /// <summary>按查询当前枚举顺序写入一一对应值；值数量必须等于匹配实体数，否则不写入。</summary>
+        public int SetComponents<T>(ReadOnlySpan<T> values) where T : struct
+        {
+            using var entities = ToEntityArray(Allocator.Temp);
+            EntityManager.SetComponents(entities.AsSpan(), values);
+            return entities.Length;
         }
 
         /// <summary>返回独立副本；关系和 Enabled 条件按实体应用，不暴露原列的写入视图。</summary>

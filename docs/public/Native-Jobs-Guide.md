@@ -53,7 +53,7 @@ new AddJob { Values = values, Delta = 1 }.Schedule(values.Length, 64).Complete()
 
 - **只写 unmanaged 字段/参数/局部量**（组件是 `struct`，容器用 `NativeArray`/`NativeList`/裸指针）。
   托管类型（`string`、class、普通数组、委托、`switch` 表达式、`static readonly` 引用类型）会被**拦截并给出替代写法**（NT003/NT006），不会静默跳过。
-- **不要用 `unchecked { }` 等未支持构造**：生成器会写出 `__ENTJOY_UNSUPPORTED_*` 标记，`NativeCompileTask` **拒绝编译**（构建失败，报错含文件与行号），避免"编过但算了个寂寞"。
+- **不要用 `checked { }` 等未支持构造**：生成器会写出 `__ENTJOY_UNSUPPORTED_*` 标记，`NativeCompileTask` **拒绝编译**（构建失败，报错含文件与行号），避免"编过但算了个寂寞"。
 - **调度 API 由生成器提供**：同一 job 在"托管执行"与"native 执行"下结果必须一致（`tests/NuGetConsumer` 里就有这种成对断言）。
 - **取 Span 就完成登记，读写按方法区分**：`AsSpan()` 按**写**登记，`AsReadOnlySpan()` 按**读**登记。只读访问必须用 `AsReadOnlySpan()`——两个只读方都用 `AsSpan()` 会被判定为两个并行 job 交叉写同一容器并抛异常。
 
@@ -83,7 +83,7 @@ new AddJob { Values = values, Delta = 1 }.Schedule(values.Length, 64).Complete()
     MathLib = IspcMathLib.fast,          // system | fast(默认) | @default；仅 Target=Ispc
     CppMathLib = CppMathLib.@default,    // @default(默认) | fast
     AutoSIMD = AutoSIMD.Disabled,        // Disabled(默认) | Enabled
-    MathPrecision = SimdMathPrecision.Fastest)] // Fastest(默认) | High | IEEE
+    MathPrecision = SimdMathPrecision.IEEE)] // IEEE(默认) | Fastest | High
 public struct MyJob : IJobParallelFor { … }
 ```
 
@@ -98,16 +98,22 @@ public struct MyJob : IJobParallelFor { … }
 | `IJobChunk`/`IJobEntity` + `UseISPC_MT` | 已弃用：chunk 级并行度由调度器跨 chunk 提供，chunk 内再开 ISPC 任务会与外层线程池嵌套（实测死锁且慢 70–80×）。要更多并行度用 `ScheduleWithWorkerCapAndRangeSize` 切 range | NT038 / NT037 |
 
 | `IJobParallelForBatch` | 仅 Cpp 且不带 AutoSIMD | NT025 |
-| `AutoSIMD = Enabled`（`IJobParallelFor`/`IJobFor`/`IJob`） | 可用于满足向量化约束的 C++ 作业，以各自的输入和目标架构衡量收益 | 见 NT031 |
-| `AutoSIMD = Enabled` 但 body 命中"不可向量化"判据 | `Interlocked.*` / `UnsafeUtility.ArrayElementAsRef` / 用户静态辅助函数被喂 varying 实参 / 裸指针+varying 下标+宽元素 ⇒ 整段退回 **per-lane 标量循环**（产物正确但 0 个 `simd_mask`） | **NT031**（error） |
+| `AutoSIMD = Enabled` + C++ `IJobParallelFor` / `IJobFor` | AutoSIMD 先试 straight-line 批 lowering，拒绝后试 control-flow 批 lowering（`while`/`do` 等）；都不行才标量 | 无 |
+| `AutoSIMD = Enabled` + `IJob` / 静态数组循环 | AutoSIMD 自动选择 control-flow lowering；`IJob` 递归扫描 Block/`if` 分支及外层 `for`/`while`/`do` 体内的局部循环并保留其余标量语句；静态方法可递归向量化多语句局部循环，并尝试静态整数求和与 straight-line 静态循环（别名/依赖/共享写入安全条件满足时）；其余标量 | 无 |
+| `AutoSIMD = Enabled` + `IJobEntity` | 标量实体入口，应改用 `AutoSIMD.Disabled` | **NT031**（error） |
+| `AutoSIMD = Enabled` + `IJobChunk` | AutoSIMD 自动向量化普通 Chunk；显式访问 `ChunkEnabledMask` 时用 `AutoSIMD.Disabled` | 显式掩码时 **NT031**（error） |
 
-`MathPrecision` 控制 AutoSIMD 数学实现的精度策略。生成器遇到当前不支持向量化的表达式时报告 NT031。数值规则及边界见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)。
+`MathPrecision` 作用于 AutoSIMD 向量体及标量余量，`Fastest` / `High` / `IEEE` 按 job 精度档选择。已接入 float 三角、双曲、指数/对数（含带底数 `Log`）、`Pow`/`Atan2`、`Sqrt`/`Abs`/`Round`/`Truncate`/`Floor`/`Ceiling`，以及 double 向量 `Sin`/`Cos`/`Tan`/`Exp`/`Log`/`Log10`/`Sqrt`/`Pow`/`Atan2`；`Sign`、`IEEERemainder`、double 取整/舍入及未后缀 double 字面量混合等仍回退标量。`float2`/`int2`/`uint2` pair 数组 gather、运算与构造写回、独立写入 overlap-tail、同数组读改写标量尾的安全边界见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)。
+
+数值精度：`Fastest` / `High` 的向量数学使用平台近似内核，不保证与标量 libm 逐位一致；`IEEE` 使用逐 lane libm，仍可能因 FMA 融合、运算/归约顺序不同产生末位差异。整数、比较、掩码和整数求和按现有原生 fixture 做逐位对照；浮点数学和归约按 fixture 容差验证，不构成全局误差上界。若要求与标量逐位一致，使用 `AutoSIMD.Disabled` 或对关键计算做 bitwise 验证；需要严格数学精度时显式使用 `MathPrecision = SimdMathPrecision.IEEE`。
+
+AutoSIMD 的归约、掩码分支与循环 lowering 见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)。所有入口共用一个 AutoSIMD 请求与统一 provenance（`// AutoSIMD: vectorized`），内部 lowering 策略由形态自动选择，不是版本。
 
 ### 2.4 混合 ECS 与 native
 
 `[NativeTranspile]` 的作业通过生成绑定调度。对应的生成模块可用时执行原生内核，模块不可用时由已生成的托管适配器调用同一份 `Execute`。缺少托管适配器的入口会明确报错。未标记的 `IJobChunk` 和 `IJobEntity` 使用托管执行体。`JobScheduler.IsNative` 描述调度器，`NativeJobScheduler.CanUseTranspiledJobs` 和 `CanUseIspcJobs` 描述生成内核的可用性。
 
-通过普通调度 API 提交依赖，完成作业后再读取输出。需要跨块随机读取时，使用 [实体定位示例](../../samples/EntJoySample/12_EntityNativeLookup/EntityLookupExample.cs) 中的 `NativeEntityLookup`，并在结构变更后重新获取视图。
+通过普通调度 API 提交依赖，完成作业后再读取输出。需要跨块随机读取时，使用 [实体定位示例](../../samples/EntJoySample/10_EntityNativeLookup/EntityLookupExample.cs) 中的 `NativeEntityLookup`，并在结构变更后重新获取视图。
 
 ---
 
@@ -232,7 +238,7 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 | 症状 | 先看什么 |
 |---|---|
 | `error CS0234/CS0246: EntJoy.ECS / World / ChunkJobData 不存在` | 这是"生成物耦合 ECS 但项目没引用 ECS"。看是否有 **NT030** warning 指名了具体泄漏符号；若只是你自己用了 ECS 类 job，则 `PackageReference EntJoy.ECS` / 加 `ProjectReference` |
-| 构建失败并报 `silently-degraded` / `__ENTJOY_UNSUPPORTED_*` | job 体内用了未支持的构造（如 `unchecked { }`）。报错含文件与行号；改成支持写法或换 job 边界 |
+| 构建失败并报 `silently-degraded` / `__ENTJOY_UNSUPPORTED_*` | job 体内用了未支持的构造（如 `checked { }`）。报错含文件与行号；改成支持写法或换 job 边界 |
 | `Native output missing (NativeTranspiled.dll)` 后 CMake 失败 | 看是否有 CMake/MSVC 错误；ISPC job 需要 `ispc` 在 `PATH` |
 | 需要强制重新生成原生代码 | 删除对应配置的中间输出目录 `obj/<Cfg>` 后重新构建。使用自定义生成目录时，清除该目录下的生成产物后重新构建。 |
 | 生成的 CMakeLists 路径不对/没更新 | 检查 `CompilerVisibleProperty` 是否声明了 `EntJoyNativeDllDir`（§3.1 的坑） |
@@ -252,7 +258,7 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 | ECS + native（chunk / entity / 数组） | `tests/NuGetConsumer`（`PackageReference EntJoy.ECS`，原生 vs 托管成对断言） |
 | 生成器回归夹具（含负向门控） | `tools/NativeTranspilerFixture`（`dotnet run` + `negative-check.ps1`） |
 | ISPC / AutoSIMD / 性能对比 | `samples/EntJoySample/03_NativeTranspiler`、`02_IJobChunkECS/IJobChunkMoveCompareTest` |
-| 全部原生 Job 形态的调度与原生定位 | [调度示例](../../samples/EntJoySample/18_NativeJobScheduling/NativeJobSchedulingSample.cs) · [定位示例](../../samples/EntJoySample/12_EntityNativeLookup/EntityLookupExample.cs) |
+| 全部原生 Job 形态的调度与原生定位 | [调度示例](../../samples/EntJoySample/17_NativeJobScheduling/NativeJobSchedulingSample.cs) · [定位示例](../../samples/EntJoySample/10_EntityNativeLookup/EntityLookupExample.cs) |
 | 一键验证包消费链路 | `powershell -File tests\NuGetConsumer\run.ps1` |
 
 ## 提交与执行的当前约定
@@ -265,4 +271,4 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 
 将宿主和待替换的 `NativeTranspiled` 构建输出放在不同目录。用 `NativeHotReloadWatcher.Start()` 监视构建目录，在上一批作业 `Complete()` 后调用 `TryProcessPending(...)`。通过 `NativeReloadResult.Outcome` 和 `Message` 显示换入结果，成功时 `Generation` 反映绑定缓存的代次。候选库须通过 ABI、组件布局和导出绑定校验。退出时释放 watcher。
 
-宿主与内核源码见 [热重载参考](../../samples/EntJoySample/13_HotReload)，自动验收见 [HotReload.Tests](../../tests/HotReload.Tests)。
+宿主与内核源码见 [热重载参考](../../samples/EntJoySample/12_HotReload)，自动验收见 [HotReload.Tests](../../tests/HotReload.Tests)。

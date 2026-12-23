@@ -65,6 +65,36 @@ namespace NativeTranspiler.Analyzer
 
         protected virtual void TranslateForStatement(ForStatementSyntax forStmt)
         {
+            if (!AppendForStatementHeader(forStmt)) return;
+            if (forStmt.Statement is BlockSyntax block)
+                TranslateBlock(block, skipOuterBraces: false);
+            else if (forStmt.Statement is EmptyStatementSyntax)
+            {
+                _indentLevel++;
+                AppendIndent();
+                _builder.AppendLine(";");
+                _indentLevel--;
+            }
+            else
+            {
+                _indentLevel++;
+                TranslateStatement(forStmt.Statement);
+                _indentLevel--;
+            }
+        }
+
+        /// <summary>Captures only the C++ for-header at the current indentation without emitting its body.</summary>
+        internal string CaptureForStatementHeader(ForStatementSyntax forStmt)
+        {
+            var before = _builder.Length;
+            AppendForStatementHeader(forStmt);
+            var text = _builder.ToString(before, _builder.Length - before);
+            _builder.Length = before;
+            return text;
+        }
+
+        private bool AppendForStatementHeader(ForStatementSyntax forStmt)
+        {
             AppendIndent();
             _builder.Append("for (");
             if (forStmt.Declaration != null)
@@ -74,7 +104,7 @@ namespace NativeTranspiler.Analyzer
                 {
                     // 同上：无法解析就发标记，不抛异常。
                     _builder.AppendLine($"/*{UnsupportedMarkers.Stmt}ForTypeUnresolved*/");
-                    return;
+                    return false;
                 }
                 var cppType = NativeTranspiler.MapCSharpTypeToCpp(type);
                 for (int i = 0; i < forStmt.Declaration.Variables.Count; i++)
@@ -85,7 +115,7 @@ namespace NativeTranspiler.Analyzer
                     if (v.Initializer != null)
                     {
                         _builder.Append(" = ");
-                        TranslateExpression(v.Initializer.Value);
+                        TranslateForVariableInitializer(v, v.Initializer.Value);
                     }
                 }
             }
@@ -112,24 +142,12 @@ namespace NativeTranspiler.Analyzer
                 }
             }
             _builder.AppendLine(")");
-
-            if (forStmt.Statement is BlockSyntax block)
-                TranslateBlock(block, skipOuterBraces: false);
-            else if (forStmt.Statement is EmptyStatementSyntax)
-            {
-                _indentLevel++;
-                AppendIndent();
-                _builder.AppendLine(";");
-                _indentLevel--;
-            }
-            else
-            {
-                _indentLevel++;
-                AppendIndent();
-                TranslateStatement(forStmt.Statement);
-                _indentLevel--;
-            }
+            return true;
         }
+
+        protected virtual void TranslateForVariableInitializer(VariableDeclaratorSyntax variable,
+            ExpressionSyntax initializer)
+            => TranslateExpression(initializer);
 
         protected virtual void TranslateExpressionStatement(ExpressionStatementSyntax exprStmt)
         {
@@ -143,6 +161,15 @@ namespace NativeTranspiler.Analyzer
 
         protected virtual void TranslateReturnStatement(ReturnStatementSyntax returnStmt)
         {
+            if (returnStmt.Expression == null && _voidReturnReplacement != null)
+            {
+                AppendIndent();
+                if (_markNestedVoidReturns && IsInsideLoop(returnStmt))
+                    _builder.AppendLine($"{{ /*{UnsupportedMarkers.Stmt}Cpp_ReturnInsideNestedLoop*/ }}");
+                else
+                    _builder.AppendLine(_voidReturnReplacement);
+                return;
+            }
             AppendIndent();
             _builder.Append("return");
             if (returnStmt.Expression != null)
@@ -151,6 +178,19 @@ namespace NativeTranspiler.Analyzer
                 TranslateExpression(returnStmt.Expression);
             }
             _builder.AppendLine(";");
+        }
+
+        private static bool IsInsideLoop(ReturnStatementSyntax returnStmt)
+        {
+            foreach (var ancestor in returnStmt.Ancestors())
+            {
+                if (ancestor is ForStatementSyntax || ancestor is ForEachStatementSyntax
+                    || ancestor is WhileStatementSyntax || ancestor is DoStatementSyntax)
+                    return true;
+                if (ancestor is MethodDeclarationSyntax || ancestor is LocalFunctionStatementSyntax)
+                    return false;
+            }
+            return false;
         }
 
         protected virtual void TranslateIfStatement(IfStatementSyntax ifStmt)
@@ -178,7 +218,6 @@ namespace NativeTranspiler.Analyzer
             else
             {
                 _indentLevel++;
-                AppendIndent();
                 TranslateStatement(ifStmt.Statement);
                 _indentLevel--;
             }
@@ -192,7 +231,6 @@ namespace NativeTranspiler.Analyzer
                 else
                 {
                     _indentLevel++;
-                    AppendIndent();
                     TranslateStatement(ifStmt.Else.Statement);
                     _indentLevel--;
                 }
@@ -210,7 +248,6 @@ namespace NativeTranspiler.Analyzer
             else
             {
                 _indentLevel++;
-                AppendIndent();
                 TranslateStatement(doStmt.Statement);
                 _indentLevel--;
             }
@@ -232,7 +269,6 @@ namespace NativeTranspiler.Analyzer
             else
             {
                 _indentLevel++;
-                AppendIndent();
                 TranslateStatement(whileStmt.Statement);
                 _indentLevel--;
             }

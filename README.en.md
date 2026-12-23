@@ -2,7 +2,7 @@
 
 Write data and jobs in C#. Execute them with C#, C++, or ISPC. EntJoy supplies the game framework; Godot, Unity, or a custom engine can supply rendering.
 
-[中文](README.md) · **English** · [Guide](docs/public/Native-Jobs-Guide.md) · [Samples](#samples) · [Tests and tools](#tests-and-tools) · [DeepWiki](https://deepwiki.com/tianqiyuan520/EntJoy)
+[中文](README.md) · **English** · [Architecture map](docs/public/Architecture-and-Project-Layout.md) (Chinese) · [Guide](docs/public/Native-Jobs-Guide.md) · [Samples](#samples) · [Tests and tools](#tests-and-tools) · [DeepWiki](https://deepwiki.com/tianqiyuan520/EntJoy)
 
 ## Design
 
@@ -117,13 +117,15 @@ Build from the repository root, then run `dotnet bin/EntJoySample.dll runtime` t
 | [ECS jobs](samples/EntJoySample/02_IJobChunkECS) | Chunk/Entity jobs and movement comparisons |
 | [NativeTranspiler](samples/EntJoySample/03_NativeTranspiler) | C++, ISPC, and AutoSIMD |
 | [Collections](samples/EntJoySample/04_NativeCollections) | Native containers and atomics |
-| [ECS](samples/EntJoySample/09_ECS) | Queries, Systems, events, relations, and snapshots |
-| [Native Execution](samples/EntJoySample/16_NativeExecution/README.en.md) | Native execution, dependencies, and column views |
+| [ECS](samples/EntJoySample/08_ECS) | Queries, Systems, events, relations, and snapshots |
+| [Native Execution](samples/EntJoySample/15_NativeExecution/README.en.md) | Native execution, dependencies, and column views |
 | [All samples](samples/EntJoySample/README.en.md) | Runnable scenarios, reference source and build commands |
 
 ## Tests and tools
 
 `tests/` verifies correctness and contracts. `tools/` contains native builds, end-to-end fixtures, stress tests, and benchmarks.
+
+See the [Tools directory guide](tools/README.md) for entry points, CI coverage, and manual/historical boundaries (Chinese).
 
 | Entry | Purpose |
 | --- | --- |
