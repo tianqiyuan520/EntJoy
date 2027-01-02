@@ -30,6 +30,10 @@ namespace NativeTranspiler.Analyzer
             try
             {
                 ctx.Options.GlobalOptions.TryGetValue("build_property.EntJoyNativeCodeGenDir", out var configuredOutput);
+                bool deterministicFloatingPoint = ctx.Options.GlobalOptions.TryGetValue(
+                        "build_property.EntJoyDeterministicFloatingPoint", out var deterministicOption)
+                    && (deterministicOption == "1"
+                        || string.Equals(deterministicOption, "true", StringComparison.OrdinalIgnoreCase));
                 // 阶段：0) 空集短路 → 1) 校验（收集依赖 + NativeTranspileValidator，出错即停）→ 2) 发射产物。
                 if (ctx.MethodSymbols.IsEmpty && ctx.JobStructSymbols.IsEmpty)
                 {
@@ -228,7 +232,8 @@ namespace NativeTranspiler.Analyzer
                     else
                         CodeGenIo.DeleteIfExists(Path.Combine(outputDir, $"{plainBase}.abi.inl"));
                     emit.CppFiles.Add(cppFile);
-                    if (jobAutoSIMD == NativeTranspiler.AutoSIMD.Enabled || !HasFastCppMathLib(job, attrSymbol)
+                    if (deterministicFloatingPoint
+                        || jobAutoSIMD == NativeTranspiler.AutoSIMD.Enabled || !HasFastCppMathLib(job, attrSymbol)
                         || SystemMathCall.RequiresScalar(job, ctx.Compilation))
                         emit.PreciseCppFiles.Add(cppFile);
 
@@ -569,7 +574,12 @@ namespace NativeTranspiler.Analyzer
                             CppGenerator.GenerateImplementation(method, ctx.Compilation, userStructs, methodAutoSIMD));
                         var cppFile = baseName + ".cpp";
                         cppFiles.Add(cppFile);
-                        if (methodAutoSIMD == NativeTranspiler.AutoSIMD.Enabled || !fastMath
+                        bool deterministicFloatingPoint = ctx.Options.GlobalOptions.TryGetValue(
+                                "build_property.EntJoyDeterministicFloatingPoint", out var deterministicOption)
+                            && (deterministicOption == "1"
+                                || string.Equals(deterministicOption, "true", StringComparison.OrdinalIgnoreCase));
+                        if (deterministicFloatingPoint
+                            || methodAutoSIMD == NativeTranspiler.AutoSIMD.Enabled || !fastMath
                             || SystemMathCall.RequiresScalar(method, ctx.Compilation))
                             preciseCppFiles.Add(cppFile);
                     }

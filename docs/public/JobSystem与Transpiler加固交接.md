@@ -21,11 +21,11 @@ dotnet build samples\EntJoySample\EntJoySample.csproj --no-incremental   # 0 错
 查询结果固定为 `74945 21160 15114 75587 37949 80702 88467 19643 11454 87386`。
 结果变了就是错的，先查生成物再查调度器。
 
-`EntJoy.sln` 只聚合 C# 库、`EntJoySample` 与 `HotReload.Tests`，不包含原生工程；`src/NativeDll/NativeDll.vcxproj` 是遗留的 VS 工程文件，已不在任何解决方案中，不参与构建。
+`EntJoy.sln` 只聚合 C# 库、`EntJoySample` 与 `HotReload.Tests`，不包含原生工程；原生库统一由 CMake 构建，仓库不保留 VS 工程文件。
 原生库用 CMake 构建（`tools/NativeDllCore` 或上面的原生套件命令）；`samples/Godot` 使用自己的 `samples/Godot/Godot.sln`，构建它需要还原 `Godot.NET.Sdk`，与框架核心构建相互独立。`samples/Godot` 不在根 `EntJoy.sln` 中，由 `godot-sample` CI 作业构建，并在 Godot 4.4.1 .NET 下执行 headless 导入与冒烟。
 
 构建与测试不要并发：`NativeDll.dll` 正在被重写时测试会退到托管调度器，产生假失败。
-装载器当前行为（`NativeJobCore.Loader` / `NativeJobCore.Reload`）：`FindNativeDll` 按 `BaseDirectory` → 入口程序集目录 → 自身程序集目录查找 `NativeDll.dll`（Windows 还会看 `runtimes/win-<arch>/native/`），取第一个存在的候选并单次 `NativeLibrary.Load`；没有多候选哈希等价校验，也没有 3 次退避重试。程序集 `ModuleInitializer` 与调度器初始化各尝试一次（`TryReloadNative`）。装载失败或 `JobSystem_GetAbiVersion` 不匹配（没有放行开关）只向 stderr 打印一行，随后：`JobScheduler.Initialize` 走 `AllowFallback` 回退托管并打印 `[EntJoy][WARN]`；`NativeJobScheduler.Initialize` 默认 `RequireNativeIfPresent`，文件存在却装载/初始化失败时抛 `InvalidOperationException`（文件不存在才回退）。测试中 `ENTJOY_TEST_BACKEND=native` 会断言实际后端，不允许静默降级。
+装载器当前行为（`NativeJobCore.Loader` / `NativeJobCore.Reload`）：`FindNativeDll` 按 `BaseDirectory` → 入口程序集目录 → 自身程序集目录查找 `NativeDll.dll`（Windows 还会看 `runtimes/win-<arch>/native/`），取第一个存在的候选并单次 `NativeLibrary.Load`；没有多候选哈希等价校验，也没有 3 次退避重试。程序集 `ModuleInitializer` 与调度器初始化各尝试一次（`TryReloadNative`）。装载失败或 `JobSystem_GetAbiVersion` 不匹配（没有放行开关）会记录到 `JobScheduler.GetStatus().LastNativeFailure`（同时打印 stderr），随后：`JobScheduler.Initialize` 走 `AllowFallback` 回退托管并打印 `[EntJoy][WARN]`；`NativeJobScheduler.Initialize` 默认 `RequireNativeIfPresent`，文件存在却装载/初始化失败时抛 `InvalidOperationException`（文件不存在才回退）。测试中 `ENTJOY_TEST_BACKEND=native` 会断言实际后端，不允许静默降级。
 
 性能读数与配置见 `Performance-Baseline-20261130.md`：11 个任务框架横向、EntJoy 对 Arch（10 万 / 100 万）、
 GridSearch 分阶段、EcsComparison 各模式、Unity BatchMode 对照，以及完整战场的百万单位分工段。
@@ -99,7 +99,7 @@ src/NativeDll/
 - 改 `src/NativeDll/**` 后要删 `NativeTranspiler_Generated\build` 与 `native_compile.hash` 再构建，否则可能拿到上一次的 DLL；判断依据是 `bin\NativeDll.dll` 的时间戳。
 - `dotnet msbuild -t:EntJoyCompileNative` 不会重跑源生成器，是验证"生成器落后"等门禁的唯一入口。
 - 原生套件必须**重新 configure + build** 再运行；只跑现成 exe 证明不了当前源码（本轮就因此漏掉过一次链接错误）。
-- `src/NativeDll/NativeDll.vcxproj` 仍在仓库里，构建时会报既有的 `C4996`（`std::atomic_*` 警告升级为错误），与 CMake 构建无关。
+- 原生库构建的唯一入口是 CMake；旧 `NativeDll.vcxproj` 已删除，不应在构建或验证中引用。
 - `tools/JobSystemStressTest.CSharp` 用 `Exists()` 条件引用 `src/NativeDll/x64/Release/NativeDll.dll`；该目录不存在时**不报错、只是不拷**。
 - ECS 测试依赖进程级单例（`World` 注册表、`TempAllocator`），新增用例先确认隔离。
 

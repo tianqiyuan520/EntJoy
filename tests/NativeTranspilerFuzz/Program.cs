@@ -48,6 +48,7 @@ public static class Program
     private static long RunInt(ref long cases)
     {
         long failures = 0;
+        var minimized = new bool[FuzzGenerated.Runners.Length];
         foreach (int length in Lengths)
         {
             var input = new NativeArray<int>(length + Guard, Allocator.Persistent);
@@ -81,6 +82,11 @@ public static class Program
                             {
                                 if (failures < 10)
                                     Console.WriteLine($"FUZZ int mismatch job={job} length={length} batch={batch} index={i} actual={output[i]} expected={expected}");
+                                if (!minimized[job])
+                                {
+                                    minimized[job] = true;
+                                    MinimizeInt(job, i, snapshot, expected, output[i]);
+                                }
                                 failures++;
                             }
                             cases++;
@@ -106,6 +112,32 @@ public static class Program
         return failures;
     }
 
+    private static void MinimizeInt(int job, int index, int[] snapshot, int expected, int actual)
+    {
+        int length = index + 1;
+        var input = new NativeArray<int>(length + Guard, Allocator.Persistent);
+        var output = new NativeArray<int>(length + Guard, Allocator.Persistent);
+        try
+        {
+            for (int k = 0; k < input.Length; k++) input[k] = k <= index ? snapshot[k] : 0;
+            for (int k = 0; k < output.Length; k++) output[k] = 0x5A5A5A5A ^ k;
+            FuzzGenerated.Runners[job](input, output, length, 1);
+            bool tailOk = true;
+            for (int k = length; k < output.Length; k++)
+                if (output[k] != (0x5A5A5A5A ^ k)) tailOk = false;
+            bool inputOk = true;
+            for (int k = 0; k < input.Length; k++)
+                if (input[k] != (k <= index ? snapshot[k] : 0)) inputOk = false;
+            bool reproduced = output[index] != expected;
+            Console.WriteLine($"FUZZ MINIMIZED type=int job={job} length={length} batch=1 index={index} input={snapshot[index]} expected={expected} actual={output[index]} reproduced={reproduced} tailOk={tailOk} inputOk={inputOk}");
+        }
+        finally
+        {
+            input.Dispose();
+            output.Dispose();
+        }
+    }
+
     private static void CheckTail(NativeArray<int> output, int length, int sentinel, ref long failures, string type, int job, int len, int batch)
     {
         for (int i = length; i < output.Length; i++)
@@ -121,6 +153,7 @@ public static class Program
     private static long RunInt2(ref long cases)
     {
         long failures = 0;
+        var minimized = new bool[FuzzInt2Generated.Runners.Length];
         foreach (int length in Lengths)
         {
             var input = new NativeArray<int>(length + Guard, Allocator.Persistent);
@@ -168,6 +201,11 @@ public static class Program
                             {
                                 if (failures < 10)
                                     Console.WriteLine($"FUZZ int2 mismatch job={job} length={length} batch={batch} index={i} actual={output[i]} expected={expected}");
+                                if (!minimized[job])
+                                {
+                                    minimized[job] = true;
+                                    MinimizeInt2(job, i, snapshot, snapshot2, expected, output[i]);
+                                }
                                 failures++;
                             }
                             cases++;
@@ -202,9 +240,43 @@ public static class Program
         return failures;
     }
 
+    private static void MinimizeInt2(int job, int index, int[] snapshot, int[] snapshot2, int expected, int actual)
+    {
+        int length = index + 1;
+        var input = new NativeArray<int>(length + Guard, Allocator.Persistent);
+        var input2 = new NativeArray<int>(length + Guard, Allocator.Persistent);
+        var output = new NativeArray<int>(length + Guard, Allocator.Persistent);
+        try
+        {
+            for (int k = 0; k < input.Length; k++)
+            {
+                input[k] = k <= index ? snapshot[k] : 0;
+                input2[k] = k <= index ? snapshot2[k] : 0;
+            }
+            for (int k = 0; k < output.Length; k++) output[k] = 0x5A5A5A5A ^ k;
+            FuzzInt2Generated.Runners[job](input, input2, output, length, 1);
+            bool tailOk = true;
+            for (int k = length; k < output.Length; k++)
+                if (output[k] != (0x5A5A5A5A ^ k)) tailOk = false;
+            bool inputOk = true;
+            for (int k = 0; k < input.Length; k++)
+                if (input[k] != (k <= index ? snapshot[k] : 0) || input2[k] != (k <= index ? snapshot2[k] : 0))
+                    inputOk = false;
+            bool reproduced = output[index] != expected;
+            Console.WriteLine($"FUZZ MINIMIZED type=int2 job={job} length={length} batch=1 index={index} input={snapshot[index]} input2={snapshot2[index]} expected={expected} actual={output[index]} reproduced={reproduced} tailOk={tailOk} inputOk={inputOk}");
+        }
+        finally
+        {
+            input.Dispose();
+            input2.Dispose();
+            output.Dispose();
+        }
+    }
+
     private static long RunUint(ref long cases)
     {
         long failures = 0;
+        var minimized = new bool[FuzzUintGenerated.Runners.Length];
         foreach (int length in Lengths)
         {
             var input = new NativeArray<uint>(length + Guard, Allocator.Persistent);
@@ -239,6 +311,11 @@ public static class Program
                             {
                                 if (failures < 10)
                                     Console.WriteLine($"FUZZ uint mismatch job={job} length={length} batch={batch} index={i} actual={output[i]} expected={expected}");
+                                if (!minimized[job])
+                                {
+                                    minimized[job] = true;
+                                    MinimizeUint(job, i, snapshot, expected, output[i]);
+                                }
                                 failures++;
                             }
                             cases++;
@@ -271,6 +348,32 @@ public static class Program
         return failures;
     }
 
+    private static void MinimizeUint(int job, int index, uint[] snapshot, uint expected, uint actual)
+    {
+        int length = index + 1;
+        var input = new NativeArray<uint>(length + Guard, Allocator.Persistent);
+        var output = new NativeArray<uint>(length + Guard, Allocator.Persistent);
+        try
+        {
+            for (int k = 0; k < input.Length; k++) input[k] = k <= index ? snapshot[k] : 0u;
+            for (int k = 0; k < output.Length; k++) output[k] = 0xA5A5A5A5u ^ (uint)k;
+            FuzzUintGenerated.Runners[job](input, output, length, 1);
+            bool tailOk = true;
+            for (int k = length; k < output.Length; k++)
+                if (output[k] != (0xA5A5A5A5u ^ (uint)k)) tailOk = false;
+            bool inputOk = true;
+            for (int k = 0; k < input.Length; k++)
+                if (input[k] != (k <= index ? snapshot[k] : 0u)) inputOk = false;
+            bool reproduced = output[index] != expected;
+            Console.WriteLine($"FUZZ MINIMIZED type=uint job={job} length={length} batch=1 index={index} input={snapshot[index]} expected={expected} actual={output[index]} reproduced={reproduced} tailOk={tailOk} inputOk={inputOk}");
+        }
+        finally
+        {
+            input.Dispose();
+            output.Dispose();
+        }
+    }
+
     private static bool Close(double actual, double expected, double tolerance)
     {
         if (double.IsNaN(actual) || double.IsNaN(expected)) return double.IsNaN(actual) && double.IsNaN(expected);
@@ -283,6 +386,7 @@ public static class Program
     private static long RunFloat(ref long cases)
     {
         long failures = 0;
+        var minimized = new bool[FuzzFloatGenerated.Runners.Length];
         foreach (int length in Lengths)
         {
             var input = new NativeArray<float>(length + Guard, Allocator.Persistent);
@@ -311,6 +415,11 @@ public static class Program
                             {
                                 if (failures < 10)
                                     Console.WriteLine($"FUZZ float mismatch job={job} length={length} batch={batch} index={i} actual={output[i]:R} expected={expected:R}");
+                                if (!minimized[job])
+                                {
+                                    minimized[job] = true;
+                                    MinimizeFloat(job, i, snapshot, expected, output[i]);
+                                }
                                 failures++;
                             }
                             cases++;
@@ -343,9 +452,36 @@ public static class Program
         return failures;
     }
 
+    private static void MinimizeFloat(int job, int index, float[] snapshot, float expected, float actual)
+    {
+        int length = index + 1;
+        var input = new NativeArray<float>(length + Guard, Allocator.Persistent);
+        var output = new NativeArray<float>(length + Guard, Allocator.Persistent);
+        try
+        {
+            for (int k = 0; k < input.Length; k++) input[k] = k <= index ? snapshot[k] : 0f;
+            for (int k = 0; k < output.Length; k++) output[k] = 1000f + k;
+            FuzzFloatGenerated.Runners[job](input, output, length, 1);
+            bool tailOk = true;
+            for (int k = length; k < output.Length; k++)
+                if (output[k] != 1000f + k) tailOk = false;
+            bool inputOk = true;
+            for (int k = 0; k < input.Length; k++)
+                if (input[k] != (k <= index ? snapshot[k] : 0f)) inputOk = false;
+            bool reproduced = !Close(output[index], expected, 1e-5);
+            Console.WriteLine($"FUZZ MINIMIZED type=float job={job} length={length} batch=1 index={index} input={snapshot[index]:R} expected={expected:R} actual={output[index]:R} reproduced={reproduced} tailOk={tailOk} inputOk={inputOk}");
+        }
+        finally
+        {
+            input.Dispose();
+            output.Dispose();
+        }
+    }
+
     private static long RunDouble(ref long cases)
     {
         long failures = 0;
+        var minimized = new bool[FuzzDoubleGenerated.Runners.Length];
         foreach (int length in Lengths)
         {
             var input = new NativeArray<double>(length + Guard, Allocator.Persistent);
@@ -374,6 +510,11 @@ public static class Program
                             {
                                 if (failures < 10)
                                     Console.WriteLine($"FUZZ double mismatch job={job} length={length} batch={batch} index={i} actual={output[i]:R} expected={expected:R}");
+                                if (!minimized[job])
+                                {
+                                    minimized[job] = true;
+                                    MinimizeDouble(job, i, snapshot, expected, output[i]);
+                                }
                                 failures++;
                             }
                             cases++;
@@ -404,5 +545,31 @@ public static class Program
             }
         }
         return failures;
+    }
+
+    private static void MinimizeDouble(int job, int index, double[] snapshot, double expected, double actual)
+    {
+        int length = index + 1;
+        var input = new NativeArray<double>(length + Guard, Allocator.Persistent);
+        var output = new NativeArray<double>(length + Guard, Allocator.Persistent);
+        try
+        {
+            for (int k = 0; k < input.Length; k++) input[k] = k <= index ? snapshot[k] : 0.0;
+            for (int k = 0; k < output.Length; k++) output[k] = 1000.0 + k;
+            FuzzDoubleGenerated.Runners[job](input, output, length, 1);
+            bool tailOk = true;
+            for (int k = length; k < output.Length; k++)
+                if (output[k] != 1000.0 + k) tailOk = false;
+            bool inputOk = true;
+            for (int k = 0; k < input.Length; k++)
+                if (input[k] != (k <= index ? snapshot[k] : 0.0)) inputOk = false;
+            bool reproduced = !Close(output[index], expected, 1e-12);
+            Console.WriteLine($"FUZZ MINIMIZED type=double job={job} length={length} batch=1 index={index} input={snapshot[index]:R} expected={expected:R} actual={output[index]:R} reproduced={reproduced} tailOk={tailOk} inputOk={inputOk}");
+        }
+        finally
+        {
+            input.Dispose();
+            output.Dispose();
+        }
     }
 }

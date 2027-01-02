@@ -58,6 +58,29 @@ public struct FastJob : IJob { public void Execute() { } }");
         Assert.DoesNotContain("FastJob_Execute.cpp", precise);
     }
 
+    [Fact]
+    public void DeterministicFloatingPointOptionMovesFastJobsToPreciseAndDropsFastMathFlags()
+    {
+        var result = GeneratorHarness.EmitFor(@"using NativeTranspiler; using EntJoy.JobSystem;
+[NativeTranspile]
+public struct DefaultJob : IJob { public void Execute() { } }
+[NativeTranspile(CppMathLib = CppMathLib.fast)]
+public struct FastJob : IJob { public void Execute() { } }",
+            extraProperties: new System.Collections.Generic.Dictionary<string, string>
+            {
+                ["build_property.EntJoyDeterministicFloatingPoint"] = "1"
+            });
+
+        string cmake = System.IO.File.ReadAllText(System.IO.Path.Combine(result.OutputDir, "CMakeLists.txt"));
+        var precise = System.Text.RegularExpressions.Regex.Match(cmake, @"set\(PRECISE_CPP_SOURCES([\s\S]*?)\)").Groups[1].Value;
+        Assert.Contains("DefaultJob_Execute.cpp", precise);
+        Assert.Contains("FastJob_Execute.cpp", precise);
+        Assert.DoesNotContain("/fp:fast", cmake);
+        Assert.DoesNotContain("-ffast-math", cmake);
+        Assert.Contains("/fp:precise", cmake);
+        Assert.Contains("-ffp-contract=off", cmake);
+    }
+
     [Theory]
     [InlineData("Cpp", "Disabled", false)]
     [InlineData("Cpp", "Enabled", false)]

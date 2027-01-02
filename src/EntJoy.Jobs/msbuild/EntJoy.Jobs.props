@@ -61,6 +61,7 @@
     <CompilerVisibleProperty Include="EntJoyKernelO2" />
     <CompilerVisibleProperty Include="EntJoyMsvcExtraFlags" />
     <CompilerVisibleProperty Include="EntJoyDumpBindings" />
+    <CompilerVisibleProperty Include="EntJoyDeterministicFloatingPoint" />
     <!-- job 后端清点（NT032）：off（默认，关闭）| warn（混合项目清点一次）| strict（一律报且升级为 error）。
          用来发现"本意原生却漏写 [NativeTranspile]"——漏写会静默降级到托管内核（语义正确、性能量级不同）。 -->
     <CompilerVisibleProperty Include="EntJoyJobIntent" />

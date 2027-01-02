@@ -53,9 +53,14 @@ namespace NativeTranspiler.Analyzer
             var existingCppOrder = CmakeGenerator.ReadExistingCppSourceOrder(cmakePath);
             bool kernelO2 = globalOptions.TryGetValue("build_property.EntJoyKernelO2", out var k) && k == "1";
             bool lto = globalOptions.TryGetValue("build_property.EntJoyLto", out var l) && l == "1";
+            bool deterministicFloatingPoint = globalOptions.TryGetValue(
+                    "build_property.EntJoyDeterministicFloatingPoint", out var deterministicOption)
+                && (deterministicOption == "1"
+                    || string.Equals(deterministicOption, "true", System.StringComparison.OrdinalIgnoreCase));
             globalOptions.TryGetValue("build_property.EntJoyMsvcExtraFlags", out var extraMsvc);
             var cmakeContent = CmakeGenerator.Generate(cppFiles, ispcFiles, preciseCppFiles, outputDir,
-                solutionBinDir, nativeDllDir, existingCppOrder, prebuiltNativeDir, kernelO2, lto, extraMsvc);
+                solutionBinDir, nativeDllDir, existingCppOrder, prebuiltNativeDir, kernelO2, lto, extraMsvc,
+                deterministicFloatingPoint);
             CodeGenIo.WriteAllTextWithRetry(cmakePath, cmakeContent);
         }
 

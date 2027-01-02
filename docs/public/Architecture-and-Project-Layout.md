@@ -22,7 +22,7 @@ EntJoy.ECS                          NativeDll（C++ 原生运行时）
 
 ## 可发布运行库
 
-版本统一由 [src/Directory.Build.props](../../src/Directory.Build.props) 管理，当前 `1.0.3`（`SharedBlob<T>.Value` 在 1.0.3 改为按值返回，属源/二进制不兼容变更）。只有这四个工程显式可打包：
+版本统一由 [src/Directory.Build.props](../../src/Directory.Build.props) 管理，当前 `1.1.0`（`SharedBlob<T>.Value` 自 1.0.3 起按值返回；1.1.0 的整数异常映射、访问令牌、快照预算与确定性浮点选项见运行时契约与 [Gates-and-Flags](Gates-and-Flags.md)）。只有这四个工程显式可打包：
 
 | 工程 | 运行时职责 | 直接依赖 | 用户如何获得 |
 |---|---|---|---|
@@ -42,14 +42,14 @@ EntJoy.ECS                          NativeDll（C++ 原生运行时）
 | [EntJoy.ECS.SourceGenerator](../../src/EntJoy.ECS.SourceGenerator/README.md) | Roslyn 增量生成器，`netstandard2.0` | ECS 库或消费方程序集编译时 | 生成组件元数据、生命周期、查询/元组重载、EntityManager/Query 成员、注册代码；职责见该工程 README |
 | [NativeTranspiler](../../src/NativeTranspiler/NativeTranspiler.csproj) | Roslyn 生成器/分析器，`netstandard2.0` | 编译含原生 Job 的消费方时 | 将受支持 C# Job 翻译为 C++/ISPC，并生成绑定、诊断 |
 | [NativeTranspiler.Tasks](../../src/NativeTranspiler.Tasks/NativeTranspiler.Tasks.csproj) | MSBuild 任务库，`netstandard2.0` | 构建触发原生编译时 | 运行转译结果的原生编译与产物接线 |
-| [NativeDll](../../src/NativeDll) | C++ 原生动态库；由 [NativeDllCore](../../tools/NativeDllCore) / 原生套件的 CMake 构建（[NativeDll.vcxproj](../../src/NativeDll/NativeDll.vcxproj) 是遗留 VS 工程，不在任何 sln 中） | CMake/原生编译 | 原生任务调度运行时；原生 Job 通过转译绑定链接它 |
+| [NativeDll](../../src/NativeDll) | C++ 原生动态库；由 [NativeDllCore](../../tools/NativeDllCore) / 原生套件的 CMake 构建 | CMake/原生编译 | 原生任务调度运行时；原生 Job 通过转译绑定链接它 |
 | [Shared/Analyzer](../../src/Shared/Analyzer) | 两个链接源码文件，不是独立工程 | 编入上述 Roslyn 工具时 | 共享 Execute 重载选择与 Job 标识辅助 |
 
 `EntJoy.Jobs` 的 [MSBuild props](../../src/EntJoy.Jobs/msbuild/EntJoy.Jobs.props) 与 [targets](../../src/EntJoy.Jobs/msbuild/EntJoy.Jobs.targets) 同时服务仓库源码消费与 NuGet 包消费：
 
 - Source 模式：Roslyn 工具和任务来自仓库工程，原生库由 `src/NativeDll` 与本地工具链构建。
 - Package 模式：分析器、任务、头文件、库和预编译 `NativeDll` 从 package 自带资产取得。
-- 构建期选项（`EntJoyLto`、`EntJoyKernelO2`、`EntJoyMsvcExtraFlags`、`EntJoyDumpBindings`）由 props 的 `CompilerVisibleProperty` 暴露给生成器，用 `-p:` 传入；详见 [Gates-and-Flags](Gates-and-Flags.md) 的 E 节。
+- 构建期选项（`EntJoyLto`、`EntJoyKernelO2`、`EntJoyMsvcExtraFlags`、`EntJoyDumpBindings`、`EntJoyDeterministicFloatingPoint`）由 props 的 `CompilerVisibleProperty` 暴露给生成器，用 `-p:` 传入；详见 [Gates-and-Flags](Gates-and-Flags.md) 的 E 节。
 - 普通托管 Job 不需要原生编译；原生运行时不可用时，受支持路径可回退托管调度。需要原生内核的转译 Job 才依赖原生编译和 `NativeDll`。
 
 NativeTranspiler 的详细目录与职责见 [NativeTranspiler README](../../src/NativeTranspiler/README.md)：`Generation/` 放生成器入口/上下文/编排/CMake，`Ast/` 放语句/表达式基础翻译，`Cpp/`（`Jobs/` 放 Job 生成器）与 `Ispc/`（`Generator/` 放生成器、`Statements/` 放语句翻译）放两套后端，`Simd/`（`ControlFlow/`、`StraightLine/`，后者分 `Rules/` 与 `Generation/`）放 AutoSIMD，`Common/` 根级放跨后端共享内核；功能强相关的绑定、校验、SIMD 共享模型、编解码与数值规则分别归在 `Common/Bindings/`、`Common/Validation/`、`Common/SimdSupport/`、`Common/Codegen/`、`Common/Numeric/`。生成管线依赖各能力模块，能力模块不反向引用生成入口；目录表达维护归属，现有内部/公开命名空间保持不变。

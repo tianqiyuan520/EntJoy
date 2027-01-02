@@ -55,6 +55,8 @@ namespace NativeTranspiler.Analyzer
                 if (HasUnsupportedLoopControl(loop, varAnalyzer.SemanticModel, out reason))
                     return true;
             }
+            if (SimdIntegerDivisionSafety.TryFindUnsafeDivision(node, varAnalyzer.SemanticModel, out reason))
+                return true;
             foreach (var expr in node.DescendantNodesAndSelf().OfType<ExpressionSyntax>())
             {
                 if (expr.Parent is not ExpressionStatementSyntax and not ForStatementSyntax

@@ -112,7 +112,7 @@ public struct MyJob : IJobParallelFor { … }
 
 数值精度：`Fastest` / `High` 的向量数学使用平台近似内核，不保证与标量 libm 逐位一致；`IEEE` 使用逐 lane libm，仍可能因 FMA 融合、运算/归约顺序不同产生末位差异。整数、比较、掩码和整数求和按现有原生 fixture 做逐位对照；浮点数学和归约按 fixture 容差验证，不构成全局误差上界。若要求与标量逐位一致，使用 `AutoSIMD.Disabled` 或对关键计算做 bitwise 验证；需要严格数学精度时显式使用 `MathPrecision = SimdMathPrecision.IEEE`。
 
-整数 `/`、`%` 按宿主 C++ 算术语义执行，不建模托管 `DivideByZeroException` / `OverflowException`：除零与 `INT_MIN / -1` 在原生路径不保证抛异常，需要异常语义时在托管侧先校验或不对该段启用原生/AutoSIMD（详见 [运行时契约](Runtime-Contracts-and-Known-Limitations.md#已知设计限制不是实现性-bug)）。
+整数 `/`、`%` 的 C++ 后端在标量与标量回退路径检查除零与 `INT_MIN / -1`，在 `Complete()` 处抛出 `DivideByZeroException` / `OverflowException`；AutoSIMD 仅对可证明安全的编译期常量除数保持向量化，其余形状退回带守卫的标量路径。`ISPC` 后端不提供该异常语义，仍按宿主算术语义执行（详见 [运行时契约](Runtime-Contracts-and-Known-Limitations.md#已知设计限制不是实现性-bug)）。
 
 AutoSIMD 的归约、掩码分支与循环 lowering 见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)。所有入口共用一个 AutoSIMD 请求与统一 provenance（`// AutoSIMD: vectorized`），内部 lowering 策略由形态自动选择，不是版本。
 

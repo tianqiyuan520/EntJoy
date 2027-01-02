@@ -341,6 +341,31 @@ namespace NativeTranspiler.Analyzer
                 _builder.Append("))");
                 return;
             }
+            if (SupportsCheckedIntegerDivision && (op is "/" or "%") && IsIntegralSpecialType(resultType))
+            {
+                string cppType = resultType switch
+                {
+                    SpecialType.System_SByte => "signed char",
+                    SpecialType.System_Byte => "unsigned char",
+                    SpecialType.System_Int16 => "short",
+                    SpecialType.System_UInt16 => "unsigned short",
+                    SpecialType.System_Int32 => "int",
+                    SpecialType.System_UInt32 => "unsigned int",
+                    SpecialType.System_Int64 => "long long",
+                    SpecialType.System_UInt64 => "unsigned long long",
+                    _ => null
+                };
+                if (cppType != null)
+                {
+                    _builder.Append("EntJoy::Arithmetic::").Append(op == "/" ? "Divide" : "Remainder")
+                        .Append('<').Append(cppType).Append(">(static_cast<").Append(cppType).Append(">(");
+                    TranslateExpression(binary.Left);
+                    _builder.Append("), static_cast<").Append(cppType).Append(">(");
+                    TranslateExpression(binary.Right);
+                    _builder.Append("))");
+                    return;
+                }
+            }
             if (op is "==" or "!=" or "<" or ">" or "<=" or ">=")
             {
                 var leftType = SymbolHelper.GetBoundType(_semanticModel, binary.Left)?.SpecialType;
@@ -376,5 +401,11 @@ namespace NativeTranspiler.Analyzer
             }
             base.TranslateBinaryExpression(binary);
         }
+
+        private static bool IsIntegralSpecialType(SpecialType type)
+            => type is SpecialType.System_SByte or SpecialType.System_Byte
+                or SpecialType.System_Int16 or SpecialType.System_UInt16
+                or SpecialType.System_Int32 or SpecialType.System_UInt32
+                or SpecialType.System_Int64 or SpecialType.System_UInt64;
     }
 }

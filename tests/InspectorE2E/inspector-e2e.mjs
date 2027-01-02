@@ -77,6 +77,10 @@ try {
   harness = spawn('dotnet', [harnessDll, String(port)], { cwd: root, stdio: ['pipe', 'pipe', 'inherit'] });
   harness.stdout.on('data', data => feed(data.toString()));
   await waitOutput('READY');
+  await waitOutput('INSPECTOR_TOKEN ');
+  const token = stdout.text.split(/\r?\n/, 1)[0].trim();
+  if (!token) throw new Error('Harness did not print an inspector token');
+  stdout.text = '';
 
   profile = mkdtempSync(path.join(os.tmpdir(), 'entjoy-inspector-'));
   edge = spawn(edgePath, [
@@ -97,7 +101,7 @@ try {
   await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
   const cdp = new Cdp(socket);
   await cdp.send('Page.enable'); await cdp.send('Runtime.enable');
-  await cdp.send('Page.navigate', { url: `http://localhost:${port}/inspector` });
+  await cdp.send('Page.navigate', { url: `http://localhost:${port}/inspector?token=${encodeURIComponent(token)}` });
   await waitFor(async () => (await cdp.evaluate(`document.getElementById('status')?.textContent || ''`)).includes('尚未发布快照'), 'initial 503 status');
   console.log('PASS: Inspector page loads before publish and reports 503');
   const count = async selector => await cdp.evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
@@ -121,7 +125,7 @@ try {
   await cdp.evaluate(`document.getElementById('search').value='20';document.getElementById('search').dispatchEvent(new Event('input',{bubbles:true}))`);
   const filterCount = await count('#list .entity');
   const filterText = await text('#list');
-  if (filterCount !== 1 || !filterText.includes('Entity 1')) throw new Error(`Value filter did not isolate Entity 1: count=${filterCount} text=${filterText} world=${await cdp.evaluate("fetch('world').then(r=>r.text())")}`);
+  if (filterCount !== 1 || !filterText.includes('Entity 1')) throw new Error(`Value filter did not isolate Entity 1: count=${filterCount} text=${filterText} world=${await cdp.evaluate("fetch('world?token=' + encodeURIComponent(" + JSON.stringify(token) + ")).then(r=>r.text())")}`);
   if (!(await text('#query')).includes('命中 1 / 2 个实体')) throw new Error('Query console did not update with filter');
   await cdp.evaluate(`document.getElementById('search').value='';document.getElementById('search').dispatchEvent(new Event('input',{bubbles:true}))`);
   if (await count('#list .entity') !== 2) throw new Error('Clearing filter did not restore both entities');

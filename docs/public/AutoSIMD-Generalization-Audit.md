@@ -47,7 +47,7 @@
 3. 属产品覆盖决策而非修正现有形状判断：`IJobParallelForBatch`、`IJobEntity`、非规范索引循环的别名分析。
 4. 保留专用快路径，不要求泛化：固定展开、单表达式 select/blend、静态求和、overlap tail、归约模式选择。
 
-5. 修复后状态（2026-12-31）：A-6 已闭合——所有同一存储的写-写对（含 guarded/masked 保护形态）统一要求双方索引可证明单射，且同索引或仿射地址不相交；无法证明即回退标量，带掩码不再豁免非仿射写对。`math.hash(float2/int2)` 已映射到 `NativeMath.h` 的 C++ 镜像（含 `hashFloatToUint` 转换语义），含 varying 实参调用仍按标量回退处理，未向量化。整数 `/`、`%` 按宿主 C++ 算术语义执行（A-9），不模拟托管 `DivideByZeroException`/`OverflowException`。
+5. 修复后状态：A-6 已闭合——所有同一存储的写-写对（含 guarded/masked 保护形态）统一要求双方索引可证明单射，且同索引或仿射地址不相交；无法证明即回退标量，带掩码不再豁免非仿射写对。`math.hash(float2/int2)` 已映射到 `NativeMath.h` 的 C++ 镜像（含 `hashFloatToUint` 转换语义），含 varying 实参调用仍按标量回退处理，未向量化。A-9 已闭合——整数 `/`、`%` 的 C++ 标量路径（含 AutoSIMD 标量回退）检查除零与有符号溢出并映射托管 `DivideByZeroException`/`OverflowException`；AutoSIMD 只对可证明安全的编译期常量除数保持向量化，其余形状退回带守卫的标量路径。
 
 ## 验收口径
 

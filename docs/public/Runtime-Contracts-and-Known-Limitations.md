@@ -119,6 +119,7 @@
 - 创建和恢复都验证关系端点完整身份、规范空值、1:1 唯一性及声明的无环约束；普通关系环保留。恢复先装载独立临时存储并构建索引，校验成功后切换；拒绝非法输入时保留当前实体、资源、索引和视图版本。
 - Restore 不逐边重放 Observer；成功后推进结构、关系和 Archetype 集合版本。旧存储在切换后释放，析构错误记录后继续清理。World 释放在改变自身状态前等待读者，并拒绝复制/析构钩子内的同步释放。
 - 恢复时保留快照中已存在的完整实体身份。普通创建和批量克隆共用 ID 分配规则，先复用已回收 ID，再用后续连续 ID，抵达上界后使用稀疏快照留下的空闲区间。新发放 ID 时参考本 World 已发放的最高代次，防止陈旧句柄命中新实体。
+- `WorldSnapshot.SizeBytes` / `DataBytes` 给出快照总占用估算与负载字节数；生成与恢复都校验总占用不超过 `WorldSnapshotLimits.MaxBytes`（默认 256 MiB，进程级可调）。生成超限抛 `InvalidOperationException`，恢复超限抛 `InvalidDataException`；恢复外部来源快照前可按需调低预算。
 
 ## 原生文本数据
 
@@ -227,7 +228,7 @@ Chunk 列对齐和间隔依据硬件缓存参数确定，信息不可用时默�
 
 `EntityManager.ExportDebugJson()` 在宿主线程调用，等待已登记作业后导出当前实体、版本和组件。字段来自组件元数据，仅包含生成器支持的公开字段；私有字段、指针和其他不受支持的字段不会导出。`fieldsAvailable` 表示存在可用的字段元数据，并不表示组件所有字段均已导出。共享托管组件和关系组件只导出类型。非有限浮点数以字符串表示。
 
-`WorldDebugServer` 显式创建后监听本机，宿主线程在安全点调用 `Publish(world, systemRunner = null)` 发布快照、调度图与 Job 采样；`GET /world`、`GET /schedule`、`GET /jobs` 返回最近发布的数据，首次发布前均返回 503；`GET /` 与 `GET /inspector` 返回内嵌只读查看器页面。HTTP 线程不访问 World，调用方负责更新快照和释放服务。此接口只用于可信的本机调试。
+`WorldDebugServer` 显式创建后监听本机并生成随机访问令牌（`AccessToken`；构造时也可传入不少于 16 个非空白字符的自定义令牌）。请求必须匹配 `Host: localhost:<port>`（否则 403），并通过 `X-EntJoy-Token` 头或 `?token=` 查询参数携带令牌（否则 401）；页面 `/inspector?token=<令牌>` 会把令牌带入同源数据请求。宿主线程在安全点调用 `Publish(world, systemRunner = null)` 发布快照、调度图与 Job 采样；`GET /world`、`GET /schedule`、`GET /jobs` 返回最近发布的数据，首次发布前均返回 503；`GET /` 与 `GET /inspector` 返回内嵌只读查看器页面。HTTP 线程不访问 World，调用方负责更新快照和释放服务。此接口只用于可信的本机调试。
 
 ## ECS 遍历基准
 
@@ -322,6 +323,7 @@ Enabled、关系过滤、多 Archetype、复杂计算和调度依赖不在此矩
 
 - 依赖图须保持无环。直接使用 C++ 调度器时，调用方负责保持同步等待关系无环。
 - ECS 结构性 API 仍是主线程模型；并发调用属于未定义的应用层行为，即使底层容器本身具备部分线程安全能力。
+- Debug 构建可设置 `EntityManager.RequireMainThreadStructuralAccess = true` 让结构变更与组件启用位写入强制要求创建管理器的线程，跨线程调用立即抛 `InvalidOperationException`；该开关默认关闭，Release 构建不执行检查，以保留 `threadSafe` 锁模式的既有跨线程用法。
 - `SharedBlob<T>` 的值复制不增加引用计数；需要共享副本时使用 `Retain()`（共享释放额度）或 `Clone()`（独立持有者）。直接拷贝后的别名在任一 `Dispose` 后全部失效。
 - `JobSystem_ReleaseHandle` 对已释放/陈旧句柄按空操作处理：C ABI 句柄是编码的槽位 + 代次，释放陈旧句柄/槽位复用后的旧句柄会被识别并计入 `JobSystem_GetHandleGenCounters`，不会破坏其它作业状态；托管层同样按槽位 + 代次拦截。
 - 隐式批收集层已移除；成批提交请用 `BatchScope`（显式 Add/Submit/CompleteAll），语义在两个后端一致。一个批归创建它的线程独占（跨线程调用 Add/Submit/CompleteAll/Dispose 抛异常，已密封批上的幂等 `Submit` 也先校验 owner），后端在构造期冻结，批内不切换；原生 `Submit` 部分拒绝时等待已受理句柄、回收未受理 context 并抛异常（不把默认句柄当作成功），已提交前缀不受影响。
@@ -384,7 +386,8 @@ CI 全绿证明已覆盖路径通过；发布前仍应在目标平台运行 sani
 `tan`/`sin`/`cos` 在 `|x| > 1e7` 时按 lane 走 libm：Cody-Waite 归约在该量级不可靠，内联路径会给出错误的周期性结果。这是有意的精度换性能取舍，不是缺陷。
 
 - `MathF.Round(float, int[, mode])` 与 `Math.Round(double, int[, mode])` 的缩放与舍入模式按 .NET 8 口径实现：float 路径使用 float 表与 `1e8` 上限（digits 0..6），double 路径使用 double 表与 `1e16` 上限（digits 0..15），覆盖 ToEven / AwayFromZero / ToZero / Floor / Ceiling；跨语言精确边界夹具仍待补齐。
-- 原生整数 `%`、`/`（AutoSIMD 向量体、标量回退与 C++ 静态翻译）按宿主 C++ 算术语义执行：不模拟托管 `DivideByZeroException` / `OverflowException`，除零与 `INT_MIN / -1` 的结果由平台/编译器决定。非活动 lane 的除数会被替换为安全非零值，仅避免无意义的访存/陷入；需要托管异常语义时请在托管侧先校验，或不对该段启用原生/AutoSIMD。
+- 原生 C++ 整数 `/`、`%`（标量、AutoSIMD 标量回退与 C++ 静态翻译）在执行前检查除数为 0 与有符号最小值除 -1，分别以托管 `DivideByZeroException` / `OverflowException` 在 `Complete()` 处呈现。AutoSIMD 仅对可证明安全的编译期常量除数保持向量化（非零，有符号且不为 -1）；其余整数除法形状退回带守卫的标量路径。`ISPC` 后端不提供该异常语义，整数 `/`、`%` 仍按宿主 C++/ISPC 算术语义执行；需要托管异常语义时使用 Cpp 或托管后端。
+- 构建期设置 `EntJoyDeterministicFloatingPoint=true` 可把全部生成 job 强制到精确浮点编译单元并移除 fast-math；它约束同平台同构建的浮点编译语义，不承诺跨平台逐位一致。
 
 ## 调度与命令缓冲的错误边界
 
@@ -405,7 +408,7 @@ CI 全绿证明已覆盖路径通过；发布前仍应在目标平台运行 sani
 - `RequireComponentAttribute` 位于 `EntJoy.ECS`，每个需要的组件类型写一个特性或使用 `params Type[]`；类型限定为闭合 unmanaged 值类型。依赖元数据按类型缓存，第一次创建/添加时通过反射读取并校验；要求共享组件、关系组件、自依赖或任意环依赖抛 `InvalidOperationException`。
 - 依赖在创建时与使用者一起进入目标 Archetype，按依赖先于使用者的顺序排列；在运行时添加时，缺失依赖以全零字节先加入，再添加使用者。`EntityBuilder` 显式设置的依赖值后写并保留；运行时已存在的依赖不被覆盖。移除使用者不会级联移除依赖，快照/Clone 只复制实际存在的组件列。
 - 依赖补齐不是事务：若中途某个依赖添加失败，前面已加入的依赖可能留在实体上。延迟命令缓冲在回放 `AddComponent` 时遵循相同规则。
-- `WorldDebugServer` 除 `GET /world` 外，在 `GET /` 与 `GET /inspector` 返回内嵌只读 HTML/CSS/JS 页面；不加载外部资源，只访问同源 `/world`、`/schedule`、`/jobs`。页面提供实体列表、组件字段查看、文本查询台与组件组合计数、内存基线对比、手动刷新、可选 2 秒自动刷新、调度依赖分层图和 Job 时间线；基线只保存在浏览器内存中，不写回 World。`Publish(world, systemRunner)` 的第二个参数可选；传入后 `/schedule` 输出图层顺序、同层串行（`serialWithinLayer=true`）、每系统 Order、读写组件与 OrderBefore/OrderAfter 目标；未传时仍发布空图。调度图反映 `SystemRunner` 当前串行执行的分层，不表示同层作业并行。
+- `WorldDebugServer` 除 `GET /world` 外，在 `GET /` 与 `GET /inspector` 返回内嵌只读 HTML/CSS/JS 页面；不加载外部资源，只访问同源 `/world`、`/schedule`、`/jobs`，并把 URL 中的 `token` 带入这些请求。页面提供实体列表、组件字段查看、文本查询台与组件组合计数、内存基线对比、手动刷新、可选 2 秒自动刷新、调度依赖分层图和 Job 时间线；基线只保存在浏览器内存中，不写回 World。`Publish(world, systemRunner)` 的第二个参数可选；传入后 `/schedule` 输出图层顺序、同层串行（`serialWithinLayer=true`）、每系统 Order、读写组件与 OrderBefore/OrderAfter 目标；未传时仍发布空图。调度图反映 `SystemRunner` 当前串行执行的分层，不表示同层作业并行。
 - `/jobs` 在宿主发布安全点调用 `JobProfiler.PullFrameData()` 后返回最近稳定采样：`enabled`、`sampleCount` 与每项 `name`、`startMs`（相对该批最早开始）、`durationMs`、`thread`、`kind`。不自动启用 profiler；未启用或本帧无样本时为空数组。托管 fallback 在启用后为 IJob 与 IJobParallelFor 执行描述符记录名称哈希、Stopwatch 时间和托管线程 id；并行批次的非空并行执行按调度描述符采样，不表示每个内部 tile 单独成项。
 - NativeDll 不存在或未导出 profiler 符号时，`JobProfiler.Enabled`、读取与清理不会解引用空原生函数指针；设置只影响托管记录器，原生符号存在时才转发。原生 DLL 未加载时 IJob 等托管 fallback Job 照常执行并可被记录。
 - 远程写操作、各 Job 内部 tile 的独立时间线、原生硬件计数器/线程时间对齐和请求鉴权不在本版范围；HTTP 服务只允许本机 GET，其他方法 405、未知路径 404，首次 `Publish` 前三个数据端点均返回 503。

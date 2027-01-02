@@ -66,6 +66,7 @@ namespace NativeTranspiler.Tests
                 "SimdBatchDependencies.cs",
                 "SimdGuardEmitter.cs",
                 "SimdIndexExpression.cs",
+                "SimdIntegerDivisionSafety.cs",
                 "SimdLoopModel.cs",
                 "SimdMathCapabilities.cs",
                 "SimdSourceFacts.cs",

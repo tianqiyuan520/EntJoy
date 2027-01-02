@@ -219,8 +219,8 @@ public struct ShadowJob : IJobParallelFor
             var shift = Emit("public NativeArray<int> Input; public NativeArray<int> Output;",
                 "Output[index] = 1 << Input[index];");
 
-            Assert.Contains("// AutoSIMD: vectorized", remainder.Cpp);
-            Assert.Contains("simd_value<int>::broadcast(100)", remainder.Cpp);
+            Assert.Contains("// AutoSIMD: scalar fallback:", remainder.Cpp);
+            Assert.Contains("EntJoy::Arithmetic::Remainder<int>", remainder.Cpp);
             Assert.Contains("// AutoSIMD: vectorized", shift.Cpp);
             Assert.Contains("simd_value<int>::broadcast(1)", shift.Cpp);
         }
@@ -236,7 +236,9 @@ public struct ShadowJob : IJobParallelFor
                 body);
 
             Assert.Contains("// AutoSIMD: scalar fallback:", result.Cpp);
-            Assert.Contains("(long long)", result.Cpp);
+            Assert.True(result.Cpp.Contains("(long long)")
+                || result.Cpp.Contains("EntJoy::Arithmetic::Divide<long long>")
+                || result.Cpp.Contains("EntJoy::Arithmetic::Remainder<long long>"));
         }
 
         [Fact]
@@ -308,15 +310,14 @@ public struct ShadowJob : IJobParallelFor
         }
 
         [Fact]
-        public void ChunkMaskedTernaryDivisionGuardsInactiveLanes()
+        public void ChunkMaskedTernaryDivisionWithRuntimeDivisorUsesGuardedScalarPath()
         {
             var result = EmitChunk(
                 "public int Divisor; public int Result;",
                 "for (int i = 0; i < values.Length; i++) values[i].Result = values[i].Divisor != 0 ? 100 / values[i].Divisor : 0;");
 
-            Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
-            Assert.Contains("blend(simd_value<int>::broadcast(1),", result.Cpp);
-            Assert.Contains("entjoy_gather_field<int, int>", result.Cpp);
+            Assert.Contains("// AutoSIMD: scalar fallback:", result.Cpp);
+            Assert.Contains("EntJoy::Arithmetic::Divide<int>", result.Cpp);
             Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", result.Cpp);
         }
 

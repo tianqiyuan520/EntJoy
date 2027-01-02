@@ -1,5 +1,7 @@
 using System;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using EntJoy.JobSystem;
@@ -13,14 +15,22 @@ namespace EntJoy.ECS
         private readonly Task _worker;
         private readonly CancellationTokenSource _shutdown = new();
         private readonly string _origin;
+        private readonly string _token;
+        private readonly byte[] _tokenBytes;
         private int _disposed;
         private byte[] _snapshot;
         private byte[] _schedule;
         private byte[] _jobs;
 
-        public WorldDebugServer(int port)
+        public WorldDebugServer(int port, string accessToken = null)
         {
             if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException(nameof(port));
+            if (accessToken == null)
+                accessToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            else if (accessToken.Length < 16 || string.IsNullOrWhiteSpace(accessToken))
+                throw new ArgumentException("Access token must contain at least 16 non-whitespace characters.", nameof(accessToken));
+            _token = accessToken;
+            _tokenBytes = Encoding.UTF8.GetBytes(accessToken);
             _origin = $"http://localhost:{port}";
             try
             {
@@ -34,6 +44,19 @@ namespace EntJoy.ECS
                 throw;
             }
             _worker = Task.Run(ServeAsync);
+        }
+
+        /// <summary>访问本机调试面时必须提供的令牌；通过 <c>X-EntJoy-Token</c> 头或 <c>?token=</c> 传递。</summary>
+        public string AccessToken => _token;
+
+        private bool IsAuthorized(HttpListenerRequest request)
+        {
+            string candidate = request.Headers["X-EntJoy-Token"];
+            if (string.IsNullOrEmpty(candidate)) candidate = request.QueryString["token"];
+            if (string.IsNullOrEmpty(candidate)) return false;
+            byte[] candidateBytes = Encoding.UTF8.GetBytes(candidate);
+            return candidateBytes.Length == _tokenBytes.Length
+                && CryptographicOperations.FixedTimeEquals(candidateBytes, _tokenBytes);
         }
 
         /// <summary>由 World 宿主线程在安全点调用；快照发布后才可通过 HTTP 读取。</summary>
@@ -70,8 +93,12 @@ namespace EntJoy.ECS
                     response.Headers["Cross-Origin-Resource-Policy"] = "same-origin";
                     response.Headers["X-Content-Type-Options"] = "nosniff";
                     response.Headers["Cache-Control"] = "no-store";
-                    if (!context.Request.IsLocal || (origin != null && !string.Equals(origin, _origin, StringComparison.OrdinalIgnoreCase)))
+                    bool hostMatches = string.Equals(context.Request.Headers["Host"], $"localhost:{context.Request.Url.Port}",
+                        StringComparison.OrdinalIgnoreCase);
+                    if (!context.Request.IsLocal || !hostMatches
+                        || (origin != null && !string.Equals(origin, _origin, StringComparison.OrdinalIgnoreCase)))
                         response.StatusCode = 403;
+                    else if (!IsAuthorized(context.Request)) response.StatusCode = 401;
                     else if (context.Request.HttpMethod != "GET") response.StatusCode = 405;
                     else if (context.Request.Url.AbsolutePath is "/" or "/inspector")
                     {

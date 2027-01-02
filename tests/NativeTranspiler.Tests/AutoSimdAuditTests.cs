@@ -107,14 +107,14 @@ public struct AuditChunkJob : IJobChunk {
     }
 
     [Fact]
-    public void MaskedIntegerDivisionUsesMaskedGatherAndSafeDivisor()
+    public void MaskedIntegerDivisionWithRuntimeDivisorUsesGuardedScalarPath()
     {
         var result = EmitParallel("public NativeArray<int> Input, Output;",
             "if (Input[index] != 0) Output[index] = 100 / Input[index];");
 
         Assert.DoesNotContain(result.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
-        Assert.Contains("simd_value<int>::gather(__ej_view_Input.Data, index,", result.Cpp);
-        Assert.Contains("simd_value<int>::broadcast(1)", result.Cpp);
+        Assert.Contains("// AutoSIMD: scalar fallback:", result.Cpp);
+        Assert.Contains("EntJoy::Arithmetic::Divide<int>", result.Cpp);
     }
 
     [Fact]

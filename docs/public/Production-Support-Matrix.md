@@ -22,7 +22,7 @@
 - **ARM64 原生**：Linux ARM64 跑完整 CTest 套件与唤醒存活；Windows ARM64 仅跑 NuGet 消费冒烟。**未用真机验证性能**。
 - **AVX512**：CI 只做编译门禁；数值正确性在本地 Windows Intel SDE 验证，不是 CI 门禁。
 - **NEON 数学**：逻辑正确性通过 qemu 验证，没有真机性能读数；性能相关承诺需在目标 ARM64 设备复测。
-- **浮点与数学**：`MathPrecision=Fastest/High` 为近似实现，`IEEE` 也可能因 FMA/归约顺序出现末位差异；`AutoSIMD` 与原生 C++ 的整数 `/`、`%` 不模拟托管异常。需要逐位确定性或异常语义时，关闭 AutoSIMD/原生路径或自行对拍。
+- **浮点与数学**：`MathPrecision=Fastest/High` 为近似实现，`IEEE` 也可能因 FMA/归约顺序出现末位差异；C++ 与 AutoSIMD 的整数 `/`、`%` 已检查除零与有符号溢出并映射托管异常，ISPC 后端仍按宿主算术语义。需要逐位确定性或异常语义时，关闭 AutoSIMD/原生路径或自行对拍；`EntJoyDeterministicFloatingPoint=true` 可禁用生成原生代码的 fast-math。
 - **性能**：基准与回归门禁针对特定 Windows x64 机器与配置；`perf-guard` 为手动门禁，不代表跨平台性能。
 - **长稳/泄漏**：发布准入要求目标平台执行 sanitizer、压力与长稳；CI 的自动门禁不覆盖 72 小时长稳。`tests/SoakGate` 提供循环 World/结构变更/快照/Job churn 的句柄与内存稳定性检查（退出码非 0 即失败）：
 

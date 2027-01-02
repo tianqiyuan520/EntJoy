@@ -19,7 +19,7 @@ Dependencies follow `ECS → Jobs → Collections → Mathematics`. Array jobs c
 
 ## Releases and installation
 
-All four packages share a version, currently **1.0.3** (since 1.0.3 `SharedBlob<T>.Value` returns `T` by value instead of `ref T`, a source/binary breaking change), defined by [EntJoyVersion](src/Directory.Build.props).
+All four packages share a version, currently **1.1.0** (since 1.0.3 `SharedBlob<T>.Value` returns `T` by value instead of `ref T`; 1.1.0 adds guarded integer arithmetic mapping, `WorldDebugServer` access tokens, snapshot size limits, a deterministic floating-point build option, and an optional Debug structural-thread assertion), defined by [EntJoyVersion](src/Directory.Build.props).
 
 | Package | NuGet |
 | --- | --- |

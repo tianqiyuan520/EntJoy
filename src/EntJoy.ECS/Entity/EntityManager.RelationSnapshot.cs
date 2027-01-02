@@ -104,6 +104,9 @@ namespace EntJoy.ECS
             CheckDisposed();
             ArgumentNullException.ThrowIfNull(snapshot);
             if (snapshot.Data == null) throw new InvalidDataException("Snapshot data is missing.");
+            if (snapshot.SizeBytes > WorldSnapshotLimits.MaxBytes)
+                throw new InvalidDataException(
+                    $"Snapshot size {snapshot.SizeBytes} bytes exceeds WorldSnapshotLimits.MaxBytes ({WorldSnapshotLimits.MaxBytes}).");
             var data = snapshot.Data;
             using var stream = new MemoryStream(data, writable: false);
             using var reader = new BinaryReader(stream);

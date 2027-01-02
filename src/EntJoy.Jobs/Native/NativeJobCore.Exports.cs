@@ -199,7 +199,7 @@ namespace EntJoy.JobSystem
             if (error != null) throw error;
         }
 
-        private enum ExecutionErrorKind : byte { Argument = 1, Digits, RoundingMode, Overflow, Arithmetic }
+        private enum ExecutionErrorKind : byte { Argument = 1, Digits, RoundingMode, Overflow, Arithmetic, DivideByZero }
 
         internal static Exception ReadExecutionError(byte* error)
         {
@@ -209,7 +209,7 @@ namespace EntJoy.JobSystem
                 return new InvalidOperationException(Marshal.PtrToStringUTF8((IntPtr)error));
 
             var kind = (ExecutionErrorKind)error[1];
-            if (kind < ExecutionErrorKind.Argument || kind > ExecutionErrorKind.Arithmetic)
+            if (kind < ExecutionErrorKind.Argument || kind > ExecutionErrorKind.DivideByZero)
                 return new InvalidOperationException(Marshal.PtrToStringUTF8((IntPtr)(error[1] == executionErrorTag ? error + 1 : error)));
 
             string message = Marshal.PtrToStringUTF8((IntPtr)(error + 2));
@@ -219,6 +219,7 @@ namespace EntJoy.JobSystem
                 ExecutionErrorKind.Digits => new ArgumentOutOfRangeException("digits", message),
                 ExecutionErrorKind.RoundingMode => new ArgumentException(message, "mode"),
                 ExecutionErrorKind.Arithmetic => new ArithmeticException(message),
+                ExecutionErrorKind.DivideByZero => new DivideByZeroException(message),
                 _ => new OverflowException(message)
             };
         }

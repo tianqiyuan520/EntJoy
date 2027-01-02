@@ -14,6 +14,22 @@ namespace EntJoy.ECS
 {
     public unsafe partial class EntityManager : IDisposable
     {
+        /// <summary>
+        /// Debug 构建下显式开启后，结构变更与组件启用位写入必须在创建该管理器的线程上执行。
+        /// 默认关闭，保持 threadSafe 锁模式下的既有跨线程用法。
+        /// </summary>
+        public static bool RequireMainThreadStructuralAccess { get; set; }
+
+        private readonly int _ownerThreadId;
+
+        [System.Diagnostics.Conditional("DEBUG")]
+        private void EnsureStructuralOwnerThread()
+        {
+            if (RequireMainThreadStructuralAccess && Environment.CurrentManagedThreadId != _ownerThreadId)
+                throw new InvalidOperationException(
+                    "Structural changes must run on the thread that created the EntityManager.");
+        }
+
         private StringTable _strings = new();
         public StringTable Strings
         {
@@ -163,6 +179,7 @@ namespace EntJoy.ECS
             // 作业执行体内不得做结构变更。这一步必须先于结构锁：主线程可能正持锁等待该作业，
             // 作业再去抢同一把锁就会互等；在锁外判定才能把死锁变成可诊断的异常。
             EnsureNoJobExecuting();
+            EnsureStructuralOwnerThread();
             // 延迟作用域只排队有对应命令的操作；其余操作必须显式拒绝，
             // 否则"部分排队、部分立即执行"会让回放顺序与书写顺序相反。
             if (!allowDeferred && CurrentDeferredBuffer() != null)
@@ -309,6 +326,7 @@ namespace EntJoy.ECS
 
         private StructuralScope EnterStructural()
         {
+            EnsureStructuralOwnerThread();
             if (_threadSafe) System.Threading.Monitor.Enter(_structuralLock);
             if (_activeQueryIterations > 0)
             {
@@ -327,6 +345,7 @@ namespace EntJoy.ECS
         public EntityManager(bool threadSafe = true)
         {
             _threadSafe = threadSafe;
+            _ownerThreadId = Environment.CurrentManagedThreadId;
             _queryIterationSlots = new QueryIterationSlot[8];
             for (int i = 0; i < _queryIterationSlots.Length; i++) _queryIterationSlots[i] = new QueryIterationSlot();
             archetypeMap = new Dictionary<int, Archetype>(); // 初始化原型映射（哈希 -> 原型）

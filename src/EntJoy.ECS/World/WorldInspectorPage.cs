@@ -171,7 +171,9 @@ async function load() {
   if (loading) return; loading = true; $('refresh').disabled = true;
   try {
     const options = { cache: 'no-store', headers: { Accept: 'application/json' } };
-    const [response, scheduleResponse, jobsResponse] = await Promise.all([fetch('world', options), fetch('schedule', options), fetch('jobs', options)]);
+    const token = new URLSearchParams(location.search).get('token') || '';
+    const auth = token ? '?token=' + encodeURIComponent(token) : '';
+    const [response, scheduleResponse, jobsResponse] = await Promise.all([fetch('world' + auth, options), fetch('schedule' + auth, options), fetch('jobs' + auth, options)]);
     if (!response.ok) { setStatus(response.status === 503 ? '尚未发布快照（503）' : `读取失败（HTTP ${response.status}）`, true); return; }
     if (!scheduleResponse.ok || !jobsResponse.ok) throw new Error(`诊断面读取失败（${scheduleResponse.status}/${jobsResponse.status}）`);
     const [data, scheduleData, jobsData] = await Promise.all([response.json(), scheduleResponse.json(), jobsResponse.json()]);

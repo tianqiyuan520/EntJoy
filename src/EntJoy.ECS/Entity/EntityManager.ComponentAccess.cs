@@ -164,6 +164,7 @@ namespace EntJoy.ECS
         internal void SetComponentEnabledForLookup(Entity entity, ComponentType type, bool enabled)
         {
             CheckDisposed();
+            EnsureStructuralOwnerThread();
             if (_threadSafe) Monitor.Enter(_structuralOperationLock);
             try
             {

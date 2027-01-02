@@ -21,7 +21,7 @@
 
 ## 发布与安装
 
-四个包同步发布；当前仓库版本为 **1.0.3**（1.0.3 起 `SharedBlob<T>.Value` 由 `ref T` 改为按值返回，属源/二进制不兼容变更），版本由 [EntJoyVersion](src/Directory.Build.props) 统一管理。
+四个包同步发布；当前仓库版本为 **1.1.0**（1.0.3 起 `SharedBlob<T>.Value` 由 `ref T` 改为按值返回；1.1.0 新增 C++/AutoSIMD 整数异常映射、`WorldDebugServer` 访问令牌、快照大小预算、确定性浮点构建选项与可选 Debug 主线程断言），版本由 [EntJoyVersion](src/Directory.Build.props) 统一管理。
 
 | 包 | NuGet |
 | --- | --- |

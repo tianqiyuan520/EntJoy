@@ -7,7 +7,7 @@ include("${NATIVE_DLL_DIR}/JobsCoreSources.cmake")
 
 # 精简 NativeDll：只编译 C# P/Invoke 入口层 + 调度器核心，不含 imgui 调试面板
 # （ENTJOY_IMGUI_ENABLED 不定义 → JobDebuggerGUI 为空实现）。供 C# Native 路径的
-# CI 测试加载，无需 d3d11/OpenMP/AVX512 等 NativeDll.vcxproj 的调试依赖。
+# CI 测试加载，无需 d3d11/OpenMP/AVX512 等完整调试面板依赖。
 add_library(NativeDll SHARED
   ${ENTJOY_NATIVEDLL_EXPORTS_SOURCE}
   ${ENTJOY_JOBSYSTEM_CORE_SOURCES}

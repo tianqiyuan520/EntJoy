@@ -798,6 +798,11 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                             bool nonZeroLiteralDivisor = right is SimdStraightLineLiteral divisorLiteral
                                 && divisorLiteral.Type.IsScalar
                                 && divisorLiteral.Text is not ("0" or "0u" or "0U" or "0f" or "0F" or "0d" or "0D");
+                            if (op is SyntaxKind.DivideExpression or SyntaxKind.ModuloExpression
+                                && resultBase is SimdStraightLineBaseKind.Int or SimdStraightLineBaseKind.UInt
+                                && !SimdIntegerDivisionSafety.IsSafeDivisor(_model, binary.Right,
+                                    resultBase == SimdStraightLineBaseKind.UInt ? SpecialType.System_UInt32 : SpecialType.System_Int32))
+                                return RejectExpression("integer division/modulo with an unproven-safe divisor requires guarded scalar execution");
                             if (_laneGuard != null && type.IsVector && !nonZeroLiteralDivisor
                                 && (op is SyntaxKind.DivideExpression or SyntaxKind.ModuloExpression)
                                 && resultBase is SimdStraightLineBaseKind.Int or SimdStraightLineBaseKind.UInt)

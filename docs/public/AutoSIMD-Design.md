@@ -126,7 +126,7 @@ StraightLine 循环索引按“lane 基 + 单循环迭代基”的仿射形式�
 
 ## 数值精度与误差
 
-- 整数算术/比较/掩码/整数求和按原生 fixture 做逐位对照；浮点数学与归约按容差验证，不保证与标量逐位一致。整数 `/`、`%` 的异常语义是显式延后的契约（A-9）：原生路径按宿主 C++ 算术语义执行，不模拟托管 `DivideByZeroException` / `OverflowException`；需要异常语义时在托管侧先校验或不用 AutoSIMD/原生（详见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)）。
+- 整数算术/比较/掩码/整数求和按原生 fixture 做逐位对照；浮点数学与归约按容差验证，不保证与标量逐位一致。整数 `/`、`%` 在 C++ 标量与标量回退路径检查除零与有符号溢出并映射托管异常；AutoSIMD 只对可证明安全的编译期常量除数保持向量化，其余形状退回带守卫的标量路径（详见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)）。
 - `Fastest`/`High` 的向量数学使用平台近似内核；`IEEE` 使用逐 lane libm，但 FMA 融合、运算与归约顺序仍可能造成末位差异。现有 `MathematicsParityFixture` 的 IEEE 数学检查允许 float ≤2 ULP、double ≤4 ULP，这些是 fixture 容差，不是全局误差上界。
 - 需要严格数学精度时显式设 `MathPrecision = SimdMathPrecision.IEEE`；要求与标量逐位一致时使用 `AutoSIMD.Disabled` 或对关键计算做 bitwise 验证。`perf-guard` PASS 是性能回归门禁，不是数值误差证明。
 

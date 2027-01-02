@@ -129,6 +129,7 @@ namespace EntJoy.ECS.Tests
             socket.Stop();
             using var server = new WorldDebugServer(port);
             using var client = new HttpClient { BaseAddress = new Uri($"http://localhost:{port}/") };
+            client.DefaultRequestHeaders.Add("X-EntJoy-Token", server.AccessToken);
             Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("world")).StatusCode);
             world.EntityManager.NewEntity(typeof(Position));
             server.Publish(world);
@@ -153,6 +154,7 @@ namespace EntJoy.ECS.Tests
             socket.Stop();
             using var server = new WorldDebugServer(port);
             using var client = new HttpClient { BaseAddress = new Uri($"http://localhost:{port}/") };
+            client.DefaultRequestHeaders.Add("X-EntJoy-Token", server.AccessToken);
 
             using var rootResponse = await client.GetAsync("");
             Assert.Equal(HttpStatusCode.OK, rootResponse.StatusCode);
@@ -196,6 +198,35 @@ namespace EntJoy.ECS.Tests
             Assert.Equal(JsonValueKind.Array, jobs.RootElement.GetProperty("jobs").ValueKind);
             Assert.Equal(HttpStatusCode.MethodNotAllowed, (await client.PostAsync("schedule", null)).StatusCode);
             Assert.Equal(HttpStatusCode.MethodNotAllowed, (await client.PostAsync("jobs", null)).StatusCode);
+        }
+
+        [Fact]
+        public async Task Server_RequiresAccessTokenAndMatchingHost()
+        {
+            TestBackend.EnsureInitialized();
+            var socket = new TcpListener(IPAddress.Loopback, 0);
+            socket.Start();
+            int port = ((IPEndPoint)socket.LocalEndpoint).Port;
+            socket.Stop();
+            using var server = new WorldDebugServer(port);
+            Assert.Equal(32, server.AccessToken.Length);
+            using var anonymous = new HttpClient { BaseAddress = new Uri($"http://localhost:{port}/") };
+
+            Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("world")).StatusCode);
+            using var wrongToken = new HttpRequestMessage(HttpMethod.Get, "world");
+            wrongToken.Headers.Add("X-EntJoy-Token", "wrong-token-1234567890");
+            Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.SendAsync(wrongToken)).StatusCode);
+
+            using var wrongHost = new HttpRequestMessage(HttpMethod.Get, "world");
+            wrongHost.Headers.Host = "evil.example";
+            wrongHost.Headers.Add("X-EntJoy-Token", server.AccessToken);
+            HttpStatusCode wrongHostStatus = (await anonymous.SendAsync(wrongHost)).StatusCode;
+            Assert.True(wrongHostStatus is HttpStatusCode.Forbidden or HttpStatusCode.BadRequest,
+                $"unexpected status for a foreign Host header: {wrongHostStatus}");
+
+            using var viaQuery = await anonymous.GetAsync("world?token=" + Uri.EscapeDataString(server.AccessToken));
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, viaQuery.StatusCode);
+            Assert.Throws<ArgumentException>(() => new WorldDebugServer(port, "short"));
         }
 
         [Fact]

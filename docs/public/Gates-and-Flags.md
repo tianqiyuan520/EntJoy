@@ -171,6 +171,7 @@ batch 在核内顺序执行、空闲核按"偷一半"再平衡（[Unity 手册](
 | `EntJoyMsvcExtraFlags` | — | 追加给 MSVC/真机构建的额外开关（**实验用**：R21/R27/R28/R34 用它试过 `/Os`、`/GS-`、`/Qpar-`）。⚠ 真机 `NativeTranspiled` 是 **clang-cl** 编的（VS 自带 LLVM），**MSVC 专属开关会被静默忽略** ⇒ 用它得到的"空结果"不等于"MSVC 也这样"（doc16 §44.16） |
 | `EntJoyDumpBindings` | — | 生成器侧：把绑定源码落盘到指定路径 |
 | `EntJoyNativeParallelism` | 空 → `min(4, 逻辑核数)` | 传给 `NativeCompileTask` 的 `cmake --build --parallel` 值；Source 模式下同一 `NativeDllDir` 的并发原生编译由进程间锁串行化，避免多项目同时重编核心造成内存峰值 |
+| `EntJoyDeterministicFloatingPoint` | 关（`=1` 或 `true` 才开） | 所有生成 job 强制进入精确浮点编译单元（`/fp:precise`、`-ffp-contract=off`，禁用 fast-math）；`NativeDll`/`NativeTranspiled` 的编译标志不含 `/fp:fast` 或 `-ffast-math`。保证同平台同构建的浮点流程不因 fast-math 重排，不承诺跨平台逐位一致 |
 | `ENTJOY_NT_SNAP_DIR` | — | 发射面快照目录（仅夹具测试读取的环境变量，不是生成器开关） |
 
 `AutoSIMD.Enabled` 不再有显式测量放行开关：早期 `EntJoyAutoSimdMeasured` / NT024 已移除（见 [边界文档](NativeTranspiler-Boundaries-and-Diagnostics.md#diagnostics)），由调用方按作业形态选择；详见 [AutoSIMD 实现交接](AutoSIMD-Implementation-Handoff.md)。

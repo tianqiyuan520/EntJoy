@@ -263,6 +263,13 @@ if(MSVC)
     target_compile_definitions(RoundDigitsBoundaryTests PRIVATE NOMINMAX)
 endif()
 
+add_executable(IntegerDivisionGuardTests IntegerDivisionGuardTests.cpp)
+target_include_directories(IntegerDivisionGuardTests PRIVATE ../../src/NativeDll)
+if(MSVC)
+    target_compile_options(IntegerDivisionGuardTests PRIVATE /utf-8 /O2)
+    target_compile_definitions(IntegerDivisionGuardTests PRIVATE NOMINMAX)
+endif()
+
 enable_testing()
 get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 foreach(test IN LISTS test_targets)

@@ -342,18 +342,28 @@ public struct HelperCallProbeJob : IJobParallelFor
         }
 
         [Fact]
-        public void IntegerDivisionByVariableDivisor_ExceptionParityIsExplicitlyDeferredToHostArithmetic()
+        public void IntegerDivisionByVariableDivisor_UsesGuardedScalarPath()
         {
-            // Contract: AutoSIMD models no DivideByZeroException/OverflowException for integer / and %
-            // (the scalar C++ baseline has the same host-arithmetic behaviour). Only inactive lanes are
-            // protected from a zero divisor by the masked-path blend. Changing this requires a separate
-            // exception model covering both scalar and vector paths.
+            // Contract: integer / and % can throw in C# (zero divisor, signed minimum / -1).
+            // Vector lowering has no exception path, so an unproven divisor stays on the guarded scalar path.
             var result = Emit("public NativeArray<int> Input, Output, Mod;",
                 "Output[index] = 100 / Input[index]; Mod[index] = 100 % Input[index];");
 
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
+            Assert.Contains("// AutoSIMD: scalar fallback:", result.Cpp);
+            Assert.DoesNotContain("// AutoSIMD: vectorized", result.Cpp);
+            Assert.Contains("EntJoy::Arithmetic::Divide<int>", result.Cpp);
+            Assert.Contains("EntJoy::Arithmetic::Remainder<int>", result.Cpp);
+        }
+
+        [Fact]
+        public void IntegerDivisionByNonzeroConstantStillVectorizes()
+        {
+            var result = Emit("public NativeArray<int> Input, Output, Mod;",
+                "Output[index] = Input[index] / 2; Mod[index] = Input[index] % 2;");
+
+            Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
             Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
-            Assert.DoesNotContain("__autosimd_no_div_zero", result.Cpp);
         }
 
         [Fact]

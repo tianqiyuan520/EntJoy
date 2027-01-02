@@ -29,7 +29,7 @@ C++ 后端按源语句生成标量代码。`AutoSIMD.Enabled` 是 C++ 作业与�
 - C++ job 生成体用 `auto& <前缀><字段> = <上下文>.<字段>` 绑定数组视图，访问统一写 `.Data` / `.Length`；编排按编译单元源码标识符选择无碰撞的视图前缀。静态方法参数仍是 `T* ..._ptr, int ..._length` ABI。
 - 标量 C++ 的算术、取负、自增自减和复合赋值按 C# 运算符直接转译；`long` 使用 `long long`，字面量使用 `LL/ULL`。生成目标启用 `-fwrapv`；混合 `int/uint` 运算显式提升到 C# 结果位宽。带副作用的赋值先确定左值并读取旧值，再求右值，各求值一次。
 - AutoSIMD 的 float `%` 使用 `entjoy_simd_fmod`/标量 `std::fmod`；`uint` 右移按逻辑移位，标量左侧 `%`/移位先广播为向量；混合 `int/uint` 运算提升为 64 位时整体回退标量。屏蔽 gather 只读取活动 lane，非活动 lane 的除数在除法/取模前替换为安全非零值。
-- 整数 `/`、`%`（AutoSIMD 向量体、标量余量、标量回退与 C++ 静态翻译）按宿主 C++ 算术语义执行：不模拟托管 `DivideByZeroException` / `OverflowException`；除零、`INT_MIN / -1`、`INT_MIN % -1` 的结果由平台/编译器决定，与 C# 托管执行不保证一致。非活动 lane 的安全除数只避免无意义的访存/陷入，活动 lane 不做异常检查。需要托管异常语义时请在进入原生路径前校验，或不对该段启用 `AutoSIMD.Enabled`（纯托管执行仍按 C# 异常语义）。
+- 整数 `/`、`%` 的 C++ 标量翻译（含 AutoSIMD 标量回退、余量与 C++ 静态翻译）调用 `EntJoy::Arithmetic::Divide`/`Remainder`：除数为 0 抛 `DivideByZero`，有符号最小值除 -1 抛 `Overflow`，由作业错误通道在 `Complete()` 处映射为 `DivideByZeroException` / `OverflowException`。AutoSIMD 只对可证明安全的编译期常量除数保持向量化（非零，有符号且不为 -1）；其余整数除法形状整体退回带守卫的标量路径，不生成无检查的向量除法。`ISPC` 后端不在此守卫范围内，整数 `/`、`%` 仍按宿主算术语义执行。
 - AutoSIMD 的 varying `bool` 存为 0/1 整数向量；条件使用 `simd_mask`，两种表示在消费位置转换。逻辑与条件不依赖生成文本中的某个名字。条件取反直接反转最终掩码；浮点条件保留比较与掩码选择，NaN、相等值和符号零按源分支选择。
 - 每条数组写入使用所在语句的活动掩码；同一函数中的其它写入保留各自条件与顺序。标量余量复用 C++ 语句翻译。
 - `AutoSIMD.Enabled` 的向量体按所选 `MathPrecision` 档及具体函数映射到 `EntJoy::Mathematics::Simd` 或运行时 helper；标量余量/回退保持同一数学规则。带失败边界的数学调用通过原生执行错误通道传回托管异常。有限 `float2` 的长度与归一化使用双精度中间量。

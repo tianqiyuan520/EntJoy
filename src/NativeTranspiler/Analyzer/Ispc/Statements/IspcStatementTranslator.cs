@@ -14,6 +14,7 @@ namespace NativeTranspiler.Analyzer
         private readonly string _ispcJobTag;
         protected override bool EmitLoopUnrollHints => false;
         protected override bool SupportsNativeArrayForEach => false;
+        protected override bool SupportsCheckedIntegerDivision => false;
 
         protected bool _useUniformVars;
         private readonly List<string> _argumentDeclarations = new();

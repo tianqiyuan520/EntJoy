@@ -46,6 +46,7 @@ internal static class Program
         JobScheduler.Schedule(ref probeJob).Complete();
         using var server = new WorldDebugServer(port);
         Console.WriteLine("READY");
+        Console.WriteLine("INSPECTOR_TOKEN " + server.AccessToken);
         Console.Out.Flush();
 
         string? command;

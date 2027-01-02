@@ -31,6 +31,6 @@ public struct Uint2ParallelJob : IJobParallelFor {
         Assert.DoesNotContain("simd_value<EntJoy::Mathematics::uint2>", result.Cpp);
         Assert.Contains("EntJoy::Mathematics::uint2 a = __ej_view_Input.Data[index];", result.Cpp);
         Assert.Contains("EntJoy::Mathematics::uint2 b = a * 2u;", result.Cpp);
-        Assert.Contains("__ej_view_Output.Data[index] = (int)(b.x + (a.y / 3u));", result.Cpp);
+        Assert.Contains("EntJoy::Arithmetic::Divide<unsigned int>", result.Cpp);
     }
 }

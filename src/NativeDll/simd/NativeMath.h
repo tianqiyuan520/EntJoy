@@ -476,4 +476,27 @@ namespace EntJoy {
 		inline float2::float2(const uint2& v) { x = static_cast<float>(v.x); y = static_cast<float>(v.y); }
 		inline int2::int2(const uint2& v) { x = static_cast<int>(v.x); y = static_cast<int>(v.y); }
 	} // namespace Mathematics
+
+	namespace Arithmetic {
+		template <typename T>
+		inline void CheckIntegerDivisor(T left, T right) {
+			static_assert(std::is_integral_v<T>, "integer division requires an integral type");
+			if (right == 0)
+				throw ExecutionError{ ExecutionErrorKind::DivideByZero, "Attempted to divide by zero." };
+			if constexpr (std::is_signed_v<T>) {
+				if (left == (std::numeric_limits<T>::min)() && right == static_cast<T>(-1))
+					throw ExecutionError{ ExecutionErrorKind::Overflow, "Arithmetic operation resulted in an overflow." };
+			}
+		}
+		template <typename T>
+		inline T Divide(T left, T right) {
+			CheckIntegerDivisor(left, right);
+			return static_cast<T>(left / right);
+		}
+		template <typename T>
+		inline T Remainder(T left, T right) {
+			CheckIntegerDivisor(left, right);
+			return static_cast<T>(left % right);
+		}
+	} // namespace Arithmetic
 } // namespace EntJoy

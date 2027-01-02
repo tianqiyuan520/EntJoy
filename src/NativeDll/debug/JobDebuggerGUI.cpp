@@ -11,7 +11,7 @@
 // ============================================================
 
 #ifndef ENTJOY_IMGUI_ENABLED
-// 若未通过 CMake 定义（例如直接编译 NativeDll.vcxproj 而未加 imgui 源），
+// 若未通过 CMake 定义（例如直接编译该源文件而未启用 imgui 源），
 // 本文件编译为空实现，不引入任何 imgui 依赖。
 #define ENTJOY_IMGUI_ENABLED 0
 #endif

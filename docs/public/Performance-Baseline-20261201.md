@@ -503,4 +503,4 @@ ON 比 OFF 慢 **0.06–0.07 ms/帧（+6.5%~8%）**，两次同向。
 | `JobSystemStressTest.CSharp` | 无需改代码：按 csproj 要求把 `NativeDll.dll` 放到 `src/NativeDll/x64/Release/`（该目录被 `.gitignore` 忽略，属构建产物） | 构建通过、跑通；stress 用例全 PASS |
 | `JobSystemStressTest`（C++） | CMake 源路径 + `JobSystem_Error.cpp` | 构建通过，23.58 s 全项 `ALL TESTS PASSED` |
 
-`src/NativeDll/NativeDll.vcxproj` 本身仍构建失败：`JobSystem_Scheduler.cpp` 的 `std::atomic_*_explicit(shared_ptr)` 在 C++20 下被 MSVC 记为 `error C4996`（STL4029），而同一份源码走 CMake（`NativeDllCore`）能过。若要让 vcxproj 也通过，需要在它的 3 处 `PreprocessorDefinitions` 里加 `_SILENCE_CXX20_OLD_SHARED_PTR_ATOMIC_SUPPORT_DEPRECATION_WARNING`。
+原生库以 CMake（`NativeDllCore` 或测试套件 CMake）为唯一构建入口，不再维护独立 VS 工程文件。

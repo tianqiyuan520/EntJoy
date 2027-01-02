@@ -27,7 +27,11 @@ namespace EntJoy.ECS
                 WriteSnapshotEnableable(w, archetypes);
                 WriteManagedRelations(w);
                 w.Flush();
-                return new WorldSnapshot(ms.ToArray(), _strings.CaptureEntries());
+                var snapshot = new WorldSnapshot(ms.ToArray(), _strings.CaptureEntries());
+                if (snapshot.SizeBytes > WorldSnapshotLimits.MaxBytes)
+                    throw new InvalidOperationException(
+                        $"Snapshot size {snapshot.SizeBytes} bytes exceeds WorldSnapshotLimits.MaxBytes ({WorldSnapshotLimits.MaxBytes}).");
+                return snapshot;
             }
         }
 

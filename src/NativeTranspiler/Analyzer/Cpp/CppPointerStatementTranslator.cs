@@ -33,6 +33,7 @@ namespace NativeTranspiler.Analyzer
         private readonly bool _contextScalarFieldsByReference;
         protected virtual bool EmitLoopUnrollHints => true;
         protected virtual bool SupportsNativeArrayForEach => true;
+        protected virtual bool SupportsCheckedIntegerDivision => true;
         protected virtual bool ContextScalarFieldsByReference => _contextScalarFieldsByReference;
         internal string NativeArrayData(string name)
             => ContextScalarFieldsByReference ? NativeArrayViewAccess.Data(name) : name + "_ptr";

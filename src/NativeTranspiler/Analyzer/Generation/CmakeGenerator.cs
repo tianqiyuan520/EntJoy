@@ -41,7 +41,8 @@ namespace NativeTranspiler.Analyzer
         public static string Generate(List<string> cppFiles, List<(string fileName, NativeTranspiler.IspcMathLib mathLib)> ispcFiles, HashSet<string> preciseCppFiles,
                                   string outputDir, string outputBinDir, string nativeDllDir,
                                   List<string>? existingCppOrder = null, string? prebuiltNativeDir = null,
-                                  bool kernelO2 = false, bool lto = false, string? extraMsvcFlags = null)
+                                  bool kernelO2 = false, bool lto = false, string? extraMsvcFlags = null,
+                                  bool deterministicFloatingPoint = false)
         {
             var sb = new StringBuilder();
             // 生成目录和依赖目录可能经过不同的路径别名或位于不同盘符。
@@ -249,7 +250,7 @@ namespace NativeTranspiler.Analyzer
 
             AppendIspcSection(sb, ispcFiles, outputDir);
 
-            AppendCompilerFlags(sb, prebuiltNative, kernelO2, lto, extraMsvcFlags);
+            AppendCompilerFlags(sb, prebuiltNative, kernelO2, lto, extraMsvcFlags, deterministicFloatingPoint);
             AppendUnitySourceDependencies(sb, simdTgtList);
 
             return sb.ToString();
@@ -421,7 +422,7 @@ namespace NativeTranspiler.Analyzer
         /// 全局编译选项与平台产物后缀：MSVC / ClangCL / 其它三套，逐 target 设置。
         /// </summary>
         private static void AppendCompilerFlags(StringBuilder sb, bool prebuiltNative,
-            bool kernelO2, bool lto, string? extraMsvcFlags)
+            bool kernelO2, bool lto, string? extraMsvcFlags, bool deterministicFloatingPoint)
         {
         sb.AppendLine("# ============================================================");
         sb.AppendLine("# Global compiler flags");
@@ -440,10 +441,12 @@ namespace NativeTranspiler.Analyzer
             ? ""
             : " /clang:-O3 /clang:-ffp-contract=fast"
               + " /clang:-fno-unroll-loops";
+        if (deterministicFloatingPoint) kernelOpt = " /clang:-O3 /clang:-ffp-contract=off /clang:-fno-unroll-loops";
         var schedOpt = kernelOpt + " /clang:-funroll-loops";
+        string fpFlag = deterministicFloatingPoint ? "/fp:precise" : "/fp:fast";
         if (!prebuiltNative)
-            AppendAt(sb, 2, "target_compile_options(NativeDll PRIVATE /utf-8 /std:c++20 /EHs /O2 /Oi /fp:fast /MP" + schedOpt + ")");
-        AppendAt(sb, 2, "target_compile_options(NativeTranspiled PRIVATE /utf-8 /std:c++20 /EHs /O2 /Oi /fp:fast /MP" + kernelOpt + ")");
+            AppendAt(sb, 2, "target_compile_options(NativeDll PRIVATE /utf-8 /std:c++20 /EHs /O2 /Oi " + fpFlag + " /MP" + schedOpt + ")");
+        AppendAt(sb, 2, "target_compile_options(NativeTranspiled PRIVATE /utf-8 /std:c++20 /EHs /O2 /Oi " + fpFlag + " /MP" + kernelOpt + ")");
         // 【LTO A/B，`EntJoyLto=1`，默认关】给 NativeTranspiled 开 LTO —— MSVC 的 `/GL`+`/LTCG` 等价物。
         // clang-cl 用 `-flto`（编译+链接）；本工程链接器已是 `lld-link`（见 build/CMakeCache.txt 的 CMAKE_LINKER），
         // 因此能直接吃 LLVM bitcode。动机：验证"跨 TU 的冗余指令/未内联助手能否被 LTO 消掉"。
@@ -457,8 +460,8 @@ namespace NativeTranspiler.Analyzer
         AppendAt(sb, 1, "else()");
         AppendAt(sb, 2, "# MSVC (default)");
         if (!prebuiltNative)
-            AppendAt(sb, 2, "target_compile_options(NativeDll PRIVATE /utf-8 /std:c++20 /EHs /O2 /Ob2 /Oi /Ot /Qpar /MP /fp:fast)");
-        AppendAt(sb, 2, "target_compile_options(NativeTranspiled PRIVATE /utf-8 /std:c++20 /EHs /O2 /Ob2 /Oi /Ot /Qpar /MP /fp:fast)");
+            AppendAt(sb, 2, "target_compile_options(NativeDll PRIVATE /utf-8 /std:c++20 /EHs /O2 /Ob2 /Oi /Ot /Qpar /MP " + fpFlag + ")");
+        AppendAt(sb, 2, "target_compile_options(NativeTranspiled PRIVATE /utf-8 /std:c++20 /EHs /O2 /Ob2 /Oi /Ot /Qpar /MP " + fpFlag + ")");
         // 附加编译器开关的实验旋钮（默认空 = 发射面逐字不变）。
         // 用途：在不改发射器的前提下，对生成 TU 做"构建期 A/B"（例如 `/Ob3`、`/favor:AMD64`）。
         // 注意 `target_compile_options` 是追加语义 ⇒ 后出现的同族开关覆盖前面的。
@@ -476,10 +479,13 @@ namespace NativeTranspiler.Analyzer
         AppendAt(sb, 1, "# NativeTranspiled 导出生成代码 wrapper/adapter（GENERATED_API → dllexport）");
         AppendAt(sb, 1, "target_compile_definitions(NativeTranspiled PRIVATE NDEBUG NOMINMAX GENERATED_EXPORTS)");
         sb.AppendLine("else()");
+        string gccFastFlags = deterministicFloatingPoint
+            ? "-O3 -march=native -mtune=native -fno-fast-math -ffp-contract=off -fno-trapping-math -funroll-loops -fstrict-aliasing -fomit-frame-pointer"
+            : "-O3 -march=native -mtune=native -ffast-math -ffp-contract=fast -fno-signed-zeros -fno-trapping-math -funroll-loops -fstrict-aliasing -fomit-frame-pointer";
         if (!prebuiltNative)
-            AppendAt(sb, 1, "target_compile_options(NativeDll PRIVATE -O3 -march=native -mtune=native -ffast-math -ffp-contract=fast -fno-signed-zeros -fno-trapping-math -funroll-loops -fstrict-aliasing -fomit-frame-pointer)");
+            AppendAt(sb, 1, "target_compile_options(NativeDll PRIVATE " + gccFastFlags + ")");
         // 选择 CppMathLib.fast 的标量单元使用快速浮点。
-        AppendAt(sb, 1, "target_compile_options(NativeTranspiled PRIVATE -O3 -march=native -mtune=native -ffast-math -ffp-contract=fast -fno-signed-zeros -fno-trapping-math -funroll-loops -fstrict-aliasing -fomit-frame-pointer)");
+        AppendAt(sb, 1, "target_compile_options(NativeTranspiled PRIVATE " + gccFastFlags + ")");
         if (!prebuiltNative)
             AppendAt(sb, 1, "target_compile_definitions(NativeDll PRIVATE NDEBUG NATIVEDLL_EXPORTS JOB_SYSTEM_EXPORT)");
         AppendAt(sb, 1, "target_compile_definitions(NativeTranspiled PRIVATE NDEBUG GENERATED_EXPORTS)");

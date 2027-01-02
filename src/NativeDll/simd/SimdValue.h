@@ -596,18 +596,40 @@ inline T entjoy_unsigned_right_shift_assign(T& target, U shift) {
 }
 template<typename T, typename U>
 inline T entjoy_div_assign(T& target, U rhs) {
-    if constexpr (std::is_integral_v<T> && std::is_integral_v<U>
-        && (std::is_signed_v<T> != std::is_signed_v<U>))
-        target = static_cast<T>(static_cast<long long>(target) / static_cast<long long>(rhs));
+    if constexpr (std::is_integral_v<T> && std::is_integral_v<U>) {
+        if constexpr (std::is_signed_v<T> != std::is_signed_v<U>) {
+            const long long left = static_cast<long long>(target);
+            const long long right = static_cast<long long>(rhs);
+            EntJoy::Arithmetic::CheckIntegerDivisor(left, right);
+            target = static_cast<T>(left / right);
+        } else {
+            using Common = std::common_type_t<T, U>;
+            const Common left = static_cast<Common>(target);
+            const Common right = static_cast<Common>(rhs);
+            EntJoy::Arithmetic::CheckIntegerDivisor(left, right);
+            target = static_cast<T>(left / right);
+        }
+    }
     else
         target /= rhs;
     return target;
 }
 template<typename T, typename U>
 inline T entjoy_mod_assign(T& target, U rhs) {
-    if constexpr (std::is_integral_v<T> && std::is_integral_v<U>
-        && (std::is_signed_v<T> != std::is_signed_v<U>))
-        target = static_cast<T>(static_cast<long long>(target) % static_cast<long long>(rhs));
+    if constexpr (std::is_integral_v<T> && std::is_integral_v<U>) {
+        if constexpr (std::is_signed_v<T> != std::is_signed_v<U>) {
+            const long long left = static_cast<long long>(target);
+            const long long right = static_cast<long long>(rhs);
+            EntJoy::Arithmetic::CheckIntegerDivisor(left, right);
+            target = static_cast<T>(left % right);
+        } else {
+            using Common = std::common_type_t<T, U>;
+            const Common left = static_cast<Common>(target);
+            const Common right = static_cast<Common>(rhs);
+            EntJoy::Arithmetic::CheckIntegerDivisor(left, right);
+            target = static_cast<T>(left % right);
+        }
+    }
     else if constexpr (std::is_floating_point_v<T>)
         target = static_cast<T>(std::fmod(target, rhs));
     else
