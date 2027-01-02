@@ -19,6 +19,7 @@ namespace EntJoy.ECS.Tests
                 "JobConfig.cs",
                 "JobHandle.cs",
                 "JobInterface.cs",
+                "JobRuntimeStatus.cs",
                 "NativeJobHandle.cs",
                 "SchedulerInitPolicy.cs",
                 "ThreadCounter.cs"

@@ -209,9 +209,11 @@ public static unsafe partial class NativeJobScheduler
             if (TilesPerWorker > 0)
                 NativeJobCore.JobSystem_ConfigureTilesPerWorker(TilesPerWorker);
             ApplyGuidedPreset();
+            NativeJobCore.ClearNativeFailure();
         }
         catch (Exception ex)
         {
+            NativeJobCore.RecordNativeFailure($"{ex.GetType().Name}: {ex.Message}");
             // 文件在、却装载/初始化失败：回退会让整轮运行悄悄换成另一个后端（语义、性能、通过率全部改变）。
             // 这种"文件存在但坏"的情形必须显式失败；只有本机确实没构建原生库时才允许回退。
             if (policy == SchedulerInitPolicy.RequireNativeIfPresent && NativeJobCore.NativeDllFileFound)

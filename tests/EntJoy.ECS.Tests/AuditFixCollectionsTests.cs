@@ -792,6 +792,86 @@ namespace EntJoy.ECS.Tests
             Assert.False(queue.IsCreated);
         }
 
+        // 状态查询只与独占的管理操作互斥；生产者/消费者角色进行中允许读取（近似快照）。
+        [Fact]
+        public void NativeRingQueue_StatusReads_AreAllowedDuringProducerAndConsumerRoles()
+        {
+            var queue = new NativeRingQueue<int>(4, Allocator.Persistent);
+            AtomicSafetyHandle handle = GetRingQueueSafety(queue);
+            for (int i = 0; i < 4; i++) Assert.True(queue.TryEnqueue(i));
+
+            void AssertStatus()
+            {
+                Assert.Equal(4, queue.Count);
+                Assert.Equal(4, queue.Capacity);
+                Assert.False(queue.IsEmpty);
+                Assert.True(queue.IsFull);
+            }
+
+            void RunRole(string name, Action<AtomicSafetyHandle> enter, Action<AtomicSafetyHandle> exit)
+            {
+                var ready = new ManualResetEventSlim(false);
+                var release = new ManualResetEventSlim(false);
+                var error = default(Exception);
+                var thread = new Thread(() =>
+                {
+                    try
+                    {
+                        enter(handle);
+                        ready.Set();
+                        release.Wait();
+                        exit(handle);
+                    }
+                    catch (Exception caught)
+                    {
+                        error = caught;
+                        ready.Set();
+                    }
+                }) { IsBackground = true };
+                thread.Start();
+                try
+                {
+                    Assert.True(ready.Wait(TimeSpan.FromSeconds(5)), name + " role did not start");
+                    Assert.Null(error);
+                    AssertStatus();
+                }
+                finally
+                {
+                    release.Set();
+                    thread.Join(5000);
+                }
+                Assert.Null(error);
+            }
+
+            RunRole("producer", SafetyHandleManager.EnterRingProducer, SafetyHandleManager.ExitRingProducer);
+            RunRole("consumer", SafetyHandleManager.EnterRingConsumer, SafetyHandleManager.ExitRingConsumer);
+            AssertStatus();
+            Assert.Equal(0, queue.Dequeue());
+            queue.Dispose();
+        }
+
+        [Fact]
+        public void NativeRingQueue_StatusReadGate_BlocksManagementUntilReaderExits()
+        {
+            var queue = new NativeRingQueue<int>(4, Allocator.Persistent);
+            AtomicSafetyHandle handle = GetRingQueueSafety(queue);
+            Assert.True(queue.TryEnqueue(1));
+            SafetyHandleManager.EnterRingStatusRead(handle);
+            try
+            {
+                Assert.Throws<InvalidOperationException>(() => queue.Clear());
+                Assert.Throws<InvalidOperationException>(() => queue.Dispose());
+                Assert.True(queue.IsCreated);
+            }
+            finally
+            {
+                SafetyHandleManager.ExitRingStatusRead(handle);
+            }
+            Assert.Equal(1, queue.Count);
+            queue.Clear();
+            queue.Dispose();
+        }
+
         private static AtomicSafetyHandle GetListSafety<T>(NativeList<T> list) where T : unmanaged
         {
             var field = typeof(NativeList<T>).GetField("_safety", BindingFlags.Instance | BindingFlags.NonPublic);

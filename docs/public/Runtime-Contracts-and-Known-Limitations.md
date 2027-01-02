@@ -18,6 +18,7 @@
 - 统计结构体在 `Initialize` 时按字段指纹校验（名字/偏移/大小）；不匹配会告警并回退 managed 后端，不会带着错位布局继续读。
 - `Shutdown` 必须由初始化线程（通常是主线程）调用。worker 线程或其他线程调用关闭会被拒绝。
 - 调度器关闭后不得继续使用旧句柄、旧 World 或旧的原生视图；重新初始化后，旧句柄仍然视为失效句柄。
+- `JobScheduler.GetStatus()` 返回结构化运行状态：实际后端与线程数、`NativeDll` 装载/路径、`NativeTranspiled` 模块/路径/哈希、期望 ABI、可用的转译入口、最近一次原生加载/初始化失败文本与存活原生句柄数。查询不触发重新装载。
 
 ## Job 依赖和 Complete
 
@@ -165,7 +166,7 @@ Chunk 列对齐和间隔依据硬件缓存参数确定，信息不可用时默�
 - NativeTranspiler 队列互操作支持 Cpp 后端与 ISPC 后端的只读访问；`AutoSIMD.Enabled` 保留 C++ 后端并可用。`NativeQueueReadOnlyView<T>` / `NativeRingQueueReadOnlyView<T>` 均为 32 字节，首字段是 C# `_header` 对应的 NativeArray 头；控制块为 48 字节（Queue: Buffer@0、Head@32、Tail@36、Count@40；Ring: Buffer@0、另存 64 位 Head@32 / Tail@40）。视图直接读取托管队列当前控制块，不拷贝元素、不拥有存储、不执行扩容或释放。
 - C++ 与 ISPC Job 及 C++/ISPC 静态方法可读的成员仅为 `Count`、`Capacity`、`IsCreated`、`IsEmpty`、`NativeRingQueue.IsFull` 与 `TryPeek(out existingLocal)`（已有局部变量或参数，不支持内联 out 声明）；C++ 翻译为 `Count()` / `Capacity()` / `IsCreated()` / `IsEmpty()` / `IsFull()` / `TryPeek(T&)`。ISPC 函数接收 `uniform int32* uniform <字段>_handle`，wrapper 传入上下文只读视图地址或静态参数对应的只读视图地址，并定义按 Job/方法与字段唯一的 `extern "C" uniform` 只读 helper；ISPC 成员与 `TryPeek` 调用对应 `count` / `capacity` / 状态 / `peek` helper。C++/ISPC 静态方法通过 `MakeNativeQueueViewFromManaged` / `MakeNativeRingQueueViewFromManaged` 从值或 `in` 的托管队列参数构造局部只读视图。入队、出队、Peek 抛异常版本、Clear、Dispose、Clone、快照、复制或任何其他实例调用均报 NT047，不生成静默不兼容代码。视图不允许作为原生队列 ABI 写入端点。
 - 原生读取要求宿主在对应 Job 执行期间不并发修改队列；RingQueue 的 SPSC 写入语义仍只在托管线程按生产者/消费者分工使用。原生夹具在真实 C++/ISPC 作业与 ISPC 静态方法中验证了非空/空状态、容量、Peek 首元素与 Ring 满状态；第 4 项“原生队列写入 / SPSC 互操作”本轮不实施，仅保留此文档边界，不能据此推断原生并发 Enqueue/TryDequeue 已受支持。
-- `NativeRingQueue<T>` 在默认 Debug/Release 构建（定义 `ENTJOY_SAFETY` 或 `ENTJOY_SAFETY_BOUNDS`）下把 SPSC 约定变成运行时断言：`TryEnqueue` 绑定/校验生产者线程，`TryDequeue`/`TryPeek` 绑定消费者线程；同一角色被另一线程并发占用或同线程重入抛 `InvalidOperationException`。`Clear`、`Dispose`、`OnCopy`、`WriteSnapshot`、`ReadSnapshot` 要求队列静止（没有进行中的生产者/消费者调用），否则抛错。角色在调用结束时清除；无安全宏的基准构建保持空实现。
+- `NativeRingQueue<T>` 在默认 Debug/Release 构建（定义 `ENTJOY_SAFETY` 或 `ENTJOY_SAFETY_BOUNDS`）下把 SPSC 约定变成运行时断言：`TryEnqueue` 绑定/校验生产者线程，`TryDequeue`/`TryPeek` 绑定消费者线程；同一角色被另一线程并发占用或同线程重入抛 `InvalidOperationException`。`Clear`、`Dispose`、`OnCopy`、`WriteSnapshot`、`ReadSnapshot` 要求队列静止（没有进行中的生产者/消费者调用），否则抛错。`Capacity`、`Count`、`IsEmpty`、`IsFull` 是只读状态查询：生产者/消费者角色进行中也可调用，返回原子读的近似快照；仅在上述管理操作进行中抛错。角色在调用结束时清除；无安全宏的基准构建保持空实现。
 - `NativeQueue<T>.WriteSnapshot(null)`、`NativeQueue<T>.ReadSnapshot(null)`、`NativeRingQueue<T>.WriteSnapshot(null)`、`NativeRingQueue<T>.ReadSnapshot(null)` 均抛 `ArgumentNullException`。
 - `NativeHashMap<K,V>` / `NativeHashSet<T>` 的键按**位模式**比较与哈希：`-0.0` 与 `+0.0` 是不同键，不同 payload 的 NaN 不等，结构体 padding 字节参与比较（含 `bool`/枚举字段、嵌套 struct 时尤其注意）。键类型优先选择无填充布局并用 `default` 初始化；Debug 构建对含 `float`/`double` 字段的键类型输出一次 `Debug.WriteLine` 提示（Release 不产生调用）。
 - 五个资源容器（`NativeReference`、`NativeHashMap`、`NativeHashSet`、`NativeQueue`、`NativeRingQueue`）的 `OnCopy` 与 `ReadSnapshot` 一律使用 `Allocator.Persistent` 重建副本，与源容器的分配器无关；从 Temp/TempJob 宿主复制的副本在 Temp 回收后仍然有效。`NativeList<T>` 同样只使用 Persistent。
@@ -285,7 +286,7 @@ dotnet run -c Release --project tools/EcsComparison/EcsComparison.csproj -- --qu
 
 当前实现与 Arch 的相对位置：创建约 1.00 倍、添加组件约 1.10 倍、移除组件约 0.83 倍、销毁实体约 0.89 倍（10 万实体、5 轮成对取最小，`tools/EcsComparison/results/struct-entjoy-vs-arch-20261116-b.log`）。四项差额全部落在入口层：结构锁、Job 记账、原生镜像位置表写入，三者都是线程安全与原生定位所必需的；搬移本身（迁移、swap-pop、写新组件值）与 Arch 同序同量。具体数值随实现变化，用上面的命令重新测量，不引用文档里的旧值，也不与 `obj/` 下的历史记录混用。
 
-内存回收时机：销毁实体与移除组件保留空 Chunk 与 slab，避免为了合并 Chunk 而给其中每个实体重写位置索引。普通原型新增实体复用已有未满 Chunk；扫描游标在删除时回退，压缩和整批清空时重置。指定共享值的实体通过共享值匹配器选择未满 Chunk；未指定共享值的入口沿用末块分组。内存通过 `EntityManager.CompactChunks(float thresholdPercent = 30f)` 显式归还：它把利用率低于阈值的 Chunk 合并到前面共享值组合一致的未满 Chunk，并移除、归还空 Chunk。关卡切换、批量卸载后可按内存预算在安全点调用压缩。
+内存回收时机：销毁实体与移除组件保留空 Chunk 与 slab，避免为了合并 Chunk 而给其中每个实体重写位置索引。普通原型新增实体复用已有未满 Chunk；扫描游标在删除时回退，压缩和整批清空时重置。指定共享值的实体通过共享值匹配器选择未满 Chunk；未指定共享值的入口沿用末块分组。内存通过 `EntityManager.CompactChunks(float thresholdPercent = 30f)` 显式归还：它把利用率低于阈值的 Chunk 合并到前面共享值组合一致的未满 Chunk，并移除、归还空 Chunk。关卡切换、批量卸载后可按内存预算在安全点调用压缩。Archetype chunk slab 由 `ChunkMemoryPool` 池化，`ChunkMemoryPool.ReservedBytes` / `PooledBytes` 暴露当前占用，`ChunkMemoryPool.Trim()` 将空闲块归还 OS。
 
 ## 成对 A/B 与统计口径
 
@@ -338,6 +339,8 @@ Enabled、关系过滤、多 Archetype、复杂计算和调度依赖不在此矩
 <a id="nuget-contract"></a>
 
 ## 通过 NuGet 包消费时的运行时契约
+
+平台验证范围与支持声明见 [生产支持矩阵](Production-Support-Matrix.md)。
 
 包的组成（`EntJoy.ECS` / `EntJoy.Jobs` / `EntJoy.Collections` / `EntJoy.Mathematics`，lockstep 版本，原生资产覆盖 **win-x64 与 win-arm64**）：
 

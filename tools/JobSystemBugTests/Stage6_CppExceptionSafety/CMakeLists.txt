@@ -3,11 +3,8 @@ project(JobSystemStage6CppExceptionSafety LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(NATIVE_DLL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/NativeDll")
-file(GLOB NATIVE_DLL_CORE CONFIGURE_DEPENDS 
-  "${NATIVE_DLL_DIR}/jobsystem/*.cpp" "${NATIVE_DLL_DIR}/debug/*.cpp"
-  "${NATIVE_DLL_DIR}/scheduler/*.cpp" "${NATIVE_DLL_DIR}/runtime/*.cpp")
-list(FILTER NATIVE_DLL_CORE EXCLUDE REGEX ".*/tasksys\\.cpp$")
-add_executable(Stage6_CppExceptionSafety Stage6_CppExceptionSafety.cpp ${NATIVE_DLL_CORE})
+include("${NATIVE_DLL_DIR}/JobsCoreSources.cmake")
+add_executable(Stage6_CppExceptionSafety Stage6_CppExceptionSafety.cpp ${ENTJOY_JOBSYSTEM_CORE_SOURCES})
 target_include_directories(Stage6_CppExceptionSafety PRIVATE ${NATIVE_DLL_DIR} "${NATIVE_DLL_DIR}/api" "${NATIVE_DLL_DIR}/debug" "${NATIVE_DLL_DIR}/ecs" "${NATIVE_DLL_DIR}/include" "${NATIVE_DLL_DIR}/jobsystem" "${NATIVE_DLL_DIR}/runtime" "${NATIVE_DLL_DIR}/scheduler" "${NATIVE_DLL_DIR}/simd")
 if(MSVC)
   target_compile_options(Stage6_CppExceptionSafety PRIVATE /utf-8 /O2 /MP)

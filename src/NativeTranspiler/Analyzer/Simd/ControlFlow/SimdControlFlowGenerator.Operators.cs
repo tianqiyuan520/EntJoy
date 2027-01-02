@@ -151,7 +151,9 @@ namespace NativeTranspiler.Analyzer
                 }
                 // Any explicit uint operand (u-literal or (uint) cast) makes the compare unsigned —
                 // the variable may be recorded as int but its value is uint semantics.
-                bool useUnsignedCmp = cmpIsUint;
+                // The syntactic scan only sees casts and bitwise shapes; a uint local/expression
+                // combined with a uint literal must still use the unsigned compare helper.
+                bool useUnsignedCmp = cmpIsUint || IsUInt32Value(binary.Left) || IsUInt32Value(binary.Right);
                 if (!useUnsignedCmp)
                     return $"({left} {op} {right})";
 

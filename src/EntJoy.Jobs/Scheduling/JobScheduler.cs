@@ -245,6 +245,18 @@ namespace EntJoy.JobSystem
         /// <summary>当前是否为 Native 后端（C++ Chase-Lev）。</summary>
         public static bool IsNative => UseNative;
 
+        /// <summary>
+        /// 当前统一调度器的结构化运行状态：实际后端、线程数、原生库/转译模块加载情况、
+        /// 最近一次原生失败原因与存活原生句柄数。未初始化时后端为 Uninitialized。
+        /// </summary>
+        public static JobRuntimeStatus GetStatus()
+        {
+            if (s_lifecycle != Lifecycle.Running)
+                return NativeJobCore.BuildRuntimeStatus(JobRuntimeBackend.Uninitialized, 0);
+            return NativeJobCore.BuildRuntimeStatus(
+                UseNative ? JobRuntimeBackend.Native : JobRuntimeBackend.Managed, WorkerCount);
+        }
+
         /// <summary>启动原生调试 GUI（仅 Native 后端可用，Managed 后端 no-op）。</summary>
         public static void LaunchDebuggerGUI() { if (UseNative) NativeJobScheduler.LaunchDebuggerGUI(); }
     }

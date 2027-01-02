@@ -65,6 +65,7 @@ namespace EntJoy.JobSystem
             }
             catch (Exception ex)
             {
+                RecordTranspiledFailure($"{ex.GetType().Name}: {ex.Message}");
                 Console.Error.WriteLine($"[HOTRELOAD] REFUSED: loading '{path}' failed: {ex.GetType().Name}: {ex.Message}");
                 return NativeReloadResult.Refuse(NativeReloadOutcome.LoadFailed,
                     $"loading '{path}' failed: {ex.GetType().Name}: {ex.Message}", false, DelegateCacheGeneration);
@@ -122,6 +123,7 @@ namespace EntJoy.JobSystem
                     foreach (var (type, pointer) in _candidateBatchNames)
                         JobSystem_BindBatchName(type.Name, pointer);
                     Volatile.Write(ref _module, candidate);
+                    ClearTranspiledFailure();
                     published = true;
                     // 未缩放的原始导出指针不是长期租约：热重载在 DrainAll 后换模块，
                     // 调用方若缓存指针跨重载使用将悬垂（契约见 GetNativeExportPtr 文档）。

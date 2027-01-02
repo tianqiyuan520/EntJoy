@@ -61,6 +61,12 @@ jobs:
       - name: Validate tools guide coverage
         shell: pwsh
         run: ./tests/ToolsGuideCheck/check.ps1
+      - name: Validate native source manifest usage
+        run: python3 .github/scripts/check-native-source-manifests.py
+      - name: Validate ABI and package version claims
+        run: python3 .github/scripts/check-contract-constants.py
+      - name: Validate generated fuzz jobs are current
+        run: python3 tests/NativeTranspilerFuzz/generate.py --check
 
   framework-test:
     runs-on: ${{ matrix.os }}
@@ -508,6 +514,15 @@ jobs:
         shell: pwsh
         run: ./tools/NativeTranspilerFixture/negative-check.ps1 -Configuration ${{ matrix.configuration }}
 
+      - name: Random AutoSIMD differential fuzz
+        if: matrix.configuration == 'Release'
+        shell: pwsh
+        run: |
+          dotnet build tests/NativeTranspilerFuzz/NativeTranspilerFuzz.csproj -c Release -p:EntJoyNativeParallelism=2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/NativeTranspilerFuzz/bin/Release/net8.0/NativeTranspilerFuzz.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: AutoSIMD coverage baseline
         if: matrix.configuration == 'Release'
         shell: pwsh
@@ -858,6 +873,17 @@ jobs:
           set -e
           set -o pipefail
           ./tools/JobSystemStressTest.CSharp/bin/Release/net8.0/JobSystemStressTest.CSharp.exe --timeout 120 --workers 4 2>&1 | tee stress-reports/bridge.log
+      - name: Build and run soak gate (handle/memory conservation)
+        shell: bash
+        run: |
+          set -e
+          set -o pipefail
+          dotnet build tests/SoakGate/SoakGate.csproj -c Release
+          cp build-core/Release/NativeDll.dll tests/SoakGate/bin/Release/net8.0/
+          dotnet tests/SoakGate/bin/Release/net8.0/SoakGate.dll --seconds 60 --max-growth-mb 128 2>&1 | tee stress-reports/soak.log
+      - name: Multi-seed AutoSIMD differential fuzz
+        shell: pwsh
+        run: ./tests/NativeTranspilerFuzz/run-multi-seed.ps1 -Salts '1,2' -Configuration Release
       - name: Save long stress reports
         if: always()
         uses: actions/upload-artifact@v4

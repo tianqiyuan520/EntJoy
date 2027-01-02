@@ -23,8 +23,10 @@ namespace EntJoy.ECS
         private static readonly object _lock = new();
         private static readonly List<nint> _pool = new(256);
         private static long s_reservedBytes;
-        internal static long ReservedBytes => Volatile.Read(ref s_reservedBytes);
-        internal static long PooledBytes { get { lock (_lock) return (long)_pool.Count * (kBlockSize + kOverAlloc); } }
+        /// <summary>当前仍由本池持有（在用或池中空闲）的总字节数。</summary>
+        public static long ReservedBytes => Volatile.Read(ref s_reservedBytes);
+        /// <summary>池中空闲块的总字节数。</summary>
+        public static long PooledBytes { get { lock (_lock) return (long)_pool.Count * (kBlockSize + kOverAlloc); } }
 
         /// <summary>
         /// 分配一个 64KB 对齐的块（≥ <see cref="kBlockSize"/> 可用空间）。

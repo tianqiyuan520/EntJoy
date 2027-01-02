@@ -333,6 +333,7 @@ namespace EntJoy.Collections
         // 环形队列状态字：bit63 关闭/管理标志；生产者线程放 bits32..62，消费者线程放 bits0..30。
         // 托管线程 ID 为正 int，31 位可完整容纳；两种角色互不覆盖，管理操作只从 0 切到关闭标志。
         private const ulong RingClosingFlag = 1UL << 63;
+        private const ulong RingReaderFlag = 1UL << 31;
         private const ulong RingProducerMask = 0x7FFF_FFFF_0000_0000UL;
         private const ulong RingConsumerMask = 0x0000_0000_7FFF_FFFFUL;
 
@@ -429,6 +430,45 @@ namespace EntJoy.Collections
             // 角色无法在关闭标志存在时进入，正常状态下这里只有关闭标志；释放过的槽位已由 Release 清零。
             Interlocked.CompareExchange(ref slot.RingState, 0UL, RingClosingFlag);
         }
+
+        // 只读状态查询与独占的管理操作互斥，但不与生产者/消费者角色冲突。
+        // 读取期间在状态字上占 RingReaderFlag，管理操作要求状态字为 0，因此不会在读取时释放/改写队列。
+        internal static void EnterRingStatusRead(AtomicSafetyHandle handle)
+        {
+            ref var slot = ref RequireRingSlot(handle);
+            while (true)
+            {
+                ulong state = Volatile.Read(ref slot.RingState);
+                if ((state & RingClosingFlag) != 0)
+                    throw new InvalidOperationException(
+                        "NativeRingQueue is being modified by a management operation; status is not available until it completes.");
+                if ((state & RingReaderFlag) != 0) continue;
+                if (Interlocked.CompareExchange(ref slot.RingState, state | RingReaderFlag, state) != state) continue;
+                if (!IsLive(ref slot, handle.Version))
+                {
+                    ClearRingReader(ref slot);
+                    throw new InvalidOperationException("NativeRingQueue has not been created or has been disposed.");
+                }
+                return;
+            }
+        }
+
+        internal static void ExitRingStatusRead(AtomicSafetyHandle handle)
+        {
+            ref var slot = ref FindSlot(handle.Index);
+            if (Unsafe.IsNullRef(ref slot) || !IsLive(ref slot, handle.Version)) return;
+            ClearRingReader(ref slot);
+        }
+
+        private static void ClearRingReader(ref Slot slot)
+        {
+            while (true)
+            {
+                ulong state = Volatile.Read(ref slot.RingState);
+                if ((state & RingReaderFlag) == 0) return;
+                if (Interlocked.CompareExchange(ref slot.RingState, state & ~RingReaderFlag, state) == state) return;
+            }
+        }
 #else
         internal static void EnterRingProducer(AtomicSafetyHandle handle) { }
         internal static void ExitRingProducer(AtomicSafetyHandle handle) { }
@@ -436,6 +476,8 @@ namespace EntJoy.Collections
         internal static void ExitRingConsumer(AtomicSafetyHandle handle) { }
         internal static void EnterRingManagement(AtomicSafetyHandle handle) { }
         internal static void ExitRingManagement(AtomicSafetyHandle handle) { }
+        internal static void EnterRingStatusRead(AtomicSafetyHandle handle) { }
+        internal static void ExitRingStatusRead(AtomicSafetyHandle handle) { }
 #endif
 
         public static AtomicSafetyHandle ToReadOnly(AtomicSafetyHandle handle)

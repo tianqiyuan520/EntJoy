@@ -6,17 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # ── 源文件 ──
 set(NATIVE_DLL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../src/NativeDll")
+include("${NATIVE_DLL_DIR}/JobsCoreSources.cmake")
 
 add_executable(JobSystemStressTest
     src/StressTest.cpp
-    ${NATIVE_DLL_DIR}/jobsystem/JobSystem.cpp
-    ${NATIVE_DLL_DIR}/jobsystem/JobSystem_State.cpp
-    ${NATIVE_DLL_DIR}/jobsystem/JobSystem_Tiles.cpp
-    ${NATIVE_DLL_DIR}/jobsystem/JobSystem_Scheduler.cpp
-    ${NATIVE_DLL_DIR}/jobsystem/JobSystem_Error.cpp
-    ${NATIVE_DLL_DIR}/jobsystem/JobProfiler.cpp
-    ${NATIVE_DLL_DIR}/debug/JobDebuggerGUI.cpp
-    ${NATIVE_DLL_DIR}/scheduler/ChaseLevScheduler.cpp
+    ${ENTJOY_JOBSYSTEM_CORE_SOURCES}
 )
 
 target_include_directories(JobSystemStressTest PRIVATE

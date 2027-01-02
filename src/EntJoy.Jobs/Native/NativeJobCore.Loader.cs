@@ -61,10 +61,15 @@ namespace EntJoy.JobSystem
                 if (_nativeDll != IntPtr.Zero) return;
                 string? path = FindNativeDll();
                 NativeDllFileFound = path != null;
-                if (path == null) return;
+                if (path == null)
+                {
+                    RecordNativeFailure("NativeDll.dll not found in the probe paths.");
+                    return;
+                }
 
                 if (!TryLoadNative(path, out IntPtr handle, out string error))
                 {
+                    RecordNativeFailure(error);
                     Console.Error.WriteLine($"[NativeJobScheduler] NativeDll load failed: {error}");
                     return;
                 }
@@ -75,6 +80,7 @@ namespace EntJoy.JobSystem
                     if (abi() != ExpectedJobSystemAbiVersion)
                         throw new BadImageFormatException("NativeDll ABI mismatch.");
                     BindNativeCore(handle);
+                    ClearNativeFailure();
                     s_loadedNativePath = path;
                     Volatile.Write(ref _nativeDll, handle);
                     TryLoadNativeTranspiled(path);
@@ -82,6 +88,7 @@ namespace EntJoy.JobSystem
                 catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException)
                 {
                     NativeLibrary.Free(handle);
+                    RecordNativeFailure($"{ex.GetType().Name}: {ex.Message}");
                     Console.Error.WriteLine($"[NativeJobScheduler] NativeDll rejected: {ex.Message}");
                 }
             }
@@ -322,10 +329,12 @@ namespace EntJoy.JobSystem
                     if (_module.Handle != IntPtr.Zero) return;
                     var module = LoadNativeTranspiledModule(path);
                     Volatile.Write(ref _module, module with { Generation = ++_nextModuleGeneration, FieldWriters = _module.FieldWriters });
+                    ClearTranspiledFailure();
                 }
             }
             catch (Exception ex)
             {
+                RecordTranspiledFailure($"{ex.GetType().Name}: {ex.Message}");
                 Console.Error.WriteLine($"[NativeJobScheduler] Warning: could not load '{path}': {ex.Message}");
             }
         }

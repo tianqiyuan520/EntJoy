@@ -500,5 +500,20 @@ public struct HelperCallProbeJob : IJobParallelFor
             Assert.Contains("// SIMD mask-loop:", result.Cpp);
         }
 
+        [Fact]
+        public void UintLiteralArithmeticAndBitwiseComparisonUseVectorOperators()
+        {
+            var result = Emit(
+                "public NativeArray<uint> Input;\n    public NativeArray<uint> Output;",
+                "uint x = Input[index]; uint a = unchecked(x * 13u + 215u); " +
+                "uint b = unchecked((x ^ 4700u) + (a & 134u)); " +
+                "uint d = ((b & 184u) != 0u) ? unchecked(b + x) : unchecked(b - x); " +
+                "Output[index] = d;");
+
+            Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
+            Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
+            Assert.Contains("n_cmp_ne_epi32", result.Cpp);
+        }
+
     }
 }

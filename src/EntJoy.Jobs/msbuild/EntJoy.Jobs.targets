@@ -47,7 +47,8 @@
                        NativeDllDir="$(EntJoyNativeDllDir)"
                        CMakePlatform="$(_EntJoyCmakePlatform)"
                        PrebuiltNativeDir="$(EntJoyPrebuiltNativeDir)"
-                       PrebuiltNative="$(EntJoyIsPrebuiltNative)" />
+                       PrebuiltNative="$(EntJoyIsPrebuiltNative)"
+                       Parallelism="$(EntJoyNativeParallelism)" />
   </Target>
 
   <Target Name="EntJoyCopyNativeDll" AfterTargets="EntJoyCompileNative"

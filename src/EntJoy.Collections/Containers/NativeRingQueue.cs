@@ -16,6 +16,10 @@ namespace EntJoy.Collections
     /// 管理操作执行期间 SPSC 调用也会被拒绝（角色与管理状态在同一个原子状态字上切换）。
     /// 无安全定义的基准构建不做这些检查。
     /// </para>
+    /// <para>
+    /// <see cref="Capacity"/>、<see cref="Count"/>、<see cref="IsEmpty"/>、<see cref="IsFull"/> 是只读状态查询：
+    /// 生产者/消费者角色进行中也可调用，结果是原子读的近似快照；只有管理操作（Clear/Dispose/快照/复制）进行中才抛异常。
+    /// </para>
     /// </summary>
     public struct NativeRingQueue<T> : IDisposable
         where T : unmanaged
@@ -62,9 +66,10 @@ namespace EntJoy.Collections
             get
             {
                 if (!_header.IsCreated) return 0;
-                AtomicSafetyHandle handle = EnterManagement();
+                AtomicSafetyHandle handle = _header.GetAtomicSafetyHandle();
+                SafetyHandleManager.EnterRingStatusRead(handle);
                 try { return ((Control*)_header.GetUnsafePtr())->Buffer.Length; }
-                finally { ExitManagement(handle); }
+                finally { SafetyHandleManager.ExitRingStatusRead(handle); }
             }
         }
 
@@ -73,9 +78,10 @@ namespace EntJoy.Collections
             get
             {
                 if (!_header.IsCreated) return 0;
-                AtomicSafetyHandle handle = EnterManagement();
+                AtomicSafetyHandle handle = _header.GetAtomicSafetyHandle();
+                SafetyHandleManager.EnterRingStatusRead(handle);
                 try { return CountCore((Control*)_header.GetUnsafePtr()); }
-                finally { ExitManagement(handle); }
+                finally { SafetyHandleManager.ExitRingStatusRead(handle); }
             }
         }
 
@@ -92,13 +98,14 @@ namespace EntJoy.Collections
             get
             {
                 if (!_header.IsCreated) return true;
-                AtomicSafetyHandle handle = EnterManagement();
+                AtomicSafetyHandle handle = _header.GetAtomicSafetyHandle();
+                SafetyHandleManager.EnterRingStatusRead(handle);
                 try
                 {
                     Control* control = (Control*)_header.GetUnsafePtr();
                     return Volatile.Read(ref control->Tail) == Volatile.Read(ref control->Head);
                 }
-                finally { ExitManagement(handle); }
+                finally { SafetyHandleManager.ExitRingStatusRead(handle); }
             }
         }
 
@@ -107,14 +114,15 @@ namespace EntJoy.Collections
             get
             {
                 if (!_header.IsCreated) return false;
-                AtomicSafetyHandle handle = EnterManagement();
+                AtomicSafetyHandle handle = _header.GetAtomicSafetyHandle();
+                SafetyHandleManager.EnterRingStatusRead(handle);
                 try
                 {
                     Control* control = (Control*)_header.GetUnsafePtr();
                     int capacity = control->Buffer.Length;
                     return capacity > 0 && CountCore(control) == capacity;
                 }
-                finally { ExitManagement(handle); }
+                finally { SafetyHandleManager.ExitRingStatusRead(handle); }
             }
         }
 

@@ -549,6 +549,24 @@ template<typename T> inline simd_value<T> operator|(unsigned int a, simd_value<T
 template<typename T> inline simd_value<T> operator^(unsigned int a, simd_value<T> b) {
     return simd_value<T>::broadcast(static_cast<T>(a)) ^ b;
 }
+template<typename T> inline simd_value<T> operator+(simd_value<T> a, unsigned int b) {
+    return a + simd_value<T>::broadcast(static_cast<T>(b));
+}
+template<typename T> inline simd_value<T> operator-(simd_value<T> a, unsigned int b) {
+    return a - simd_value<T>::broadcast(static_cast<T>(b));
+}
+template<typename T> inline simd_value<T> operator*(simd_value<T> a, unsigned int b) {
+    return a * simd_value<T>::broadcast(static_cast<T>(b));
+}
+template<typename T> inline simd_value<T> operator+(unsigned int a, simd_value<T> b) {
+    return simd_value<T>::broadcast(static_cast<T>(a)) + b;
+}
+template<typename T> inline simd_value<T> operator-(unsigned int a, simd_value<T> b) {
+    return simd_value<T>::broadcast(static_cast<T>(a)) - b;
+}
+template<typename T> inline simd_value<T> operator*(unsigned int a, simd_value<T> b) {
+    return simd_value<T>::broadcast(static_cast<T>(a)) * b;
+}
 template<typename T> inline simd_value<T> operator>>(simd_value<T> a, int shift) {
     return simd_value<T>{ EntJoy::Simd::Rules::ShiftFor<T>::rightArithmetic(a.v, shift) };
 }

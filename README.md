@@ -4,7 +4,7 @@
 
 用 C# 编写数据与任务，用 C#、C++ 或 ISPC 执行。EntJoy 是不内置渲染器的游戏框架，可由 Godot、Unity 或自研引擎接入渲染层。
 
-[架构地图](docs/public/Architecture-and-Project-Layout.md) · [使用指南](docs/public/Native-Jobs-Guide.md) · [运行时契约](docs/public/Runtime-Contracts-and-Known-Limitations.md) · [Sample](#sample-导航) · [Tests 与 Tools](#tests-与-tools) · [DeepWiki](https://deepwiki.com/tianqiyuan520/EntJoy)
+[架构地图](docs/public/Architecture-and-Project-Layout.md) · [使用指南](docs/public/Native-Jobs-Guide.md) · [运行时契约](docs/public/Runtime-Contracts-and-Known-Limitations.md) · [生产准入报告](docs/public/Production-Readiness-Report.md) · [Sample](#sample-导航) · [Tests 与 Tools](#tests-与-tools) · [DeepWiki](https://deepwiki.com/tianqiyuan520/EntJoy)
 
 ## 项目设计
 

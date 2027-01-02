@@ -29,6 +29,11 @@ namespace NativeTranspiler.Tasks
         public string PrebuiltNativeDir { get; set; }
         public string CMakePlatform { get; set; }
 
+        /// <summary>
+        /// 可选：cmake --build 的并行任务数（EntJoyNativeParallelism）。空或非法值使用默认值 min(4, 逻辑核数)。
+        /// </summary>
+        public string Parallelism { get; set; }
+
         public ITaskItem[] ExtraDependencies { get; set; }
 
         public override bool Execute()
@@ -39,12 +44,46 @@ namespace NativeTranspiler.Tasks
             var lockIdentity = isWindows ? normalizedDir.ToUpperInvariant() : normalizedDir;
             var mutexName = (isWindows ? @"Local\" : "") +
                 "EntJoy.NativeCompile." + ComputeTextHash(lockIdentity);
+            bool prebuiltNative = string.Equals(PrebuiltNative, "true", StringComparison.OrdinalIgnoreCase);
 
             using (var compileMutex = new System.Threading.Mutex(false, mutexName))
+            using (var sharedMutex = prebuiltNative ? null : CreateSharedNativeDllMutex(isWindows))
             {
                 var lockTaken = false;
+                var sharedLockTaken = false;
                 try
                 {
+                    if (sharedMutex != null)
+                    {
+                        try
+                        {
+                            sharedLockTaken = sharedMutex.WaitOne(0);
+                        }
+                        catch (System.Threading.AbandonedMutexException)
+                        {
+                            sharedLockTaken = true;
+                        }
+
+                        if (!sharedLockTaken)
+                        {
+                            Log.LogMessage(MessageImportance.High, "Waiting for another source-mode NativeDll compilation to finish...");
+                            try
+                            {
+                                sharedLockTaken = sharedMutex.WaitOne(TimeSpan.FromMinutes(30));
+                            }
+                            catch (System.Threading.AbandonedMutexException)
+                            {
+                                sharedLockTaken = true;
+                            }
+                        }
+
+                        if (!sharedLockTaken)
+                        {
+                            Log.LogError("Timed out waiting for another source-mode NativeDll compilation to finish.");
+                            return false;
+                        }
+                    }
+
                     Log.LogMessage(MessageImportance.Low, $"Waiting for native compilation lock: {normalizedDir}");
                     try
                     {
@@ -69,8 +108,37 @@ namespace NativeTranspiler.Tasks
                 {
                     if (lockTaken)
                         compileMutex.ReleaseMutex();
+                    if (sharedLockTaken)
+                        sharedMutex.ReleaseMutex();
                 }
             }
+        }
+
+        private System.Threading.Mutex CreateSharedNativeDllMutex(bool isWindows)
+        {
+            if (string.IsNullOrWhiteSpace(NativeDllDir)) return null;
+            string normalized;
+            try
+            {
+                normalized = NormalizeDirPath(NativeDllDir);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            string identity = isWindows ? normalized.ToUpperInvariant() : normalized;
+            string name = (isWindows ? @"Local\" : "") +
+                "EntJoy.NativeDllCompile." + ComputeTextHash(identity);
+            return new System.Threading.Mutex(false, name);
+        }
+
+        private int ResolveParallelism()
+        {
+            if (int.TryParse(Parallelism, out int configured) && configured > 0)
+                return Math.Min(configured, 64);
+            if (!string.IsNullOrWhiteSpace(Parallelism))
+                Log.LogWarning($"Ignoring invalid EntJoyNativeParallelism '{Parallelism}'. Using the default.");
+            return Math.Min(4, Math.Max(1, Environment.ProcessorCount));
         }
 
         private bool ExecuteLocked()
@@ -233,6 +301,7 @@ namespace NativeTranspiler.Tasks
             // Only build NativeTranspiled (skip NativeDll if unchanged — saves ~15s ClangCL startup)
             var buildArgs = new List<string> { "--build", buildDir, "--config", "Release", "--target", "NativeTranspiled" };
             buildArgs.Add("--parallel");
+            buildArgs.Add(ResolveParallelism().ToString(System.Globalization.CultureInfo.InvariantCulture));
             var buildArguments = buildArgs.ToArray();
             Log.LogMessage(MessageImportance.High, $"Running CMake build: cmake {string.Join(" ", buildArgs)}");
             var buildResult = RunProcess("cmake", buildArguments, NativeCodeGenDir,

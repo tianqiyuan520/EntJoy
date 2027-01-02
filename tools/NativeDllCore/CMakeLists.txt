@@ -3,20 +3,14 @@ project(NativeDllCore LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(NATIVE_DLL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../src/NativeDll")
+include("${NATIVE_DLL_DIR}/JobsCoreSources.cmake")
 
 # 精简 NativeDll：只编译 C# P/Invoke 入口层 + 调度器核心，不含 imgui 调试面板
 # （ENTJOY_IMGUI_ENABLED 不定义 → JobDebuggerGUI 为空实现）。供 C# Native 路径的
 # CI 测试加载，无需 d3d11/OpenMP/AVX512 等 NativeDll.vcxproj 的调试依赖。
 add_library(NativeDll SHARED
-  ${NATIVE_DLL_DIR}/api/Exports.cpp
-  ${NATIVE_DLL_DIR}/jobsystem/JobSystem.cpp
-  ${NATIVE_DLL_DIR}/jobsystem/JobSystem_State.cpp
-  ${NATIVE_DLL_DIR}/jobsystem/JobSystem_Tiles.cpp
-  ${NATIVE_DLL_DIR}/jobsystem/JobSystem_Scheduler.cpp
-  ${NATIVE_DLL_DIR}/jobsystem/JobSystem_Error.cpp
-  ${NATIVE_DLL_DIR}/scheduler/ChaseLevScheduler.cpp
-  ${NATIVE_DLL_DIR}/jobsystem/JobProfiler.cpp
-  ${NATIVE_DLL_DIR}/debug/JobDebuggerGUI.cpp
+  ${ENTJOY_NATIVEDLL_EXPORTS_SOURCE}
+  ${ENTJOY_JOBSYSTEM_CORE_SOURCES}
 )
 target_include_directories(NativeDll PRIVATE
   ${NATIVE_DLL_DIR} ${NATIVE_DLL_DIR}/jobsystem ${NATIVE_DLL_DIR}/scheduler

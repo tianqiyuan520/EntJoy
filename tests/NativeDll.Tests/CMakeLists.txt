@@ -22,40 +22,41 @@ set(NATIVE_DLL_INCLUDE_DIRS
     ../../src/NativeDll/runtime
     ../../src/NativeDll/debug
 )
-# 作业核心的源清单：各测试目标共用，避免同一份列表重复 8 遍。
-set(JOBSYSTEM_CORE
-    ../../src/NativeDll/jobsystem/JobSystem.cpp
-    ../../src/NativeDll/jobsystem/JobSystem_Error.cpp
-    ../../src/NativeDll/jobsystem/JobSystem_State.cpp
-    ../../src/NativeDll/jobsystem/JobSystem_Tiles.cpp
-    ../../src/NativeDll/jobsystem/JobSystem_Scheduler.cpp
-    ../../src/NativeDll/jobsystem/JobProfiler.cpp
-    ../../src/NativeDll/debug/JobDebuggerGUI.cpp
-    ../../src/NativeDll/scheduler/ChaseLevScheduler.cpp
-)
-set(JOBSYSTEM_CORE_WITH_EXPORTS ${JOBSYSTEM_CORE} ../../src/NativeDll/api/Exports.cpp)
+# 作业核心的源清单由 src/NativeDll/JobsCoreSources.cmake 统一维护。
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../src/NativeDll/JobsCoreSources.cmake")
 
 include_directories(${NATIVE_DLL_INCLUDE_DIRS})
 
+add_library(EntJoyJobSystemCore OBJECT ${ENTJOY_JOBSYSTEM_CORE_SOURCES})
+add_library(EntJoyJobSystemExports OBJECT ${ENTJOY_NATIVEDLL_EXPORTS_SOURCE})
+target_compile_definitions(EntJoyJobSystemCore PRIVATE ENTJOY_TESTING NOMINMAX)
+target_compile_definitions(EntJoyJobSystemExports PRIVATE ENTJOY_TESTING JOB_SYSTEM_EXPORT NOMINMAX)
+if(MSVC)
+    foreach(core_target IN ITEMS EntJoyJobSystemCore EntJoyJobSystemExports)
+        target_compile_options(${core_target} PRIVATE /utf-8 /O2 /Ob2 /Oi /Ot /arch:AVX2)
+        target_compile_definitions(${core_target} PRIVATE NDEBUG)
+    endforeach()
+endif()
+
 add_executable(JobSystemTests
     JobSystemTests.cpp
-    ${JOBSYSTEM_CORE}
 )
+target_link_libraries(JobSystemTests PRIVATE EntJoyJobSystemCore)
 
 add_executable(ConfigStartupTests
     ConfigStartupTests.cpp
-    ${JOBSYSTEM_CORE}
 )
+target_link_libraries(ConfigStartupTests PRIVATE EntJoyJobSystemCore)
 
 add_executable(AssistLifetimeTests
     AssistLifetimeTests.cpp
-    ${JOBSYSTEM_CORE}
 )
+target_link_libraries(AssistLifetimeTests PRIVATE EntJoyJobSystemCore)
 
 add_executable(ChaseLevIntegrationTests
     ChaseLevIntegrationTests.cpp
-    ${JOBSYSTEM_CORE}
 )
+target_link_libraries(ChaseLevIntegrationTests PRIVATE EntJoyJobSystemCore)
 
 add_executable(SparseTileDequeTests
     SparseTileDequeTests.cpp
@@ -91,19 +92,19 @@ add_executable(AffinityMaskTests
 # Test3 覆盖"提交 defer 窗口"的**公开**契约（JobSystem_SubmitDeferBump/Flush）⇒ 需链接 Exports.cpp。
 add_executable(ShutdownFinalizeTests
     ShutdownFinalizeTests.cpp
-    ${JOBSYSTEM_CORE_WITH_EXPORTS}
 )
+target_link_libraries(ShutdownFinalizeTests PRIVATE EntJoyJobSystemCore EntJoyJobSystemExports)
 
 # Item 1（打包 plain IJob 批）：链接 Exports.cpp 以便同时覆盖导出层的 run 分组逻辑。
 add_executable(PackedBatchTests
     PackedBatchTests.cpp
-    ${JOBSYSTEM_CORE_WITH_EXPORTS}
 )
+target_link_libraries(PackedBatchTests PRIVATE EntJoyJobSystemCore EntJoyJobSystemExports)
 
 add_executable(CopiedContextTests
     CopiedContextTests.cpp
-    ${JOBSYSTEM_CORE_WITH_EXPORTS}
 )
+target_link_libraries(CopiedContextTests PRIVATE EntJoyJobSystemCore EntJoyJobSystemExports)
 target_include_directories(CopiedContextTests PRIVATE ../../src/NativeDll)
 target_compile_definitions(CopiedContextTests PRIVATE ENTJOY_TESTING JOB_SYSTEM_EXPORT NOMINMAX)
 if(MSVC)
@@ -112,8 +113,8 @@ endif()
 
 add_executable(NativeHandleLifecycleFuzzTests
     NativeHandleLifecycleFuzzTests.cpp
-    ${JOBSYSTEM_CORE_WITH_EXPORTS}
 )
+target_link_libraries(NativeHandleLifecycleFuzzTests PRIVATE EntJoyJobSystemCore EntJoyJobSystemExports)
 target_include_directories(NativeHandleLifecycleFuzzTests PRIVATE ../../src/NativeDll)
 target_compile_definitions(NativeHandleLifecycleFuzzTests PRIVATE JOB_SYSTEM_EXPORT NOMINMAX)
 if(MSVC)
@@ -124,8 +125,8 @@ endif()
 # （RunWithTimeout → DumpState → abort）。见该文件头部的形态说明。
 add_executable(WakeLivenessTests
     WakeLivenessTests.cpp
-    ${JOBSYSTEM_CORE}
 )
+target_link_libraries(WakeLivenessTests PRIVATE EntJoyJobSystemCore)
 
 target_include_directories(JobSystemTests PRIVATE
     ../../src/NativeDll
@@ -253,6 +254,13 @@ if(WIN32)
             target_compile_options(SimdValueShift${level}Tests PRIVATE -msse4.1)
         endif()
     endforeach()
+endif()
+
+add_executable(RoundDigitsBoundaryTests RoundDigitsBoundaryTests.cpp)
+target_include_directories(RoundDigitsBoundaryTests PRIVATE ../../src/NativeDll)
+if(MSVC)
+    target_compile_options(RoundDigitsBoundaryTests PRIVATE /utf-8 /O2)
+    target_compile_definitions(RoundDigitsBoundaryTests PRIVATE NOMINMAX)
 endif()
 
 enable_testing()
