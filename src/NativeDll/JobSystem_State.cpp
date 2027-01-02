@@ -792,7 +792,7 @@ namespace JobSystem
     void CompleteState(HandleState* state)
     {
         if (!state) return;
-        if (state->completed.exchange(true, std::memory_order_acq_rel)) return;
+        if (state->completed.exchange(true, std::memory_order_seq_cst)) return;
 
         // 无锁快路径：原子摘取 continuation 槽（≤1 节点）。completed 先置位再摘取，
         // 保证 AddContinuationOrRunNow 的 G2 重检能看到本摘取已发生或未发生。
@@ -803,8 +803,8 @@ namespace JobSystem
 
         // 多 continuation（同 handle 扇出）溢出到 mtx + vector。hasExtra 原子跳过空
         // 路径，使单 continuation 的常见完成路径零 mutex。
-        if (state->hasExtraContinuations.load(std::memory_order_acquire) &&
-            state->hasExtraContinuations.exchange(false, std::memory_order_acq_rel))
+        if (state->hasExtraContinuations.load(std::memory_order_seq_cst) &&
+            state->hasExtraContinuations.exchange(false, std::memory_order_seq_cst))
         {
             std::vector<std::function<void()>> extra;
             {
@@ -853,8 +853,8 @@ namespace JobSystem
         if (toRun) { toRun(); return; }
         // 已入列。若 CompleteState 的 hasExtra 摘取早于本发布而漏检（completed 已置位），
         // 取回自己的条目执行；向量已空说明被 Completer 取走，不会重复。
-        state->hasExtraContinuations.store(true, std::memory_order_release);
-        if (state->completed.load(std::memory_order_acquire))
+        state->hasExtraContinuations.store(true, std::memory_order_seq_cst);
+        if (state->completed.load(std::memory_order_seq_cst))
         {
             std::function<void()> mine;
             {
