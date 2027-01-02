@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using EntJoy.ECS;
 using EntJoy.JobSystem;
 using Xunit;
@@ -32,6 +33,8 @@ namespace EntJoy.ECS.Tests
             TestBackend.EnsureInitialized();
             if (!TestBackend.IsNative) return;
 
+            // 完成态回收允许短暂滞后，先排空再取基线，避免计入前序用例的收尾。
+            Assert.True(NativeJobCore.DrainAllCore());
             Assert.True(NativeJobCore.TryGetLiveHandleStateCount(out long baseline),
                 "native backend did not expose the live handle count");
 
@@ -46,6 +49,11 @@ namespace EntJoy.ECS.Tests
             var again = new NoOpJob();
             JobScheduler.Schedule(ref again).Complete();
 
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                NativeJobCore.TryGetLiveHandleStateCount(out long current);
+                return current <= baseline;
+            }, TimeSpan.FromSeconds(5)), "live handle states did not return to baseline");
             Assert.True(NativeJobCore.TryGetLiveHandleStateCount(out long after), "live count unavailable after misuse");
             Assert.Equal(baseline, after);
         }

@@ -847,7 +847,10 @@ jobs:
       STRESS_LONG: '1'
       STRESS_ROUNDS: '5'
     steps:
+      # Multi-seed fuzz 在 Source 模式编译 NativeDll，WIN32 需 imgui 调试面板子模块。
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
