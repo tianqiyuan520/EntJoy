@@ -25,7 +25,7 @@ FUZZ PASS: jobs=64 cases=92160
 
 扩展 uint 模板时发现并修复了两个 AutoSIMD 缺口：`simd_value<int>` 与 `unsigned int` 标量的 `+ - *` 缺少重载（SimdValue.h），以及 uint 局部量与 `u` 后缀字面量的比较未走无符号比较 helper（SimdControlFlowGenerator.Operators.cs）。对应生成期回归用例为 `UintLiteralArithmeticAndBitwiseComparisonUseVectorOperators`，原生编译与逐元素对照由本夹具覆盖。
 
-生成器使用固定种子；修改模板后运行 `generate.py` 重新生成 `FuzzJobs.g.cs`，并重新跑上述构建/执行。CI 的 `workflow-validation` 校验生成物一致，`native-transpiler-regression`（Release 腿）执行本夹具。
+生成器使用固定种子；修改模板后运行 `generate.py` 重新生成 `FuzzJobs.cs`，并重新跑上述构建/执行。CI 的 `workflow-validation` 校验生成物一致，`native-transpiler-regression`（Release 腿）执行本夹具。
 
 ## 多种子复跑
 
@@ -33,4 +33,4 @@ FUZZ PASS: jobs=64 cases=92160
 ./tests/NativeTranspilerFuzz/run-multi-seed.ps1 -Salts '1,2' -Configuration Release
 ```
 
-脚本对每个 salt 重新生成 `FuzzJobs.g.cs`、构建并运行差分；结束时恢复默认 `salt=0` 并执行 `--check`。本地 2027-01-02 实测 salts 1、2 均为 `FUZZ PASS: jobs=64 cases=92160`。
+脚本对每个 salt 重新生成 `FuzzJobs.cs`、构建并运行差分；结束时恢复默认 `salt=0` 并执行 `--check`。本地 2027-01-02 实测 salts 1、2 均为 `FUZZ PASS: jobs=64 cases=92160`。

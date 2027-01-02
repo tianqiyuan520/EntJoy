@@ -9,7 +9,7 @@ public static class SteadyScenario
 {
     private static readonly MethodInfo VerifySlab = typeof(Archetype).GetMethod("VerifySlabInvariants", BindingFlags.Instance | BindingFlags.NonPublic)!;
     internal static bool InvalidSlabs(EntityManager manager) => manager.GetAllArchetypes().Any(arch => (int)VerifySlab.Invoke(arch, null)! != 0);
-    internal static long NativeBytes(string name) => (long)typeof(ChunkMemoryPool).GetProperty(name, BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+    internal static long NativeBytes(string name) => (long)typeof(ChunkMemoryPool).GetProperty(name, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!.GetValue(null)!;
     public static void Run(int steps, Action<object> emit)
     {
         ChunkMemoryPool.Trim();

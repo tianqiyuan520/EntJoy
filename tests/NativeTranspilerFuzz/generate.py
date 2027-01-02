@@ -10,7 +10,7 @@ import random
 import sys
 
 ROOT = Path(__file__).resolve().parent
-OUTPUT = ROOT / "FuzzJobs.g.cs"
+OUTPUT = ROOT / "FuzzJobs.cs"
 INT_JOBS = 24
 INT2_JOBS = 8
 UINT_JOBS = 16
@@ -340,9 +340,9 @@ def main():
     text = generate()
     if "--check" in arguments:
         if not OUTPUT.exists() or OUTPUT.read_text(encoding="utf-8") != text:
-            print("FAIL: FuzzJobs.g.cs is out of date; run generate.py")
+            print("FAIL: FuzzJobs.cs is out of date; run generate.py")
             return 1
-        print(f"PASS: FuzzJobs.g.cs matches generator salt={SALT} ({INT_JOBS} int, {INT2_JOBS} int2, {UINT_JOBS} uint, {FLOAT_JOBS} float, {DOUBLE_JOBS} double jobs)")
+        print(f"PASS: FuzzJobs.cs matches generator salt={SALT} ({INT_JOBS} int, {INT2_JOBS} int2, {UINT_JOBS} uint, {FLOAT_JOBS} float, {DOUBLE_JOBS} double jobs)")
         return 0
     OUTPUT.write_text(text, encoding="utf-8", newline="\n")
     print(f"wrote salt={SALT} ({INT_JOBS} int, {INT2_JOBS} int2, {UINT_JOBS} uint, {FLOAT_JOBS} float, {DOUBLE_JOBS} double jobs) to {OUTPUT}")
