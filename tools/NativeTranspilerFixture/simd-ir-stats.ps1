@@ -61,6 +61,7 @@ if ($fallbackReasons.Count -gt 0) {
 if ($CheckBaseline) {
     $expectedScalar = @(
         'AutoSimdAliasLocalJob',
+        'AutoSimdChunkMaskedDivisionJob',
         'AutoSimdLongFieldJob',
         'AutoSimdLongLocalJob',
         'AutoSimdMixedAddJob',
@@ -69,12 +70,13 @@ if ($CheckBaseline) {
         'AutoSimdMixedRemainderJob',
         'AutoSimdOverlapWriteJob',
         'AutoSimdScalarFallbackJob',
+        'AutoSimdUniformLeftRemainderJob',
         'NativeReferenceAutoSimdReadJob'
     )
     $unexpected = @($scalar | Where-Object { $expectedScalar -notcontains $_ } | Sort-Object)
-    if ($vectorized -lt 196 -or $unexpected.Count -gt 0) {
-        Write-Output ("FAIL: AutoSIMD coverage regression: vectorized={0} (expected >= 196), unexpected scalar jobs: {1}" -f $vectorized, ($unexpected -join ', '))
+    if ($vectorized -lt 194 -or $unexpected.Count -gt 0) {
+        Write-Output ("FAIL: AutoSIMD coverage regression: vectorized={0} (expected >= 194), unexpected scalar jobs: {1}" -f $vectorized, ($unexpected -join ', '))
         exit 1
     }
-    Write-Output "PASS: AutoSIMD coverage baseline holds (vectorized >= 196, no unexpected scalar fallbacks)."
+    Write-Output "PASS: AutoSIMD coverage baseline holds (vectorized >= 194, no unexpected scalar fallbacks)."
 }

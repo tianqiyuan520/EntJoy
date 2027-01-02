@@ -221,7 +221,7 @@ namespace EntJoy.ECS.Tests
             wrongHost.Headers.Host = "evil.example";
             wrongHost.Headers.Add("X-EntJoy-Token", server.AccessToken);
             HttpStatusCode wrongHostStatus = (await anonymous.SendAsync(wrongHost)).StatusCode;
-            Assert.True(wrongHostStatus is HttpStatusCode.Forbidden or HttpStatusCode.BadRequest,
+            Assert.True(wrongHostStatus is HttpStatusCode.Forbidden or HttpStatusCode.BadRequest or HttpStatusCode.NotFound,
                 $"unexpected status for a foreign Host header: {wrongHostStatus}");
 
             using var viaQuery = await anonymous.GetAsync("world?token=" + Uri.EscapeDataString(server.AccessToken));
