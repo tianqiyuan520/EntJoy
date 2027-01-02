@@ -650,8 +650,9 @@ namespace NativeTranspiler.Analyzer
                 AppendScalarFallback("chunk body contains a non-vectorizable call");
                 return;
             }
+            AppendAt(vector, 1, "const bool __autosimd_full_width = g_simdWidthInt == NSIMD_WIDTH;");
             if (entityStart == 0 && exclusiveEndOffset == 0)
-                AppendAt(vector, 1, "int autosimdVectorEnd = (__entity_count / NSIMD_WIDTH) * NSIMD_WIDTH;");
+                AppendAt(vector, 1, "int autosimdVectorEnd = __autosimd_full_width ? (__entity_count / NSIMD_WIDTH) * NSIMD_WIDTH : 0;");
             else
             {
                 string tripCount = "__entity_count";
@@ -660,7 +661,7 @@ namespace NativeTranspiler.Analyzer
                 else if (entityStart < 0) tripCount += $" + {-entityStart}";
                 AppendAt(vector, 1, $"int autosimdTripCount = {tripCount};");
                 AppendAt(vector, 1, "if (autosimdTripCount < 0) autosimdTripCount = 0;");
-                AppendAt(vector, 1, "int autosimdVectorEnd = (autosimdTripCount / NSIMD_WIDTH) * NSIMD_WIDTH;");
+                AppendAt(vector, 1, "int autosimdVectorEnd = __autosimd_full_width ? (autosimdTripCount / NSIMD_WIDTH) * NSIMD_WIDTH : 0;");
             }
             if (chunkPrefixTermination)
                 AppendAt(vector, 1, "bool __autosimd_chunk_returned = false;");

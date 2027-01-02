@@ -21,12 +21,11 @@ public struct ScatterProbeJob : IJobParallelFor
     public NativeArray<int> Starts, Ends, Values, Output;
     public void Execute(int index)
     {
-        int start = Starts[index];
         int end = Ends[index];
-        for (int i = start; i < end; i++)
+        for (int i = index; i < end; i++)
         {
             int value = Values[i];
-            if (value > 0) Output[index * 8 + i] = value * 2;
+        if (value > 0) Output[index + i * 8] = value * 2;
         }
     }
 }
@@ -45,7 +44,7 @@ public struct ScatterProbeJob : IJobParallelFor
             Assert.Contains("if (!(", printed);
             Assert.Contains(".test(__l)) continue;", printed);
             Assert.Contains("simd_value<int> __autosimd_store_value_0 = (value * 2);", printed);
-            Assert.Contains("__ej_view_Output.Data[((index * 8) + simd_i).lane(__l)] = __autosimd_store_value_0.lane(__l);", printed);
+        Assert.Contains("__ej_view_Output.Data[(index + (simd_i * 8)).lane(__l)] = __autosimd_store_value_0.lane(__l);", printed);
         }
     }
 }

@@ -1,59 +1,139 @@
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace NativeTranspiler.Analyzer.Common
 {
-    /// <summary>Rejects batch vectorization when one collection is read at an index different from its writes.</summary>
+    /// <summary>
+    /// Rejects batch vectorization when a collection's read/write or write/write indices cannot be
+    /// proven lane-disjoint. Storage identity resolves pointer and local aliases to their backing field.
+    /// </summary>
     internal static class SimdBatchDependencies
     {
         private readonly struct Access
         {
-            public Access(ExpressionSyntax index, bool isRead)
+            public Access(ExpressionSyntax index, bool isRead, bool isWritten, bool loopControlDependent)
             {
                 Index = index;
                 IsRead = isRead;
+                IsWritten = isWritten;
+                LoopControlDependent = loopControlDependent;
             }
 
             public ExpressionSyntax Index { get; }
             public bool IsRead { get; }
+            public bool IsWritten { get; }
+            public bool LoopControlDependent { get; }
         }
 
         public static bool TryValidate(BlockSyntax body, SemanticModel model, INamedTypeSymbol jobStruct,
             IParameterSymbol indexParameter, out string? reason)
         {
+            var aliases = SimdStorageFacts.BuildIndexAliases(body, model);
             var accesses = new Dictionary<ISymbol, List<Access>>(SymbolEqualityComparer.Default);
             foreach (var element in body.DescendantNodes().OfType<ElementAccessExpressionSyntax>())
             {
-                if (element.ArgumentList.Arguments.Count != 1) continue;
-                var symbol = ResolveField(element.Expression, model, jobStruct);
-                if (symbol == null) continue;
-                if (!accesses.TryGetValue(symbol, out var list))
+                if (element.ArgumentList.Arguments.Count != 1)
+                {
+                    reason = $"unsupported element access on '{element.Expression}' requires scalar execution";
+                    return false;
+                }
+                if (!SimdStorageFacts.TryResolveElementStorage(element, model, jobStruct, body,
+                        out var storage, out _))
+                {
+                    reason = $"element access on '{element.Expression}' has no resolvable storage identity; requires scalar execution";
+                    return false;
+                }
+                if (!accesses.TryGetValue(storage, out var list))
                 {
                     list = new List<Access>();
-                    accesses[symbol] = list;
+                    accesses[storage] = list;
                 }
                 var index = SimdIndexExpression.Unwrap(element.ArgumentList.Arguments[0].Expression);
                 bool written = ElementIsWritten(element);
                 bool read = !written || !IsSimpleAssignment(element);
-                if (read) list.Add(new Access(index, true));
-                if (written) list.Add(new Access(index, false));
+                bool loopControlDependent = IndexDependsOnLoopControl(element, index, model, aliases);
+                list.Add(new Access(index, read, written, loopControlDependent));
             }
 
             foreach (var pair in accesses)
             {
-                Access? firstWrite = null;
-                foreach (var access in pair.Value)
-                    if (!access.IsRead) { firstWrite = access; break; }
-                if (firstWrite == null) continue;
-                foreach (var access in pair.Value)
+                var list = pair.Value;
+                var writes = list.Where(access => access.IsWritten).ToList();
+                if (writes.Count == 0) continue;
+                bool hasRead = list.Any(access => access.IsRead);
+                if (hasRead)
                 {
-                    if (!access.IsRead) continue;
-                    if (!IsSafeReadWrite(access.Index, firstWrite.Value.Index, indexParameter, model))
+                    foreach (var write in writes)
                     {
-                        reason = $"cross-index read/write dependency on {pair.Key.Name} requires scalar execution";
+                        if (!TryProveInjective(write.Index, indexParameter, model, aliases, out _))
+                        {
+                            reason = $"non-injective write index on {pair.Key.Name} requires scalar execution";
+                            return false;
+                        }
+                    }
+                    foreach (var write in writes)
+                    {
+                        foreach (var read in list)
+                        {
+                            if (!read.IsRead) continue;
+                            if (!IsSafeReadWrite(read.Index, write.Index, indexParameter, model, aliases))
+                            {
+                                reason = $"cross-index read/write dependency on {pair.Key.Name} requires scalar execution";
+                                return false;
+                            }
+                        }
+                    }
+                }
+
+                foreach (var write in writes)
+                {
+                    if (write.LoopControlDependent
+                        && !TryProveInjective(write.Index, indexParameter, model, aliases, out _))
+                    {
+                        reason = $"write index in a loop on {pair.Key.Name} requires a lane-injective index; requires scalar execution";
                         return false;
+                    }
+                    if (SimdStorageFacts.TryGetAffineIndex(write.Index, model, indexParameter, aliases, out var affine))
+                    {
+                        if (!affine.IsInjective)
+                        {
+                            reason = $"non-injective write index on {pair.Key.Name} requires scalar execution";
+                            return false;
+                        }
+                    }
+                    else if (HasUnprovenLaneTransform(write.Index, model, indexParameter, aliases, new HashSet<ISymbol>(SymbolEqualityComparer.Default)))
+                    {
+                        reason = $"write index on {pair.Key.Name} cannot be proven injective; requires scalar execution";
+                        return false;
+                    }
+                }
+
+                for (int i = 0; i < writes.Count; i++)
+                {
+                    for (int j = i + 1; j < writes.Count; j++)
+                    {
+                        var left = writes[i];
+                        var right = writes[j];
+                        bool leftProven = TryProveInjective(left.Index, indexParameter, model, aliases, out var leftAffine);
+                        bool rightProven = TryProveInjective(right.Index, indexParameter, model, aliases, out var rightAffine);
+                        if (SameExpression(left.Index, right.Index))
+                        {
+                            if (!leftProven || !rightProven)
+                            {
+                                reason = $"non-injective write index on {pair.Key.Name} requires scalar execution";
+                                return false;
+                            }
+                            continue;
+                        }
+                        if (!leftProven || !rightProven
+                            || !SimdIndexAffineRules.AreDisjointWrites(leftAffine, rightAffine))
+                        {
+                            reason = $"overlapping writes on {pair.Key.Name} require scalar execution";
+                            return false;
+                        }
                     }
                 }
             }
@@ -62,94 +142,241 @@ namespace NativeTranspiler.Analyzer.Common
             return true;
         }
 
-        private static bool IsSafeReadWrite(ExpressionSyntax read, ExpressionSyntax write, IParameterSymbol indexParameter,
-            SemanticModel model)
+        private static bool TryProveInjective(ExpressionSyntax index, IParameterSymbol indexParameter,
+            SemanticModel model, IReadOnlyDictionary<ISymbol, ExpressionSyntax> aliases, out SimdIndexAffine affine)
+            => SimdStorageFacts.TryGetAffineIndex(index, model, indexParameter, aliases, out affine)
+                && affine.IsInjective;
+
+        private static bool IsSafeReadWrite(ExpressionSyntax read, ExpressionSyntax write,
+            IParameterSymbol indexParameter, SemanticModel model, IReadOnlyDictionary<ISymbol, ExpressionSyntax> aliases)
         {
-            if (TryAffine(read, indexParameter, model, out var readSlope, out var readOffset)
-                && TryAffine(write, indexParameter, model, out var writeSlope, out var writeOffset))
+            if (SameExpression(read, write))
             {
-                if (readSlope == 0 || readSlope != writeSlope) return false;
-                if (readOffset == writeOffset) return true;
-                long stride = readSlope < 0 ? -readSlope : readSlope;
-                long left = ((readOffset % stride) + stride) % stride;
-                long right = ((writeOffset % stride) + stride) % stride;
-                return left != right;
+                return TryProveInjective(write, indexParameter, model, aliases, out _);
             }
-            return read.WithoutTrivia().ToString() == write.WithoutTrivia().ToString();
+            if (!SimdStorageFacts.TryGetAffineIndex(read, model, indexParameter, aliases, out var readAffine)
+                || !SimdStorageFacts.TryGetAffineIndex(write, model, indexParameter, aliases, out var writeAffine))
+                return false;
+            return SimdIndexAffineRules.IsSafeReadWrite(readAffine, writeAffine);
         }
 
-        private static bool TryAffine(ExpressionSyntax expression, IParameterSymbol indexParameter, SemanticModel model,
-            out long slope, out long offset)
+        private static bool SameExpression(ExpressionSyntax left, ExpressionSyntax right)
+            => left.WithoutTrivia().ToString() == right.WithoutTrivia().ToString();
+
+        private static bool IndexDependsOnLoopControl(ElementAccessExpressionSyntax element, ExpressionSyntax index,
+            SemanticModel model, IReadOnlyDictionary<ISymbol, ExpressionSyntax> aliases)
         {
-            slope = 0;
-            offset = 0;
-            expression = SimdIndexExpression.Unwrap(expression);
-            if (expression is ParenthesizedExpressionSyntax parenthesized)
-                return TryAffine(parenthesized.Expression, indexParameter, model, out slope, out offset);
-            if (expression is CastExpressionSyntax cast)
-                return TryAffine(cast.Expression, indexParameter, model, out slope, out offset);
-            var constant = model.GetConstantValue(expression);
-            if (constant.HasValue && constant.Value is int value)
+            var loopControls = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+            foreach (var ancestor in element.Ancestors())
             {
-                slope = 0;
-                offset = value;
-                return true;
-            }
-            if (expression is IdentifierNameSyntax
-                && SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(expression).Symbol, indexParameter))
-            {
-                slope = 1;
-                offset = 0;
-                return true;
-            }
-            if (expression is PrefixUnaryExpressionSyntax prefix && prefix.Kind() == Microsoft.CodeAnalysis.CSharp.SyntaxKind.UnaryMinusExpression
-                && TryAffine(prefix.Operand, indexParameter, model, out slope, out offset))
-            {
-                slope = -slope;
-                offset = -offset;
-                return true;
-            }
-            if (expression is not BinaryExpressionSyntax binary) return false;
-            if (!TryAffine(binary.Right, indexParameter, model, out var rightSlope, out var rightOffset)) return false;
-            if (binary.Kind() == Microsoft.CodeAnalysis.CSharp.SyntaxKind.MultiplyExpression)
-            {
-                if (!TryAffine(binary.Left, indexParameter, model, out var leftSlope, out var leftOffset)) return false;
-                if (leftSlope == 0)
+                switch (ancestor)
                 {
-                    slope = rightSlope * leftOffset;
-                    offset = rightOffset * leftOffset;
-                    return true;
+                    case ForStatementSyntax forLoop:
+                        if (forLoop.Declaration != null)
+                            foreach (var variable in forLoop.Declaration.Variables)
+                                if (model.GetDeclaredSymbol(variable) is { } symbol) loopControls.Add(symbol);
+                        break;
+                    case WhileStatementSyntax whileLoop:
+                        AddReferencedLocals(whileLoop.Condition, model, loopControls);
+                        break;
+                    case DoStatementSyntax doLoop:
+                        AddReferencedLocals(doLoop.Condition, model, loopControls);
+                        break;
+                    case ForEachStatementSyntax forEachLoop:
+                        if (model.GetDeclaredSymbol(forEachLoop) is { } forEachSymbol) loopControls.Add(forEachSymbol);
+                        break;
                 }
-                if (rightSlope == 0)
+            }
+            if (loopControls.Count == 0) return false;
+            return ReferencesAny(index, model, aliases, loopControls, new HashSet<ISymbol>(SymbolEqualityComparer.Default));
+        }
+
+        private static void AddReferencedLocals(ExpressionSyntax expression, SemanticModel model, HashSet<ISymbol> symbols)
+        {
+            foreach (var identifier in expression.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+                if (model.GetSymbolInfo(identifier).Symbol is ILocalSymbol local)
+                    symbols.Add(local);
+        }
+
+        private static bool ReferencesAny(ExpressionSyntax expression, SemanticModel model,
+            IReadOnlyDictionary<ISymbol, ExpressionSyntax> aliases, HashSet<ISymbol> targets, HashSet<ISymbol> visiting)
+        {
+            expression = SimdIndexExpression.Unwrap(expression);
+            if (expression is CastExpressionSyntax cast)
+                return ReferencesAny(cast.Expression, model, aliases, targets, visiting);
+            if (expression is IdentifierNameSyntax identifier)
+            {
+                var symbol = model.GetSymbolInfo(identifier).Symbol;
+                if (symbol != null && targets.Contains(symbol)) return true;
+                if (symbol is ILocalSymbol local && aliases.TryGetValue(local, out var initializer)
+                    && visiting.Add(local))
                 {
-                    slope = leftSlope * rightOffset;
-                    offset = leftOffset * rightOffset;
-                    return true;
+                    bool found = ReferencesAny(initializer, model, aliases, targets, visiting);
+                    visiting.Remove(local);
+                    return found;
                 }
                 return false;
             }
-            if (binary.Kind() is not (Microsoft.CodeAnalysis.CSharp.SyntaxKind.AddExpression
-                or Microsoft.CodeAnalysis.CSharp.SyntaxKind.SubtractExpression)) return false;
-            if (!TryAffine(binary.Left, indexParameter, model, out var leftAddSlope, out var leftAddOffset)) return false;
-            bool subtract = binary.Kind() == Microsoft.CodeAnalysis.CSharp.SyntaxKind.SubtractExpression;
-            slope = leftAddSlope + (subtract ? -rightSlope : rightSlope);
-            offset = leftAddOffset + (subtract ? -rightOffset : rightOffset);
-            return true;
+            if (expression is PrefixUnaryExpressionSyntax prefix)
+                return ReferencesAny(prefix.Operand, model, aliases, targets, visiting);
+            if (expression is BinaryExpressionSyntax binary)
+                return ReferencesAny(binary.Left, model, aliases, targets, visiting)
+                    || ReferencesAny(binary.Right, model, aliases, targets, visiting);
+            if (expression is ConditionalExpressionSyntax conditional)
+                return ReferencesAny(conditional.Condition, model, aliases, targets, visiting)
+                    || ReferencesAny(conditional.WhenTrue, model, aliases, targets, visiting)
+                    || ReferencesAny(conditional.WhenFalse, model, aliases, targets, visiting);
+            if (expression is PostfixUnaryExpressionSyntax postfix)
+                return ReferencesAny(postfix.Operand, model, aliases, targets, visiting);
+            if (expression is InvocationExpressionSyntax invocation)
+                return ReferencesAny(invocation.Expression, model, aliases, targets, visiting)
+                    || invocation.ArgumentList.Arguments.Any(argument =>
+                        ReferencesAny(argument.Expression, model, aliases, targets, visiting));
+            if (expression is MemberAccessExpressionSyntax member)
+                return ReferencesAny(member.Expression, model, aliases, targets, visiting);
+            if (expression is ElementAccessExpressionSyntax element)
+                return ReferencesAny(element.Expression, model, aliases, targets, visiting)
+                    || element.ArgumentList.Arguments.Any(argument =>
+                        ReferencesAny(argument.Expression, model, aliases, targets, visiting));
+            return false;
         }
 
-        private static ISymbol? ResolveField(ExpressionSyntax expression, SemanticModel model,
-            INamedTypeSymbol jobStruct)
+        private static bool HasUnprovenLaneTransform(ExpressionSyntax expression, SemanticModel model,
+            IParameterSymbol indexParameter, IReadOnlyDictionary<ISymbol, ExpressionSyntax> aliases, HashSet<ISymbol> visiting)
         {
-            while (expression is ParenthesizedExpressionSyntax parenthesized) expression = parenthesized.Expression;
-            if (expression is not IdentifierNameSyntax && expression is not MemberAccessExpressionSyntax) return null;
-            if (model.GetSymbolInfo(expression).Symbol is not IFieldSymbol field) return null;
-            return SymbolEqualityComparer.Default.Equals(field.ContainingType, jobStruct) ? field : null;
+            expression = SimdIndexExpression.Unwrap(expression);
+            if (expression is CastExpressionSyntax cast)
+                return HasUnprovenLaneTransform(cast.Expression, model, indexParameter, aliases, visiting);
+            if (expression is IdentifierNameSyntax identifier)
+            {
+                if (model.GetSymbolInfo(identifier).Symbol is ILocalSymbol local
+                    && aliases.TryGetValue(local, out var initializer) && visiting.Add(local))
+                {
+                    bool found = HasUnprovenLaneTransform(initializer, model, indexParameter, aliases, visiting);
+                    visiting.Remove(local);
+                    return found;
+                }
+                return false;
+            }
+            if (expression is BinaryExpressionSyntax binary)
+            {
+                bool leftLane = ReferencesLane(binary.Left, model, indexParameter, aliases, new HashSet<ISymbol>(SymbolEqualityComparer.Default));
+                bool rightLane = ReferencesLane(binary.Right, model, indexParameter, aliases, new HashSet<ISymbol>(SymbolEqualityComparer.Default));
+                if (binary.IsKind(SyntaxKind.MultiplyExpression))
+                {
+                    if ((leftLane && !model.GetConstantValue(binary.Right).HasValue)
+                        || (rightLane && !model.GetConstantValue(binary.Left).HasValue))
+                        return true;
+                }
+                else if (binary.Kind() is SyntaxKind.DivideExpression or SyntaxKind.ModuloExpression
+                    or SyntaxKind.LeftShiftExpression or SyntaxKind.RightShiftExpression
+                    or SyntaxKind.BitwiseAndExpression or SyntaxKind.BitwiseOrExpression or SyntaxKind.ExclusiveOrExpression)
+                {
+                    if (leftLane || rightLane) return true;
+                }
+                return HasUnprovenLaneTransform(binary.Left, model, indexParameter, aliases, visiting)
+                    || HasUnprovenLaneTransform(binary.Right, model, indexParameter, aliases, visiting);
+            }
+            if (expression is ConditionalExpressionSyntax conditional)
+            {
+                return ReferencesLane(conditional.Condition, model, indexParameter, aliases, new HashSet<ISymbol>(SymbolEqualityComparer.Default))
+                    || ReferencesLane(conditional.WhenTrue, model, indexParameter, aliases, new HashSet<ISymbol>(SymbolEqualityComparer.Default))
+                    || ReferencesLane(conditional.WhenFalse, model, indexParameter, aliases, new HashSet<ISymbol>(SymbolEqualityComparer.Default));
+            }
+            if (expression is PrefixUnaryExpressionSyntax prefix)
+            {
+                if (prefix.Kind() is SyntaxKind.UnaryMinusExpression or SyntaxKind.UnaryPlusExpression)
+                    return HasUnprovenLaneTransform(prefix.Operand, model, indexParameter, aliases, visiting);
+                return ReferencesLane(prefix.Operand, model, indexParameter, aliases, new HashSet<ISymbol>(SymbolEqualityComparer.Default));
+            }
+            if (expression is InvocationExpressionSyntax invocation)
+            {
+                if (ReferencesLane(invocation.Expression, model, indexParameter, aliases,
+                        new HashSet<ISymbol>(SymbolEqualityComparer.Default))) return true;
+                foreach (var argument in invocation.ArgumentList.Arguments)
+                    if (ReferencesLane(argument.Expression, model, indexParameter, aliases, new HashSet<ISymbol>(SymbolEqualityComparer.Default)))
+                        return true;
+                return false;
+            }
+            if (expression is MemberAccessExpressionSyntax member)
+                return ReferencesLane(member.Expression, model, indexParameter, aliases,
+                    new HashSet<ISymbol>(SymbolEqualityComparer.Default));
+            if (expression is ElementAccessExpressionSyntax element)
+                return ReferencesLane(element, model, indexParameter, aliases,
+                    new HashSet<ISymbol>(SymbolEqualityComparer.Default));
+            if (expression is PostfixUnaryExpressionSyntax postfix)
+                return ReferencesLane(postfix.Operand, model, indexParameter, aliases,
+                    new HashSet<ISymbol>(SymbolEqualityComparer.Default));
+            return false;
         }
 
-        private static bool ElementIsWritten(ElementAccessExpressionSyntax element)
+        private static bool ReferencesLane(ExpressionSyntax expression, SemanticModel model,
+            IParameterSymbol indexParameter, IReadOnlyDictionary<ISymbol, ExpressionSyntax> aliases, HashSet<ISymbol> visiting)
+        {
+            expression = SimdIndexExpression.Unwrap(expression);
+            if (expression is CastExpressionSyntax cast)
+                return ReferencesLane(cast.Expression, model, indexParameter, aliases, visiting);
+            if (expression is IdentifierNameSyntax identifier)
+            {
+                var symbol = model.GetSymbolInfo(identifier).Symbol;
+                if (SymbolEqualityComparer.Default.Equals(symbol, indexParameter)) return true;
+                if (symbol is ILocalSymbol local && aliases.TryGetValue(local, out var initializer)
+                    && visiting.Add(local))
+                {
+                    bool found = ReferencesLane(initializer, model, indexParameter, aliases, visiting);
+                    visiting.Remove(local);
+                    return found;
+                }
+                return false;
+            }
+            if (expression is PrefixUnaryExpressionSyntax prefix)
+                return ReferencesLane(prefix.Operand, model, indexParameter, aliases, visiting);
+            if (expression is BinaryExpressionSyntax binary)
+                return ReferencesLane(binary.Left, model, indexParameter, aliases, visiting)
+                    || ReferencesLane(binary.Right, model, indexParameter, aliases, visiting);
+            if (expression is ConditionalExpressionSyntax conditional)
+                return ReferencesLane(conditional.Condition, model, indexParameter, aliases, visiting)
+                    || ReferencesLane(conditional.WhenTrue, model, indexParameter, aliases, visiting)
+                    || ReferencesLane(conditional.WhenFalse, model, indexParameter, aliases, visiting);
+            if (expression is InvocationExpressionSyntax invocation)
+            {
+                if (ReferencesLane(invocation.Expression, model, indexParameter, aliases, visiting)) return true;
+                foreach (var argument in invocation.ArgumentList.Arguments)
+                    if (ReferencesLane(argument.Expression, model, indexParameter, aliases, visiting))
+                        return true;
+                return false;
+            }
+            if (expression is MemberAccessExpressionSyntax member)
+                return ReferencesLane(member.Expression, model, indexParameter, aliases, visiting);
+            if (expression is ElementAccessExpressionSyntax element)
+            {
+                if (ReferencesLane(element.Expression, model, indexParameter, aliases, visiting)) return true;
+                foreach (var argument in element.ArgumentList.Arguments)
+                    if (ReferencesLane(argument.Expression, model, indexParameter, aliases, visiting)) return true;
+                return false;
+            }
+            if (expression is PostfixUnaryExpressionSyntax postfix)
+                return ReferencesLane(postfix.Operand, model, indexParameter, aliases, visiting);
+            return false;
+        }
+
+        internal static bool ElementIsWritten(ElementAccessExpressionSyntax element)
         {
             SyntaxNode node = element;
-            while (node.Parent is ParenthesizedExpressionSyntax parenthesized) node = parenthesized;
+            while (true)
+            {
+                if (node.Parent is ParenthesizedExpressionSyntax parenthesized)
+                {
+                    node = parenthesized;
+                    continue;
+                }
+                if (node.Parent is MemberAccessExpressionSyntax member && member.Expression == node)
+                {
+                    node = member;
+                    continue;
+                }
+                break;
+            }
             var parent = node.Parent;
             if (parent is AssignmentExpressionSyntax assignment && assignment.Left == node) return true;
             if (parent is PrefixUnaryExpressionSyntax prefix
@@ -158,16 +385,136 @@ namespace NativeTranspiler.Analyzer.Common
             if (parent is PostfixUnaryExpressionSyntax postfix
                 && postfix.Kind() is Microsoft.CodeAnalysis.CSharp.SyntaxKind.PostIncrementExpression
                     or Microsoft.CodeAnalysis.CSharp.SyntaxKind.PostDecrementExpression) return true;
+            if (parent is ArgumentSyntax argument
+                && !argument.RefOrOutKeyword.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.None))
+                return true;
             return false;
         }
 
-        private static bool IsSimpleAssignment(ElementAccessExpressionSyntax element)
+        internal static bool IsSimpleAssignment(ElementAccessExpressionSyntax element)
         {
             SyntaxNode node = element;
-            while (node.Parent is ParenthesizedExpressionSyntax parenthesized) node = parenthesized;
+            while (true)
+            {
+                if (node.Parent is ParenthesizedExpressionSyntax parenthesized)
+                {
+                    node = parenthesized;
+                    continue;
+                }
+                if (node.Parent is MemberAccessExpressionSyntax member && member.Expression == node)
+                {
+                    node = member;
+                    continue;
+                }
+                break;
+            }
             return node.Parent is AssignmentExpressionSyntax assignment
                 && assignment.Left == node
                 && assignment.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.SimpleAssignmentExpression);
+        }
+    }
+
+    internal sealed class SimdBatchAliasGuard
+    {
+        public SimdBatchAliasGuard(IFieldSymbol left, IFieldSymbol right, bool sameViewSafe,
+            bool leftIsList = false, bool rightIsList = false)
+        {
+            Left = left;
+            Right = right;
+            SameViewSafe = sameViewSafe;
+            LeftIsList = leftIsList;
+            RightIsList = rightIsList;
+        }
+
+        public IFieldSymbol Left { get; }
+        public IFieldSymbol Right { get; }
+        public bool SameViewSafe { get; }
+        public bool LeftIsList { get; }
+        public bool RightIsList { get; }
+    }
+
+    /// <summary>
+    /// Builds the runtime alias guard obligations for a per-index batch body. Only a pair whose
+    /// accesses all use the same injective lane index may share one backing view; every other
+    /// read/write pair must be disjoint before the vector loop may run.
+    /// </summary>
+    internal static class SimdBatchAliasAnalysis
+    {
+        public static IReadOnlyList<SimdBatchAliasGuard> Analyze(BlockSyntax body, SemanticModel model,
+            INamedTypeSymbol jobStruct, IParameterSymbol indexParameter,
+            ISet<ISymbol>? strictAliases = null)
+        {
+            var fields = new Dictionary<IFieldSymbol, List<(ExpressionSyntax Index, bool Read, bool Written)>>(
+                SymbolEqualityComparer.Default);
+            foreach (var element in body.DescendantNodes().OfType<ElementAccessExpressionSyntax>())
+            {
+                if (element.ArgumentList.Arguments.Count != 1) continue;
+                if (!SimdStorageFacts.TryResolveElementStorage(element, model, jobStruct, body,
+                        out var storage, out _)) continue;
+                if (storage is not IFieldSymbol field) continue;
+                bool isArray = NativeTranspiler.IsEntJoyContainerNamed(field.Type, Config.NativeArray);
+                bool isList = NativeTranspiler.IsEntJoyContainerNamed(field.Type, Config.NativeList);
+                if (!isArray && !isList) continue;
+                if (!fields.TryGetValue(field, out var list))
+                {
+                    list = new List<(ExpressionSyntax, bool, bool)>();
+                    fields[field] = list;
+                }
+                bool written = SimdBatchDependencies.ElementIsWritten(element);
+                bool read = !written || !SimdBatchDependencies.IsSimpleAssignment(element);
+                list.Add((SimdIndexExpression.Unwrap(element.ArgumentList.Arguments[0].Expression), read, written));
+            }
+
+            var guards = new List<SimdBatchAliasGuard>();
+            var ordered = fields.Keys.ToList();
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                for (int j = i + 1; j < ordered.Count; j++)
+                {
+                    var left = ordered[i];
+                    var right = ordered[j];
+                    var leftAccesses = fields[left];
+                    var rightAccesses = fields[right];
+                    if (!leftAccesses.Any(a => a.Written) && !rightAccesses.Any(a => a.Written)) continue;
+                    bool strict = strictAliases != null && (strictAliases.Contains(left) || strictAliases.Contains(right));
+                    bool sameView = !strict
+                        && HasSameInjectiveIndex(leftAccesses, indexParameter, model)
+                        && HasSameInjectiveIndex(rightAccesses, indexParameter, model)
+                        && IndexText(leftAccesses, indexParameter, model) == IndexText(rightAccesses, indexParameter, model)
+                        && SymbolEqualityComparer.Default.Equals(
+                            NativeTranspiler.GetContainerElementType(left.Type),
+                            NativeTranspiler.GetContainerElementType(right.Type));
+                    guards.Add(new SimdBatchAliasGuard(left, right, sameView,
+                        NativeTranspiler.IsEntJoyContainerNamed(left.Type, Config.NativeList),
+                        NativeTranspiler.IsEntJoyContainerNamed(right.Type, Config.NativeList)));
+                }
+            }
+            return guards;
+        }
+
+        private static bool HasSameInjectiveIndex(
+            List<(ExpressionSyntax Index, bool Read, bool Written)> accesses,
+            IParameterSymbol indexParameter, SemanticModel model)
+        {
+            if (accesses.Count == 0) return false;
+            string? text = null;
+            foreach (var access in accesses)
+            {
+                if (!SimdIndexExpression.IsInjectiveCounterIndex(access.Index, indexParameter, model, out var current))
+                    return false;
+                if (text == null) text = current;
+                else if (text != current) return false;
+            }
+            return text != null;
+        }
+
+        private static string? IndexText(
+            List<(ExpressionSyntax Index, bool Read, bool Written)> accesses,
+            IParameterSymbol indexParameter, SemanticModel model)
+        {
+            if (!HasSameInjectiveIndex(accesses, indexParameter, model)) return null;
+            SimdIndexExpression.IsInjectiveCounterIndex(accesses[0].Index, indexParameter, model, out var text);
+            return text;
         }
     }
 }

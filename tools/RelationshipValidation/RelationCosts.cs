@@ -94,6 +94,7 @@ public static class RelationCosts
                     for (int i = 0; i < clones.Length; i++)
                         if (em.GetComponentReadOnly<Link>(clones[i]).Data != i || !em.GetRelationship<Link>(clones[i]).Equals(targets[expected[i]])) throw new Exception("Clone cost mismatch.");
                     fixed (Entity* ptr = clones) em.DestroyEntities(ptr, clones.Length);
+                    em.ClearAllChangedBitMasks();
                     VerifyAll();
                 }, emit);
                 var snapshot = em.TakeSnapshot();

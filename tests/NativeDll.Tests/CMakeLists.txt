@@ -110,6 +110,16 @@ if(MSVC)
     target_compile_options(CopiedContextTests PRIVATE /utf-8 /O2 /arch:AVX2)
 endif()
 
+add_executable(NativeHandleLifecycleFuzzTests
+    NativeHandleLifecycleFuzzTests.cpp
+    ${JOBSYSTEM_CORE_WITH_EXPORTS}
+)
+target_include_directories(NativeHandleLifecycleFuzzTests PRIVATE ../../src/NativeDll)
+target_compile_definitions(NativeHandleLifecycleFuzzTests PRIVATE JOB_SYSTEM_EXPORT NOMINMAX)
+if(MSVC)
+    target_compile_options(NativeHandleLifecycleFuzzTests PRIVATE /utf-8 /O2 /arch:AVX2 /MP)
+endif()
+
 # N12 `ENTJOY_WAKE_POLL` 的存活/饥饿回归测试：丢唤醒是"死锁"而不是崩溃，所以它必须有独立超时判据
 # （RunWithTimeout → DumpState → abort）。见该文件头部的形态说明。
 add_executable(WakeLivenessTests

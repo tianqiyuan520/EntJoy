@@ -14,6 +14,7 @@ namespace EntJoy.Collections
         public int Capacity;     // 容量
         public Allocator Allocator; // 分配器类型
         internal uint BufferVersion;
+        internal ulong AllocationToken;
 
         public UnsafeList(int initialCapacity, Allocator allocator)
         {
@@ -24,7 +25,17 @@ namespace EntJoy.Collections
             if (sizeL > int.MaxValue)
                 throw new OverflowException($"UnsafeList<{typeof(T).Name}> total byte size {sizeL} exceeds int.MaxValue.");
             int size = (int)sizeL;
-            Ptr = UnsafeUtility.Malloc<T>(size, allocator);
+            if (allocator == Allocator.Persistent)
+            {
+                var handle = PersistentAllocator.AllocTracked(size, ValueAlignment<T>.Bytes);
+                Ptr = (T*)handle.Pointer;
+                AllocationToken = (ulong)handle.Generation;
+            }
+            else
+            {
+                Ptr = UnsafeUtility.Malloc<T>(size, allocator);
+                AllocationToken = 0;
+            }
             Length = 0;
             Capacity = initialCapacity;
             Allocator = allocator;
@@ -35,10 +46,14 @@ namespace EntJoy.Collections
         {
             if (Ptr != null)
             {
-                UnsafeUtility.Free(Ptr, Allocator);
+                if (Allocator == Allocator.Persistent)
+                    PersistentAllocator.FreeTracked(new PersistentAllocator.AllocationHandle(Ptr, (long)AllocationToken));
+                else
+                    UnsafeUtility.Free(Ptr, Allocator);
                 Ptr = null;
                 Length = 0;
                 Capacity = 0;
+                AllocationToken = 0;
                 ++BufferVersion;
             }
         }
@@ -65,14 +80,29 @@ namespace EntJoy.Collections
             if (newSizeL > int.MaxValue)
                 throw new OverflowException($"UnsafeList<{typeof(T).Name}> total byte size {newSizeL} exceeds int.MaxValue.");
             int newSize = (int)newSizeL;
-            T* newPtr = UnsafeUtility.Malloc<T>(newSize, Allocator);
+            T* newPtr;
+            ulong newToken = 0;
+            if (Allocator == Allocator.Persistent)
+            {
+                var handle = PersistentAllocator.AllocTracked(newSize, ValueAlignment<T>.Bytes);
+                newPtr = (T*)handle.Pointer;
+                newToken = (ulong)handle.Generation;
+            }
+            else
+            {
+                newPtr = UnsafeUtility.Malloc<T>(newSize, Allocator);
+            }
             if (Ptr != null)
             {
                 UnsafeUtility.MemCpy(newPtr, Ptr, Length * sizeof(T));
-                UnsafeUtility.Free(Ptr, Allocator);
+                if (Allocator == Allocator.Persistent)
+                    PersistentAllocator.FreeTracked(new PersistentAllocator.AllocationHandle(Ptr, (long)AllocationToken));
+                else
+                    UnsafeUtility.Free(Ptr, Allocator);
             }
             Ptr = newPtr;
             Capacity = newCapacity;
+            AllocationToken = newToken;
             ++BufferVersion;
         }
 

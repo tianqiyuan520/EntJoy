@@ -72,6 +72,7 @@ namespace EntJoy.JobSystem.Managed
                 var error = c.ReadException();
                 members = c.CombinedMembers;
                 c.CombinedMembers = null;
+                Volatile.Write(ref c.LastExplicitGeneration, Gen);
                 ManagedJobScheduler.ReturnCompletion(c, Gen);
                 return error;
             }
@@ -80,6 +81,11 @@ namespace EntJoy.JobSystem.Managed
         /// <summary>槽位是否已被复用（代际不匹配）→ 本 handle 过期，不再有效引用原 job。</summary>
         internal bool IsExpired => Completion == null || Epoch != ManagedJobScheduler.Epoch ||
             Volatile.Read(ref Completion.Generation) != Gen;
+
+        /// <summary>槽位被自动回收但原作业已完成：作为依赖时等价于已完成，不是丢失依赖。</summary>
+        internal bool IsSatisfiedAutoReturned =>
+            Completion != null && IsExpired && Epoch == ManagedJobScheduler.Epoch &&
+            Volatile.Read(ref Completion.LastExplicitGeneration) != Gen;
 
         /// <summary>合并多个依赖，等待所有成员并报告尚未观察的成员异常。</summary>
         public static ManagedJobHandle CombineDependencies(ManagedJobHandle[] handles)
@@ -122,7 +128,13 @@ namespace EntJoy.JobSystem.Managed
             while (pending.Count != 0)
             {
                 var handle = pending.Pop();
-                if (handle.IsExpired) continue;
+                if (handle.Completion == null) continue;
+                if (handle.IsExpired)
+                {
+                    if (handle.IsSatisfiedAutoReturned) continue;
+                    throw new InvalidOperationException(
+                        "The dependsOn handle is no longer valid; it was already completed or released.");
+                }
                 var completion = handle.Completion;
                 ManagedJobHandle[] nested;
                 lock (completion.SyncRoot)
@@ -164,6 +176,8 @@ namespace EntJoy.JobSystem.Managed
         internal bool CanAutoReturn => Volatile.Read(ref CombinedMembers) == null && ReadException() == null;
         internal nint HostCtx;         // 此 job 的并行冲突检测执行上下文（Managed 侧由 ManagedJobScheduler.NextCtx 每次调度分配，0=未设置）。Signal 归零时释放其写/读声明。
         internal int _declReleased;    // 1=读声明已释放。Remaining 归零发生在释放之前，故"已完成"必须等它置位：否则主线程 Complete() 立即返回、紧接着访问容器会被读者护栏误拦。
+        internal int _completing;      // 1=已进入完成发布，回调尚未派发完；期间 OnCompleted 直接执行，避免漏登记。
+        internal int LastExplicitGeneration = -1; // 最近一次由调用方 Complete 归还的代次；该代句柄不可再作依赖。
 
         internal ManagedCompletion(int schedulerEpoch) => SchedulerEpoch = schedulerEpoch;
 
@@ -197,6 +211,7 @@ namespace EntJoy.JobSystem.Managed
             _exception = null;
             _done.Reset();
             _autoReturn = 0;
+            Volatile.Write(ref _completing, 0);
         }
 
         /// <summary>注册完成回调；完成、回收和重租与注册串行化，防止回调丢失。</summary>
@@ -205,7 +220,7 @@ namespace EntJoy.JobSystem.Managed
             Action invoke = null;
             lock (SyncRoot)
             {
-                if (Generation != expectedGeneration || _returned != 0 || IsCompleted)
+                if (Generation != expectedGeneration || _returned != 0 || IsCompleted || _completing != 0)
                 {
                     invoke = callback;
                 }
@@ -229,9 +244,11 @@ namespace EntJoy.JobSystem.Managed
                 lock (SyncRoot)
                 {
                     completedGeneration = Volatile.Read(ref Generation);
-                    SafetyHandleManager.ReleaseJobDeclarations(HostCtx);
-                    Volatile.Write(ref _declReleased, 1);
-                    _done.Set();
+                    Volatile.Write(ref _completing, 1);
+                    // 安全声明释放/回调异常不得逃出执行线程：记录到本完成体并继续发布完成信号，
+                    // 否则等待方（Complete/依赖回调）会永久挂起，worker 也会被未处理异常杀死。
+                    try { SafetyHandleManager.ReleaseJobDeclarations(HostCtx); }
+                    catch (Exception ex) { RecordException(ex); }
                     callbacks = _onComplete;
                     _onComplete = null;
                     // 单作业成功后可归还槽位。失败和组合成员由 Complete 观察。
@@ -239,7 +256,21 @@ namespace EntJoy.JobSystem.Managed
                         Volatile.Read(ref _returned) == 0 && CanAutoReturn;
                 }
 
-                ManagedJobScheduler.DispatchCompletionCallbacks(callbacks);
+                try { ManagedJobScheduler.DispatchCompletionCallbacks(callbacks); }
+                catch (Exception ex)
+                {
+                    // 回调链失败已经由 DispatchCompletionCallbacks 保证其余回调都执行过；
+                    // 记录异常并禁止自动回收，交给 Complete/Release 观察。
+                    RecordException(ex);
+                    autoReturn = false;
+                }
+                lock (SyncRoot)
+                {
+                    if (Volatile.Read(ref Generation) != completedGeneration || _returned != 0)
+                        return;
+                    Volatile.Write(ref _declReleased, 1);
+                    _done.Set();
+                }
                 if (autoReturn)
                     ManagedJobScheduler.ReturnCompletion(this, completedGeneration);
             }

@@ -6,7 +6,9 @@
        only be caught indirectly. These tests need NO native build and NO compiler: they cover the
        parts that are pure managed contract (preflight decision table, watcher detection, unregister
        scoping, reload result contract). The native end-to-end (P1-7/P4) stays in the toolchain
-       dependent driver scripts. -->
+       dependent driver scripts. HotReloadUnloadTests is an optional native probe:
+       set ENTJOY_HOTRELOAD_FIXTURE_DIR to a directory with NativeTranspiled.dll and copy
+       NativeDll.dll next to the test assembly; it skips when the fixture is not provided. -->
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

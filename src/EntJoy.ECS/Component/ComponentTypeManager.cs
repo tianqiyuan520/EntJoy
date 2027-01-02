@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.IO;
@@ -86,6 +88,12 @@ namespace EntJoy.ECS
             // 先读全局计数：绝大多数调用在这里短路，避免每次访问付 TLS 读取。
             if (RelationFlag<T>.Value || (Volatile.Read(ref _activeCopyScopes) != 0 && _copyDepth != 0))
                 throw WritableAccessException<T>();
+        }
+
+        internal static void CheckWritableAccess()
+        {
+            if (Volatile.Read(ref _activeCopyScopes) != 0 && _copyDepth != 0)
+                throw new InvalidOperationException("Writable ECS views are not allowed inside component copy hooks.");
         }
 
         /// <summary>在返回查询的可写引用前校验借用和当前线程的写权限。</summary>
@@ -218,6 +226,12 @@ namespace EntJoy.ECS
                     + $"(managed references only allowed in {nameof(ISharedComponentData)}).", ex);
             }
 
+            bool isDisposable = typeof(IDisposable).IsAssignableFrom(type);
+            if (!isDisposable && ContainsResourceField(type))
+                throw new InvalidOperationException(
+                    $"Component '{type.FullName}' contains a native resource field but does not implement IDisposable. "
+                    + "Mark the component with [ECSComponentLifecycle] or implement IDisposable and the required lifecycle hooks.");
+
             var info = new ComponentTypeInfo
             {
                 IsEnableable = typeof(IEnableableComponent).IsAssignableFrom(type),
@@ -228,10 +242,28 @@ namespace EntJoy.ECS
                 IsExclusiveTarget = relation?.ExclusiveTarget == true,
                 DeleteWithTarget = relation?.DeleteWithTarget == true,
                 IsHierarchy = relation?.Hierarchy == true,
-                IsDisposable = typeof(IDisposable).IsAssignableFrom(type),
+                IsDisposable = isDisposable,
                 IsCopyable = typeof(ICopyable).IsAssignableFrom(type),
             };
             return new TypeDescription(info, size);
+        }
+
+        private static bool ContainsResourceField(Type componentType)
+        {
+            var visited = new HashSet<Type>();
+            foreach (var field in componentType.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                if (IsResourceType(field.FieldType, visited)) return true;
+            return false;
+        }
+
+        private static bool IsResourceType(Type type, HashSet<Type> visited)
+        {
+            if (typeof(IDisposable).IsAssignableFrom(type)) return true;
+            if (!type.IsValueType || type.IsPrimitive || type.IsEnum || type.IsPointer || type == typeof(string)) return false;
+            if (!visited.Add(type)) return false;
+            foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                if (IsResourceType(field.FieldType, visited)) return true;
+            return false;
         }
 
         /// <summary>
@@ -359,6 +391,24 @@ namespace EntJoy.ECS
         public static bool GetIsEnableable(int id) => _componentTypeInfos[id].IsEnableable;
 
         /// <summary>
+        /// 组件进入实体存储前校验生命周期 hook 已注册。常规组件由
+        /// DisposableRegistrationSourceGenerator 在模块初始化时自动注册；泛型/不可见等无法自动
+        /// 注册的组件必须显式调用 RegisterDisposable/RegisterCopyable，否则在此 fail-fast。
+        /// </summary>
+        internal static void ValidateLifecycleHooks(ComponentType type)
+        {
+            var info = _componentTypeInfos[type.Id];
+            if (info.IsDisposable && info.DisposeFn == null)
+                throw new InvalidOperationException(
+                    $"Component '{type.Type}' implements IDisposable but no Dispose hook is registered. "
+                    + "Call ComponentTypeManager.RegisterDisposable<T>() before creating entities that use it.");
+            if (info.IsCopyable && info.CopyFn == null)
+                throw new InvalidOperationException(
+                    $"Component '{type.Type}' implements ICopyable but no Copy hook is registered. "
+                    + "Call ComponentTypeManager.RegisterCopyable<T>() before creating entities that use it.");
+        }
+
+        /// <summary>
         /// 显式注册持有原生资源组件的 Dispose 函数指针（对齐 Flecs <c>ecs_set_hooks</c> 的 dtor）。
         /// 组件实现 <see cref="IDisposable"/> 后须调用一次；AOT 安全（泛型实例化，无反射）。
         /// </summary>
@@ -400,7 +450,7 @@ namespace EntJoy.ECS
         {
             SnapshotReadFn read = _snapshotRead[type.Id];
             if (read == null) throw new InvalidOperationException($"Component '{type.Type}' has no snapshot hook.");
-            Unsafe.InitBlock(value, 0, (uint)type.Size);
+            // 调用方负责让目标槽位为默认/已销毁状态；保留旧值语义使钩子可释放原位资源。
             read(reader, value);
         }
 

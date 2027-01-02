@@ -212,13 +212,13 @@ namespace EntJoy.ECS
             // 空 Chunk 留在列表里：搬移 Chunk 会让它里面每个实体都要重写位置索引。
             // 内存与空洞由 EntityManager.CompactChunks 显式回收。
             int lastEntitySlot = chunk.EntityCount - 1;
-            chunk.RemoveEntity(slotInChunk, continueOnDisposeError, skipDisposal);
-            _firstChunkWithRoom = Math.Min(_firstChunkWithRoom, chunkIndex);
-            if (chunk.EntityCount > 0 && slotInChunk != lastEntitySlot)
+            if (slotInChunk != lastEntitySlot)
             {
                 movedEntityId = chunk.GetEntity(lastEntitySlot).Id;
                 movedEntitySlot = slotInChunk;
             }
+            chunk.RemoveEntity(slotInChunk, continueOnDisposeError, skipDisposal);
+            _firstChunkWithRoom = Math.Min(_firstChunkWithRoom, chunkIndex);
 
             EntityCount--;
             return new RemovalResult(movedEntityId, movedEntitySlot);

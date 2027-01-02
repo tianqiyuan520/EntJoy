@@ -17,6 +17,7 @@ namespace EntJoy.ECS
             {
                 ValidateRelationshipEntity(source, type, "source");
                 ValidateRelationshipEntity(target, type, "target");
+                AddMissingRequiredComponents(source, type);
                 byte* previous = GetEntityInfoRef(source.Id).Archetype.Has(type.Type) ? GetRelationValue(source, type) : null;
                 if (previous != null && Unsafe.ReadUnaligned<RelationSlot>(previous).Matches(target))
                 {

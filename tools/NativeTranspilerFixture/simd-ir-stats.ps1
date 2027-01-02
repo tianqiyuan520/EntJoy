@@ -1,6 +1,6 @@
 # Summarizes AutoSIMD adoption and scalar-fallback reasons in the latest fixture generated C++.
 # Usage: powershell -File tools/NativeTranspilerFixture/simd-ir-stats.ps1 [-Configuration Debug]
-param([string]$Configuration = 'Debug')
+param([string]$Configuration = 'Debug', [switch]$CheckBaseline)
 $ErrorActionPreference = 'Stop'
 $objRoot = Join-Path $PSScriptRoot "obj\$Configuration\net8.0"
 if (-not (Test-Path -LiteralPath $objRoot)) {
@@ -56,4 +56,25 @@ Write-Output ("  non-AutoSIMD job files: {0}; total job files: {1}" -f $other, $
 if ($fallbackReasons.Count -gt 0) {
     Write-Output "  scalar fallback reasons:"
     $fallbackReasons.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { Write-Output ("    {0} x {1}" -f $_.Value, $_.Key) }
+}
+
+if ($CheckBaseline) {
+    $expectedScalar = @(
+        'AutoSimdAliasLocalJob',
+        'AutoSimdLongFieldJob',
+        'AutoSimdLongLocalJob',
+        'AutoSimdMixedAddJob',
+        'AutoSimdMixedCompareJob',
+        'AutoSimdMixedDivideJob',
+        'AutoSimdMixedRemainderJob',
+        'AutoSimdOverlapWriteJob',
+        'AutoSimdScalarFallbackJob',
+        'NativeReferenceAutoSimdReadJob'
+    )
+    $unexpected = @($scalar | Where-Object { $expectedScalar -notcontains $_ } | Sort-Object)
+    if ($vectorized -lt 196 -or $unexpected.Count -gt 0) {
+        Write-Output ("FAIL: AutoSIMD coverage regression: vectorized={0} (expected >= 196), unexpected scalar jobs: {1}" -f $vectorized, ($unexpected -join ', '))
+        exit 1
+    }
+    Write-Output "PASS: AutoSIMD coverage baseline holds (vectorized >= 196, no unexpected scalar fallbacks)."
 }

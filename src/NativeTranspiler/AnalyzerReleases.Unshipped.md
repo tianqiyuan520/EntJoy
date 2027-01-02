@@ -46,3 +46,5 @@ NT045 | NativeTranspiler | Error | Unsupported NativeHashSet operation in native
 NT047 | NativeTranspiler | Error | Unsupported NativeQueue operation in native job
 NT048 | NativeTranspiler | Error | Unsupported NativeList operation in native job
 NT049 | NativeTranspiler | Error | Unsupported container ABI shape
+NT050 | NativeTranspiler | Error | SendEvent requires an IJobChunk job
+NT051 | NativeTranspiler | Error | UnsafeList is not supported in native jobs

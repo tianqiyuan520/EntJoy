@@ -57,9 +57,11 @@ struct SimdInfo {
     }
 } g_simdInfo;
 
-static JobSystem::HandleState* fromHandle(void* ptr)
+// 解析并取得一个 state 引用；调用方必须用 JobSystem::ReleaseState 释放（或转移给 JobHandle）。
+// 不能在 Resolve 与 Acquire 之间留窗口：最后一次 Release 可能已把 state 送进回收/复用。
+static JobSystem::HandleState* fromHandleAcquired(void* ptr)
 {
-    return JobSystem::ResolveHandle(ptr);
+    return JobSystem::ResolveHandleAndAcquire(ptr);
 }
 
 static void* toHandle(JobSystem::JobHandle& handle)
@@ -88,9 +90,9 @@ namespace {
     JobSystem::JobHandle AcquireDependencyOrThrow(void* dependency)
     {
         if (!dependency) return JobSystem::JobHandle();
-        auto* state = fromHandle(dependency);
+        auto* state = fromHandleAcquired(dependency);
         if (!state) throw std::invalid_argument("JobSystem: stale or invalid dependency handle.");
-        return JobSystem::JobHandle(state, true);
+        return JobSystem::JobHandle(state, false);
     }
 
     // These exports own the context on entry. The scheduler transfers it on a returned handle.
@@ -162,7 +164,9 @@ extern "C"
         //        scheduleToPublishEwmaNs / publishToFirstMainClaimEwmaNs /
         //        publishToFirstWorkerClaimEwmaNs / queueLockWaitEwmaNs）—— 布局已变，
         //        故必须升版本，使旧二进制在加载期被拒绝，而不是按错位偏移静默读错。
-        return 5u;
+        // ABI 6: 分配器回调增加 alignment 参数（UnsafeList 扩容按 alignof(T) 对齐）。
+        // ABI 7: 分配器回调增加 owner token 输出/输入（UnsafeList 所有权代次校验）。
+        return 7u;
     }
 
     uint64_t JobSystem_GetEcsLayout(int index)
@@ -421,9 +425,9 @@ extern "C"
             JobSystem::JobHandle dep;
             if (d0.dependency)
             {
-                auto* dependency = fromHandle(d0.dependency);
+                auto* dependency = fromHandleAcquired(d0.dependency);
                 if (!dependency) return false;
-                dep = JobSystem::JobHandle(dependency, true);
+                dep = JobSystem::JobHandle(dependency, false);
             }
             JobSystem::JobHandle handle;
             switch (d0.kind)
@@ -578,9 +582,10 @@ extern "C"
         if (!handle) return nullptr;
         if (JobSystem::IsExecutingJob())
             return "JobSystem_Complete cannot be called from an executing job.";
-        auto* state = fromHandle(handle);
+        auto* state = fromHandleAcquired(handle);
         if (!state) return "JobSystem_Complete received a stale or invalid handle.";
-        return CaptureExecutionError([&] { JobSystem::JobHandle(state, true).Complete(); });
+        // 把解析时取得的引用转移给临时 JobHandle；Complete 等待/抛异常期间 state 都不会被回收。
+        return CaptureExecutionError([&] { JobSystem::JobHandle(state, false).Complete(); });
     }
 
     const char* JobSystem_CompleteWithPendingErrors(void* handle, int* pending)
@@ -592,17 +597,23 @@ extern "C"
 
     const char* JobSystem_TakeCompletedError(void* handle)
     {
-        auto* state = fromHandle(handle);
-        if (!state || !state->completed.load(std::memory_order_acquire)) return nullptr;
-        auto error = JobSystem::TakeStateException(state);
+        auto* state = fromHandleAcquired(handle);
+        if (!state) return nullptr;
+        std::exception_ptr error;
+        if (state->completed.load(std::memory_order_acquire))
+            error = JobSystem::TakeStateException(state);
+        JobSystem::ReleaseState(state);
         return error ? CaptureExecutionError([&] { std::rethrow_exception(error); }) : nullptr;
     }
 
     int JobSystem_HasCompletedError(void* handle)
     {
-        auto* state = fromHandle(handle);
-        return state && state->completed.load(std::memory_order_acquire)
+        auto* state = fromHandleAcquired(handle);
+        if (!state) return 0;
+        const bool has = state->completed.load(std::memory_order_acquire)
             && state->hasException.load(std::memory_order_acquire);
+        JobSystem::ReleaseState(state);
+        return has ? 1 : 0;
     }
 
     void JobSystem_Complete(void* handle)
@@ -640,8 +651,11 @@ extern "C"
         // 读 handle 的 diagnosticBatchId。调用方须在 Complete 之后、Release 之前
         // 调用（此时 batch 必已 submit、id 已设置，且调用方引用使 state 存活）。
         if (!handle) return 0;
-        auto* state = fromHandle(handle);
-        return state ? state->diagnosticBatchId.load(std::memory_order_acquire) : 0;
+        auto* state = fromHandleAcquired(handle);
+        if (!state) return 0;
+        const uint64_t id = state->diagnosticBatchId.load(std::memory_order_acquire);
+        JobSystem::ReleaseState(state);
+        return id;
     }
 
     int JobSystem_GetWorkerSnapshots(WorkerSnapshot* buffer, int maxCount)
@@ -666,7 +680,7 @@ extern "C"
         // 接管调用方引用：等待完成后读 diagnosticBatchId，引用析构自动释放；
         // 即 C# 的 Complete+GetDiagnosticBatchId+ReleaseHandle 三合一（省 2 次 P/Invoke）。
         if (!handle) return 0;
-        JobSystem::HandleState* state = fromHandle(handle);
+        JobSystem::HandleState* state = fromHandleAcquired(handle);
         if (!state)
         {
             JobSystem::NoteStaleHandleRelease();
@@ -675,17 +689,22 @@ extern "C"
         if (JobSystem::IsExecutingJob())
         {
             // 不能等待当前批次，但仍消费调用方传入的单一所有权，避免泄漏。
-            JobSystem::JobHandle(state, false);
+            JobSystem::ReleaseState(state);   // 解析时取得的临时引用
+            JobSystem::ReleaseState(state);   // 消费调用方句柄引用
             return 0;
         }
-        JobSystem::JobHandle jobHandle(state, false); // 不增加引用
-        try
+        uint64_t id = 0;
         {
-            jobHandle.Complete();
+            JobSystem::JobHandle jobHandle(state, false); // 消费调用方句柄引用
+            try
+            {
+                jobHandle.Complete();
+            }
+            catch (...) {}   // C++ 异常不穿透 C ABI
+            id = state->diagnosticBatchId.load(std::memory_order_acquire);
         }
-        catch (...) {}   // C++ 异常不穿透 C ABI
-        uint64_t id = state ? state->diagnosticBatchId.load(std::memory_order_acquire) : 0;
-        return id; // jobHandle 析构 → Release(state)
+        JobSystem::ReleaseState(state); // 解析时取得的临时引用
+        return id;
     }
 
     void JobSystem_SubmitDeferBump()
@@ -712,25 +731,29 @@ extern "C"
     void JobSystem_RetainHandle(void* handle)
     {
         if (!handle) return;
-        auto* state = fromHandle(handle);
+        // 解析时已在槽锁内取得一个引用；Retain 的语义就是把这个引用交给调用方。
+        auto* state = fromHandleAcquired(handle);
         if (!state) return;
-        JobSystem::JobHandle::Acquire(state);
     }
 
     int JobSystem_IsCompleted(void* handle)
     {
         if (!handle) return 1;
-        auto* state = fromHandle(handle);
-        return !state || state->completed.load(std::memory_order_acquire) ? 1 : 0;
+        auto* state = fromHandleAcquired(handle);
+        if (!state) return 1;
+        const bool completed = state->completed.load(std::memory_order_acquire);
+        JobSystem::ReleaseState(state);
+        return completed ? 1 : 0;
     }
 
     void JobSystem_ReleaseHandle(void* handle)
     {
         if (!handle) return;
-        auto* state = fromHandle(handle);
+        auto* state = fromHandleAcquired(handle);
         // 句柄已被回收（陈旧）时解析为空：计入可观测计数，不做任何释放。
         if (!state) { JobSystem::NoteStaleHandleRelease(); return; }
-        JobSystem::JobHandle::Release(state);
+        JobSystem::ReleaseState(state);   // 解析时取得的临时引用
+        JobSystem::ReleaseState(state);   // 消费句柄自带的引用
     }
 
     void* JobSystem_RentJobContext(int bytes)
@@ -766,10 +789,20 @@ extern "C"
         for (int i = 0; i < count; ++i)
         {
             if (!handles[i]) continue;
-            auto* state = fromHandle(handles[i]);
-            if (!state) { JobSystem::NoteStaleHandleRelease(); continue; }
-            JobSystem::JobHandle::Release(state);
+            JobSystem_ReleaseHandle(handles[i]);
         }
+    }
+
+    int JobSystem_CollectDependencyHandles(void* handle, void** outHandles, int capacity)
+    {
+        // 返回组合句柄的传递依赖句柄（每个带一个新引用，由调用方 ReleaseHandle）；
+        // outHandles==nullptr 时只查询数量。用于 C# 包装原生组合句柄时收集子批异常。
+        if (!handle) return 0;
+        auto* state = fromHandleAcquired(handle);
+        if (!state) return 0;
+        const int count = JobSystem::CollectDependencyHandles(state, outHandles, capacity);
+        JobSystem::ReleaseState(state);
+        return count;
     }
 
     void* JobSystem_CombineDependencies(void** handles, int count)

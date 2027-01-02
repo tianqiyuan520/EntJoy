@@ -7,11 +7,20 @@ namespace EntJoy.ECS
     public unsafe sealed partial class Archetype : IDisposable
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public ref T GetComponent<T>(int chunkIndex, int slotInChunk) where T : struct
+        public ref readonly T GetComponent<T>(int chunkIndex, int slotInChunk) where T : struct
+        {
+            var componentIndex = GetComponentTypeIndex<T>();
+            ref readonly var chunk = ref CollectionsMarshal.AsSpan(_chunkList)[chunkIndex];
+            return ref chunk.GetComponent<T>(slotInChunk, componentIndex);
+        }
+
+        /// <summary>受控写入口：仅供 Archetype 写 API 使用。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ref T GetComponentWritable<T>(int chunkIndex, int slotInChunk) where T : struct
         {
             var componentIndex = GetComponentTypeIndex<T>();
             ref var chunk = ref CollectionsMarshal.AsSpan(_chunkList)[chunkIndex];
-            return ref chunk.GetComponent<T>(slotInChunk, componentIndex);
+            return ref chunk.GetComponentWritable<T>(slotInChunk, componentIndex);
         }
 
         /// <summary>已校验过的实体句柄走这里：省掉块的处置/越界复查与列下标复查，只保留关系列只读判据。</summary>
@@ -33,12 +42,19 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set<T>(int chunkIndex, int slotInChunk, T value) where T : struct
         {
+            ComponentTypeManager.CheckWritableAccess<T>();
             var componentIndex = GetComponentTypeIndex<T>();
+            if (ComponentTypeCache<T>.Type.IsShared)
+                throw new NotSupportedException("Shared components have no per-entity column.");
             ref var chunk = ref CollectionsMarshal.AsSpan(_chunkList)[chunkIndex];
-            chunk.GetComponent<T>(slotInChunk, componentIndex) = value;
+            // GetComponent validates the view, slot range and relationship guard before the old value is destroyed.
+            ref var existing = ref chunk.GetComponentWritable<T>(slotInChunk, componentIndex);
+            ComponentTypeManager.DestroyComponentValue(ComponentTypeCache<T>.Type, Unsafe.AsPointer(ref existing));
+            existing = value;
             // 同一个块引用上直接标变更，不再按块号重取一次。
             chunk.MarkEntityChanged(slotInChunk);
             chunk.MarkColumnChanged(componentIndex);
+            Owner?.DispatchSetObserver(chunk.GetEntity(slotInChunk), ComponentTypeCache<T>.Type, Unsafe.AsPointer(ref existing));
         }
 
         /// <summary>已校验过的实体句柄走这里：省掉块的处置/越界复查与列下标复查，只保留关系列只读判据。</summary>
@@ -55,6 +71,7 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public unsafe void SetRaw(int chunkIndex, int slotInChunk, Type componentType, object value)
         {
+            ComponentTypeManager.CheckWritableAccess();
             if (ComponentTypeManager.GetComponentType(componentType).IsRelation)
                 throw new InvalidOperationException("Relationship writes must use EntityManager or DeferredCommandBuffer.");
             SetStorageRaw(chunkIndex, slotInChunk, componentType, value);
@@ -67,10 +84,16 @@ namespace EntJoy.ECS
 
         internal unsafe void SetStorageRaw(int chunkIndex, int slotInChunk, ComponentType compType, object value)
         {
+            ComponentTypeManager.CheckWritableAccess();
             if (compType.IsShared)
                 throw new NotSupportedException("Shared components must be changed through EntityManager.SetSharedComponent.");
             var componentIndex = GetComponentTypeIndex(compType);
             ref readonly var chunk = ref CollectionsMarshal.AsSpan(_chunkList)[chunkIndex];
+            chunk.ValidateView();
+            if ((uint)slotInChunk >= (uint)chunk.EntityCount)
+                throw new IndexOutOfRangeException($"Entity index {slotInChunk} out of range (count={chunk.EntityCount}).");
+            if ((uint)componentIndex >= (uint)chunk.Meta.ComponentCount)
+                throw new IndexOutOfRangeException($"Component index {componentIndex} out of range (count={chunk.Meta.ComponentCount}).");
             var compSize = compType.Size;
             var compPtr = (byte*)chunk.GetComponentArrayPointer(componentIndex) + slotInChunk * compSize;
 
@@ -90,6 +113,8 @@ namespace EntJoy.ECS
             }
             chunk.MarkColumnChanged(componentIndex);
             NotifyComponentChanged(chunkIndex, slotInChunk);
+            if (Owner != null)
+                Owner.DispatchSetObserver(chunk.GetEntity(slotInChunk), compType, compPtr);
         }
 
         /// <summary>组件写入后标记该实体已变更（变更位图供 WithChanged 过滤）。</summary>

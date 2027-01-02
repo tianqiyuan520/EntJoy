@@ -165,6 +165,68 @@ namespace EntJoy.ECS.Tests
         }
 
         [Fact]
+        public void GeneratedReadSnapshot_OldDisposeFailureKeepsOldValueAndDisposesCandidate()
+        {
+            GeneratedLifecycleResource.Reset();
+            var source = new GeneratedLifecycleComponent
+            {
+                Plain = 7,
+                Owned = new GeneratedLifecycleResource { Handle = 42, Value = 9 },
+                Label = FixedString64.From("restored"),
+            };
+            byte[] bytes = WriteSnapshot(source);
+            var target = new GeneratedLifecycleComponent
+            {
+                Plain = 1,
+                Owned = new GeneratedLifecycleResource { Handle = 5, Value = 6 },
+                Label = FixedString64.From("old"),
+            };
+            GeneratedLifecycleResource.ThrowOnDispose = true;
+            Assert.Throws<InvalidOperationException>(() =>
+                target.ReadSnapshot(new BinaryReader(new MemoryStream(bytes))));
+
+            Assert.Equal(2, GeneratedLifecycleResource.Disposals);
+            Assert.Equal(1, target.Plain);
+            Assert.Equal(5, target.Owned.Handle);
+            Assert.Equal(6, target.Owned.Value);
+            Assert.Equal("old", target.Label.ToString());
+
+            target.ReadSnapshot(new BinaryReader(new MemoryStream(bytes)));
+            Assert.Equal(7, target.Plain);
+            Assert.Equal(42, target.Owned.Handle);
+            Assert.Equal(9, target.Owned.Value);
+            Assert.Equal("restored", target.Label.ToString());
+        }
+
+        [Fact]
+        public void GeneratedReadSnapshot_TruncatedStreamKeepsOldValueAndDisposesCandidate()
+        {
+            GeneratedLifecycleResource.Reset();
+            var target = new GeneratedLifecycleComponent
+            {
+                Plain = 1,
+                Owned = new GeneratedLifecycleResource { Handle = 5, Value = 6 },
+                Label = FixedString64.From("old"),
+            };
+            Assert.ThrowsAny<Exception>(() =>
+                target.ReadSnapshot(new BinaryReader(new MemoryStream(new byte[] { 0x01 }))));
+
+            Assert.Equal(1, GeneratedLifecycleResource.Disposals);
+            Assert.Equal(1, target.Plain);
+            Assert.Equal(5, target.Owned.Handle);
+            Assert.Equal(6, target.Owned.Value);
+            Assert.Equal("old", target.Label.ToString());
+        }
+
+        private static byte[] WriteSnapshot(GeneratedLifecycleComponent source)
+        {
+            using var stream = new MemoryStream();
+            using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
+                source.WriteSnapshot(writer);
+            return stream.ToArray();
+        }
+
+        [Fact]
         public void GeneratedLifecycle_ClearsAllResourceFieldsBeforeCopying()
         {
             GeneratedLifecycleResource.Reset();

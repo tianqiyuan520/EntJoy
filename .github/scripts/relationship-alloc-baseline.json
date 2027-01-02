@@ -3,6 +3,8 @@
   "tolerance": 1.15,
   "cases": {
     "clone-group@100000": 293.1,
-    "delete-target@100000": 278.9
+    "delete-target@100000": 278.9,
+    "clone-group@1000000": 292.2,
+    "delete-target@1000000": 232.7
   }
 }

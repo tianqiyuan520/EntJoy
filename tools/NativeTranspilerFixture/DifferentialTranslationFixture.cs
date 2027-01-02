@@ -14,6 +14,7 @@ public struct DifferentialCppJob : IJobParallelFor
     public void Execute(int index)
     {
         int value = Input[index], result = Bias;
+        if ((value & 15) == 9) return;
         int limit = (value & 7) + 1;
         for (int k = 0; k < limit; k++)
         {
@@ -37,6 +38,7 @@ public struct DifferentialSimdJob : IJobParallelFor
     public void Execute(int index)
     {
         int value = Input[index], result = Bias;
+        if ((value & 15) == 9) return;
         int limit = (value & 7) + 1;
         for (int k = 0; k < limit; k++)
         {
@@ -61,6 +63,7 @@ public struct DifferentialIspcJob : IJobParallelFor
     public void Execute(int index)
     {
         int value = Input[index], result = Bias;
+        if ((value & 15) == 9) return;
         int limit = (value & 7) + 1;
         for (int k = 0; k < limit; k++)
         {

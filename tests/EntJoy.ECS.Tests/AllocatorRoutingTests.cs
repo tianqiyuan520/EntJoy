@@ -36,7 +36,18 @@ namespace EntJoy.ECS.Tests
         public void NativeFixture_RoutesEachAllocatorAcrossDlls()
         {
             string path = Environment.GetEnvironmentVariable("ENTJOY_ALLOCATOR_FIXTURE");
-            if (string.IsNullOrEmpty(path)) return;
+            if (string.IsNullOrEmpty(path))
+            {
+                // 显式 managed 腿不加载原生库，跳过；native 腿（以及本地默认探测到 NativeDll 的默认运行）
+                // 必须提供 fixture，否则该用例会静默变成空转。
+                if (TestBackend.Requested != "managed")
+                {
+                    TestBackend.EnsureInitialized();
+                    if (TestBackend.IsNative)
+                        Assert.Fail("ENTJOY_ALLOCATOR_FIXTURE 未设置：native 后端运行必须提供 AllocatorFixture.dll（先构建 tests/NativeDll.Tests/AllocatorFixture 并传入其路径）。");
+                }
+                return;
+            }
             TestBackend.EnsureInitialized();
             Assert.True(TestBackend.IsNative);
             nint library = NativeLibrary.Load(path);

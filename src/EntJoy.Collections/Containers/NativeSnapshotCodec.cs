@@ -23,5 +23,41 @@ namespace EntJoy.Collections
             if (reader.Read(bytes) != bytes.Length)
                 throw new EndOfStreamException(truncatedMessage);
         }
+
+        /// <summary>
+        /// 在按快照头分配缓冲区之前调用：元素数量必须能被剩余载荷字节容纳，且分配字节数不得超过
+        /// <see cref="NativeSnapshotLimits.MaxAllocationBytes"/>。不可定位的流只应用分配上限。
+        /// </summary>
+        internal static void ValidateAllocation(BinaryReader reader, long elementCount, long elementBytes,
+            long allocationBytes, string what)
+        {
+            ArgumentNullException.ThrowIfNull(reader);
+            if (elementCount < 0 || elementBytes <= 0 || allocationBytes < 0)
+                throw new InvalidDataException($"{what} has invalid allocation dimensions.");
+
+            long limit = NativeSnapshotLimits.MaxAllocationBytes;
+            if (allocationBytes > limit)
+                throw new InvalidDataException(
+                    $"{what} requires {allocationBytes} bytes, exceeding the native snapshot allocation limit of {limit} bytes.");
+
+            if (!reader.BaseStream.CanSeek) return;
+            long remaining;
+            try
+            {
+                remaining = reader.BaseStream.Length - reader.BaseStream.Position;
+            }
+            catch (NotSupportedException)
+            {
+                return;
+            }
+            catch (IOException)
+            {
+                return;
+            }
+
+            if (remaining < 0 || elementCount > remaining / elementBytes)
+                throw new EndOfStreamException(
+                    $"{what} declares {elementCount} elements but only {remaining} payload bytes remain.");
+        }
     }
 }

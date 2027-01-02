@@ -9,6 +9,11 @@ namespace EntJoy.Collections
     /// <summary>
     /// 宿主单线程写的原生键值表；只读 Job 可并发查询。键按原始字节比较，快照按键字节排序并写原始键值；
     /// 键和值的填充字节必须稳定（优先 default 初始化或使用无填充类型）。
+    /// <para>
+    /// 键语义是**按位相等**：相等/哈希/快照排序都读取 <c>K</c> 的全部字节，不调用 <c>Equals</c>/<c>GetHashCode</c>。
+    /// 因此 <c>-0.0</c> 与 <c>+0.0</c> 不相等、不同 payload 的 NaN 不相等；结构体的 padding 字节也参与比较。
+    /// 键构造时必须让字段和 padding 都稳定（推荐 <c>default</c> 初始化后逐字段赋值，或使用无 padding 的类型）。
+    /// </para>
     /// </summary>
     public struct NativeHashMap<K, V> : IDisposable
         where K : unmanaged
@@ -43,6 +48,7 @@ namespace EntJoy.Collections
 
         public NativeHashMap(int initialCapacity, Allocator allocator = Allocator.Persistent)
         {
+            NativeHashKeyDiagnostics.WarnIfRisky<K>();
             int capacity = NormalizeCapacity(initialCapacity);
             _header = new NativeArray<Control>(1, allocator);
             NativeArray<Entry> entries = default;
@@ -180,7 +186,8 @@ namespace EntJoy.Collections
             if (!src.IsCreated)
                 return;
             Control source = src._header[0];
-            var copy = new NativeHashMap<K, V>(source.Capacity, source.Entries.AllocatorKind);
+            // 独立拷贝恒用 Persistent：源可能是 Temp/TempJob 宿主，帧末会被 TempAllocator 回收。
+            var copy = new NativeHashMap<K, V>(source.Capacity, Allocator.Persistent);
             try
             {
                 NativeArray<Entry> entries = source.Entries;
@@ -235,6 +242,10 @@ namespace EntJoy.Collections
                 throw new InvalidDataException("Unsupported NativeHashMap snapshot format.");
             if (count < 0 || count > HighestCapacity())
                 throw new InvalidDataException("NativeHashMap snapshot count is invalid.");
+            int allocatedCapacity = NormalizeCapacity(count);
+            NativeSnapshotCodec.ValidateAllocation(reader, count,
+                (long)Unsafe.SizeOf<K>() + Unsafe.SizeOf<V>(),
+                (long)allocatedCapacity * Unsafe.SizeOf<Entry>(), "NativeHashMap snapshot");
 
             var restored = new NativeHashMap<K, V>(count, Allocator.Persistent);
             try

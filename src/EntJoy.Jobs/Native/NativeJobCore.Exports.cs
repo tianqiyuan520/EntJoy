@@ -102,7 +102,7 @@ namespace EntJoy.JobSystem
             return _jobSystem_GetWorkerCount();
         }
 
-        internal static void JobSystem_RegisterAllocator(int label, delegate* unmanaged[Cdecl]<int, void*> alloc, delegate* unmanaged[Cdecl]<void*, void> free)
+        internal static void JobSystem_RegisterAllocator(int label, delegate* unmanaged[Cdecl]<int, int, ulong*, void*> alloc, delegate* unmanaged[Cdecl]<void*, ulong, void> free)
         {
             if (_nativeDll == IntPtr.Zero || _jobSystem_RegisterAllocator == null) return;
             _jobSystem_RegisterAllocator(label, alloc, free);
@@ -271,6 +271,27 @@ namespace EntJoy.JobSystem
         {
             EnsureNativeLoaded();
             return _jobSystem_CombineDependencies(handles, count);
+        }
+
+        /// <summary>
+        /// 查询并取得一个原生组合句柄的传递依赖句柄（每个带一个新原生引用）。
+        /// 旧 NativeDll 无该导出时返回 false（调用方按旧行为不收集）。
+        /// </summary>
+        internal static bool TryCollectDependencyHandles(IntPtr handle, out IntPtr[] handles)
+        {
+            handles = Array.Empty<IntPtr>();
+            if (handle == IntPtr.Zero || _jobSystem_CollectDependencyHandles == null) return false;
+            int count = _jobSystem_CollectDependencyHandles(handle, null, 0);
+            if (count <= 0) return true;
+            var buffer = new IntPtr[count];
+            int written;
+            fixed (IntPtr* ptr = buffer)
+                written = _jobSystem_CollectDependencyHandles(handle, ptr, count);
+            if (written <= 0) return true;
+            if (written > count) written = count;
+            handles = new IntPtr[written];
+            Array.Copy(buffer, handles, written);
+            return true;
         }
 
         internal static NativeJobSystemStats JobSystem_GetStats()

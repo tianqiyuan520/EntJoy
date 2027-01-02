@@ -14,8 +14,17 @@ namespace EntJoy.ECS
             matchCount = 0;
             var query = entityManager.GetArchetypeQuery(builder);
             var lease = entityManager.EnterQueryIteration();
-            var state = new ChunkIterationState(
-                new QueryTraversalCursor(query, builder, Array.Empty<ComponentType>()), lease);
+            ChunkIterationState state;
+            try
+            {
+                state = new ChunkIterationState(
+                    new QueryTraversalCursor(query, builder, Array.Empty<ComponentType>()), lease);
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
             try
             {
                 while (state.TryMoveNext())

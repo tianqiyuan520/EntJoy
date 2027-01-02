@@ -17,6 +17,11 @@ namespace EntJoy.ECS.SourceGenerator
     /// </summary>
     internal sealed partial class ComponentMetaSourceGenerator : IIncrementalGenerator
     {
+        private static readonly DiagnosticDescriptor EJ2036 = new(
+            "EJ2036", "Component with resource field must implement lifecycle hooks",
+            "Component '{0}' contains native resource field(s) '{1}' but does not implement IDisposable or use [ECSComponentLifecycle]",
+            "EntJoy.ECS.SourceGenerator", DiagnosticSeverity.Error, isEnabledByDefault: true);
+
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
             // 唯一管线入口：源码输出按 HintName 去重；布局清单是同一收集结果上的独立文件输出。
@@ -33,6 +38,7 @@ namespace EntJoy.ECS.SourceGenerator
                 foreach (var result in results)
                 {
                     if (result is null || !seen.Add(result.HintName)) continue;
+                    foreach (Diagnostic diagnostic in result.Diagnostics) spc.ReportDiagnostic(diagnostic);
                     spc.AddSource(result.HintName, SourceText.From(result.Source, Encoding.UTF8));
                 }
             });
@@ -55,6 +61,7 @@ namespace EntJoy.ECS.SourceGenerator
         {
             public string HintName = "";
             public string Source = "";
+            public readonly List<Diagnostic> Diagnostics = new();
             /// <summary>布局指纹（生成期算好的字面量）与其清单键（全限定类型名）。</summary>
             public ulong LayoutHash;
             public string LayoutTypeName = "";

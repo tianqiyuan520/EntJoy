@@ -8,7 +8,20 @@ namespace NativeTranspiler.Analyzer.Common
     {
         public static ExpressionSyntax Unwrap(ExpressionSyntax expression)
         {
-            while (expression is ParenthesizedExpressionSyntax parenthesized) expression = parenthesized.Expression;
+            while (true)
+            {
+                if (expression is ParenthesizedExpressionSyntax parenthesized)
+                {
+                    expression = parenthesized.Expression;
+                    continue;
+                }
+                if (expression is CheckedExpressionSyntax checkedExpression)
+                {
+                    expression = checkedExpression.Expression;
+                    continue;
+                }
+                break;
+            }
             return expression;
         }
 

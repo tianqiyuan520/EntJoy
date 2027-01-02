@@ -81,6 +81,9 @@ namespace EntJoy.ECS
             if (builder.AllEnabled != null)
                 foreach (var ct in builder.AllEnabled)
                     if (!componentTypeRecorder.ContainsKey(ct)) return false;
+            if (builder.Disabled != null)
+                foreach (var ct in builder.Disabled)
+                    if (!componentTypeRecorder.ContainsKey(ct)) return false;
             if (!PassesRelationshipFilter(builder)) return false;
             return PassesSharedFilter(builder);
         }

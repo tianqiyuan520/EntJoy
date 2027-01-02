@@ -170,6 +170,14 @@ namespace EntJoy.ECS
             }
         }
 
+        /// <summary>低层单槽写入后的 Set 通知；使用已写入的槽位值，不持有额外快照。</summary>
+        internal unsafe void DispatchSetObserver(Entity entity, ComponentType type, void* value)
+        {
+            if (_observerCount == 0 || _observers == null || value == null) return;
+            if (_observers.TryGetValue(type.Id, out var registry) && registry.Set.Count != 0)
+                DispatchAdded(registry.Set, &entity, value, 1);
+        }
+
         /// <summary>
         /// 批量派发 Removed（旧值快照语义）。
         /// </summary>

@@ -96,7 +96,7 @@ namespace EntJoy.Collections
             _safety = SafetyHandleManager.Allocate();
             try
             {
-                _buffer = UnsafeUtility.Malloc<T>(size, allocator, _safety.Index);
+                _buffer = UnsafeUtility.MallocOwned<T>(size, allocator, _safety);
             }
             catch
             {
@@ -208,7 +208,7 @@ namespace EntJoy.Collections
                         if (_allocator is Allocator.Temp or Allocator.TempJob)
                             TempAllocator.Free((IntPtr)_buffer, safety);
                         else
-                            UnsafeUtility.Free(_buffer, _allocator);
+                            UnsafeUtility.FreeOwned(_buffer, _allocator, safety);
                     }
                 }
                 _state = NativeArrayState.Disposed;
@@ -285,7 +285,7 @@ namespace EntJoy.Collections
             CheckRead();
             ValidateRange(start, length, _length);
             void* subBuffer = (byte*)_buffer + start * sizeof(T);
-            return new NativeArray<T>(subBuffer, length, _allocator, _safety, NativeArrayState.View, _bufferVersion);
+            return new NativeArray<T>(subBuffer, length, _allocator, _safety, ChildViewState(), _bufferVersion);
         }
 
         /// <summary>将具有相同元素大小且符合目标类型对齐要求的缓冲区借用为另一类型的视图。</summary>
@@ -295,8 +295,17 @@ namespace EntJoy.Collections
             if (sizeof(T) != sizeof(U))
                 throw new InvalidOperationException("类型大小不匹配");
             NativeArray<U>.ValidateExternalBuffer(_buffer, _length);
-            return new NativeArray<U>(_buffer, _length, _allocator, _safety, NativeArrayState.View, _bufferVersion);
+            return new NativeArray<U>(_buffer, _length, _allocator, _safety, ChildViewState(), _bufferVersion);
         }
+
+        // 子视图继承借用能力：BorrowedRead 的切片/重解释仍是只读借用（Access 不再退化成 View/ReadWrite）。
+        private NativeArrayState ChildViewState()
+            => _state switch
+            {
+                NativeArrayState.BorrowedRead => NativeArrayState.BorrowedRead,
+                NativeArrayState.BorrowedWrite => NativeArrayState.BorrowedWrite,
+                _ => NativeArrayState.View,
+            };
 
         // Span 互操作
         /// <summary>

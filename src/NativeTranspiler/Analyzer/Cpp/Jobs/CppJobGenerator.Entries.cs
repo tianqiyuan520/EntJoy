@@ -57,7 +57,6 @@ namespace NativeTranspiler.Analyzer
             MethodDeclarationSyntax methodSyntax, INamedTypeSymbol jobStruct, string indexParamName, bool useFastMath)
         {
             var translator = new CppBatchStatementTranslator(semanticModel, jobStruct, indexParamName, indexParamName, useFastMath);
-            translator.LowerVoidReturns($"goto __scalar_returned_{indexParamName};", markNestedAsUnsupported: false);
             return translator.Translate(methodSyntax.Body);
         }
 
@@ -75,7 +74,6 @@ namespace NativeTranspiler.Analyzer
             }
             var remainderTranslator = new CppBatchStatementTranslator(semanticModel, jobStruct,
                 indexParamName, indexParamName, numeric.UseFastMath);
-            remainderTranslator.LowerVoidReturns("goto __autosimd_scalar_returned_index;", markNestedAsUnsupported: false);
             string remainderBody = remainderTranslator.Translate(methodSyntax.Body);
             if (TryAppendBatchControlFlowAutoSimd(methodSyntax, semanticModel, jobStruct, indexParamName, remainderBody,
                     numeric, allowDirectMathGuard, sb, out var controlFlowReason))
@@ -114,6 +112,9 @@ namespace NativeTranspiler.Analyzer
             // 标量翻译结果也用于 SIMD 的回退及尾部。
             var scalarTranslator = new CppBatchStatementTranslator(semanticModel, jobStruct, indexParamName, indexParamName, numeric.UseFastMath);
             var scalarBody = scalarTranslator.Translate(methodSyntax.Body);
+            var fallbackTranslator = new CppBatchStatementTranslator(semanticModel, jobStruct, indexParamName, indexParamName, numeric.UseFastMath);
+            fallbackTranslator.PatternSwitchLabelScope = "fallback";
+            string fallbackBody = fallbackTranslator.Translate(methodSyntax.Body);
 
             // Execute 中的 return 仅结束当前 index，由立即调用的 lambda 保持语义。
             bool bodyHasReturn = methodSyntax?.Body?.DescendantNodes().OfType<ReturnStatementSyntax>()
@@ -123,27 +124,47 @@ namespace NativeTranspiler.Analyzer
                 bool fallible = SystemMathCall.RequiresScalar(methodSyntax.Body, semanticModel);
                 JobMathGuardPlan? guardPlan = null;
                 if (fallible) TryCollectJobMathGuardPlan(methodSyntax.Body, semanticModel, jobStruct, out guardPlan);
-                bool guarded = guardPlan is { HasGuards: true };
-                if (!fallible || guarded)
+                if (!fallible || guardPlan is { HasGuards: true })
                 {
-                    var vector = guarded ? new StringBuilder() : sb;
+                    var vector = new StringBuilder();
                     if (TryAppendBatchAutoSimdBody(methodSyntax, semanticModel, jobStruct, indexParamName, numeric,
-                            guarded, vector, out var reason))
+                            guardPlan is { HasGuards: true }, vector, out var reason))
                     {
-                        if (guarded)
+                        bool hasMathGuard = guardPlan is { HasGuards: true };
+                        if (hasMathGuard)
+                            AppendJobMathGuard(sb, guardPlan);
+                        string? aliasCondition = AppendBatchAliasGuard(sb, methodSyntax, semanticModel, jobStruct,
+                            indexParamName, guardPlan?.ScannedArrays);
+                        string loopEnd = GetElementLoopEnd(jobStruct, semanticModel, methodSyntax, indexParamName);
+                        StringBuilder ScalarFallback()
                         {
-                            AppendJobMathGuard(sb, guardPlan!);
-                            AppendAt(sb, 1, $"if ({JobMathGuardCondition(guardPlan!)})");
-                            AppendAt(sb, 1, "{");
-                            sb.Append(CodeIndent.Shift(vector.ToString(), 1));
-                            AppendAt(sb, 1, "}");
-                            AppendAt(sb, 1, "else");
-                            AppendAt(sb, 1, "{");
                             var scalar = new StringBuilder();
-                            EmitElementLoop(scalar, indexParamName,
-                                GetElementLoopEnd(jobStruct, semanticModel, methodSyntax, indexParamName), scalarBody, bodyHasReturn);
-                            sb.Append(CodeIndent.Shift(scalar.ToString(), 1));
+                            EmitElementLoop(scalar, indexParamName, loopEnd, fallbackBody, bodyHasReturn);
+                            return scalar;
+                        }
+                        void AppendFallbackElse(int indent)
+                        {
+                            AppendAt(sb, indent, "else");
+                            AppendAt(sb, indent, "{");
+                            sb.Append(CodeIndent.Shift(ScalarFallback().ToString(), indent + 1));
+                            AppendAt(sb, indent, "}");
+                        }
+                        var conditions = new List<string>();
+                        if (hasMathGuard)
+                            conditions.Add(JobMathGuardCondition(guardPlan!));
+                        if (aliasCondition != null)
+                            conditions.Add(aliasCondition);
+                        if (conditions.Count > 0)
+                        {
+                            AppendAt(sb, 1, $"if ({string.Join(" && ", conditions)})");
+                            AppendAt(sb, 1, "{");
+                            sb.Append(CodeIndent.Shift(vector.ToString(), 2));
                             AppendAt(sb, 1, "}");
+                            AppendFallbackElse(1);
+                        }
+                        else
+                        {
+                            sb.Append(vector);
                         }
                         sb.AppendLine("}");
                         sb.AppendLine();
@@ -162,6 +183,36 @@ namespace NativeTranspiler.Analyzer
             EmitElementLoop(sb, indexParamName, GetElementLoopEnd(jobStruct, semanticModel, methodSyntax, indexParamName), scalarBody, bodyHasReturn);
             sb.AppendLine("}");
             sb.AppendLine();
+        }
+
+        private static string? AppendBatchAliasGuard(StringBuilder sb, MethodDeclarationSyntax methodSyntax,
+            SemanticModel semanticModel, INamedTypeSymbol jobStruct, string indexParamName,
+            ISet<ISymbol>? strictAliases = null)
+        {
+            if (methodSyntax.Body == null || methodSyntax.ParameterList.Parameters.Count == 0) return null;
+            if (semanticModel.GetDeclaredSymbol(methodSyntax.ParameterList.Parameters[0]) is not IParameterSymbol indexParam)
+                return null;
+            var guards = SimdBatchAliasAnalysis.Analyze(methodSyntax.Body, semanticModel, jobStruct, indexParam,
+                strictAliases);
+            if (guards.Count == 0) return null;
+            const string conditionName = "__autosimd_aliases_ok";
+            AppendAt(sb, 1, $"const bool {conditionName} =");
+            for (int i = 0; i < guards.Count; i++)
+            {
+                var guard = guards[i];
+                string helper = guard.SameViewSafe ? "ranges_disjoint_or_same_view" : "ranges_disjoint";
+                string leftPtr = guard.LeftIsList
+                    ? $"{guard.Left.Name}.Ptr" : $"{NativeArrayViewAccess.View(guard.Left.Name)}.Data";
+                string leftLen = guard.LeftIsList
+                    ? $"{guard.Left.Name}.Length" : $"{NativeArrayViewAccess.View(guard.Left.Name)}.Length";
+                string rightPtr = guard.RightIsList
+                    ? $"{guard.Right.Name}.Ptr" : $"{NativeArrayViewAccess.View(guard.Right.Name)}.Data";
+                string rightLen = guard.RightIsList
+                    ? $"{guard.Right.Name}.Length" : $"{NativeArrayViewAccess.View(guard.Right.Name)}.Length";
+                AppendAt(sb, 1,
+                    $"    EntJoy::Simd::AutoSimd::{helper}({leftPtr}, {leftLen}, {rightPtr}, {rightLen}){(i == guards.Count - 1 ? ";" : " &&")}");
+            }
+            return conditionName;
         }
 
         private static void AppendSingleBody(INamedTypeSymbol jobStruct, Compilation compilation, StringBuilder sb, bool useFastMath,

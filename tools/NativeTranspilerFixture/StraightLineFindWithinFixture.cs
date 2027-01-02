@@ -21,8 +21,9 @@ public struct SimdStraightLineFindWithinJob : IJobParallelFor
 
     public void Execute(int index)
     {
-        int baseIdx = index * MaxNeighbor;
-        for (int i = 0; i < MaxNeighbor; i++) Results[baseIdx + i] = -1;
+        int baseIdx = index * 2;
+        Results[baseIdx] = -1;
+        Results[baseIdx + 1] = -1;
         float2 q = QueryPositions[index];
         int2 centerCell = (int2)math.floor((q - GridOrigin) * GridResolutionInv);
         centerCell = math.clamp(centerCell, int2.zero, GridDimensions - new int2(1, 1));
@@ -36,12 +37,12 @@ public struct SimdStraightLineFindWithinJob : IJobParallelFor
             for (int iCell = start; iCell < end; iCell++)
             {
                 float2 pos = SortedPositions[iCell];
-                if (math.distancesq(q, pos) <= SquaredRadius)
-                {
-                    Results[baseIdx + found] = HashIndex[iCell].y;
-                    found++;
-                    if (found == MaxNeighbor) return;
-                }
+                if (math.distancesq(q, pos) > SquaredRadius) continue;
+                found += 0;
+                if (found == 0) Results[baseIdx] = HashIndex[iCell].y;
+                else Results[baseIdx + 1] = HashIndex[iCell].y;
+                found++;
+                if (found == 2) return;
             }
         }
         for (int dx = -CellsToLoop; dx <= CellsToLoop; dx++)
@@ -61,12 +62,12 @@ public struct SimdStraightLineFindWithinJob : IJobParallelFor
                 for (int iCell = s; iCell < e; iCell++)
                 {
                     float2 pos = SortedPositions[iCell];
-                    if (math.distancesq(q, pos) <= SquaredRadius)
-                    {
-                        Results[baseIdx + found] = HashIndex[iCell].y;
-                        found++;
-                        if (found == MaxNeighbor) return;
-                    }
+                    if (math.distancesq(q, pos) > SquaredRadius) continue;
+                    found += 0;
+                    if (found == 0) Results[baseIdx] = HashIndex[iCell].y;
+                    else Results[baseIdx + 1] = HashIndex[iCell].y;
+                    found++;
+                    if (found == 2) return;
                 }
             }
         }

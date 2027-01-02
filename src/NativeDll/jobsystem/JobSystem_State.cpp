@@ -628,6 +628,19 @@ namespace JobSystem
     {
         std::atomic<uint64_t> generation{ 2 };   // 偶数 = 可解析（epoch = generation >> 1），奇数 = 回收中
         std::atomic<HandleState*> state{ nullptr };
+        std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    };
+
+    struct HandleSlotGuard
+    {
+        explicit HandleSlotGuard(HandleSlot* slot) noexcept : _slot(slot)
+        {
+            while (_slot->lock.test_and_set(std::memory_order_acquire)) {}
+        }
+        ~HandleSlotGuard() noexcept { _slot->lock.clear(std::memory_order_release); }
+        HandleSlotGuard(const HandleSlotGuard&) = delete;
+        HandleSlotGuard& operator=(const HandleSlotGuard&) = delete;
+        HandleSlot* _slot;
     };
 
     static std::atomic<HandleSlot*> g_handlePages[kHandleMaxPages];
@@ -659,6 +672,9 @@ namespace JobSystem
 
     static std::mutex g_handleMutex;                  // 只保护槽位表：与状态池的锁分开，避免与回收路径互锁
     static std::vector<uint32_t> g_handleFreeSlots;   // 受 g_handleMutex 保护
+#ifdef ENTJOY_TESTING
+    bool g_failHandleSlotBindForTests = false;
+#endif
 
     static HandleSlot* HandleSlotAt(uint32_t index) noexcept
     {
@@ -681,9 +697,24 @@ namespace JobSystem
     }
 
     // 槽位空闲链走 TLS 缓存：绑槽/解绑在创建与回收的热路径上，每次拿全局锁会成为新的争用点。
-    // 缓存上限与状态池同量级；线程退出时槽位随缓存一起失效，页只增不减，不会漏地址。
+    // 缓存上限与状态池同量级；线程退出时必须把缓存归还共享空闲链，否则槽位容量永久泄漏。
     static constexpr size_t kHandleSlotCacheCap = 32;
-    thread_local std::vector<uint32_t> t_handleSlotCache;
+    struct HandleSlotCache
+    {
+        std::vector<uint32_t> entries;
+        ~HandleSlotCache() noexcept
+        {
+            if (entries.empty()) return;
+            try
+            {
+                std::lock_guard<std::mutex> lock(g_handleMutex);
+                for (uint32_t index : entries) g_handleFreeSlots.push_back(index);
+            }
+            catch (...) { /* 进程退出/内存不足：槽位只增不减，宁可少回收也不越过 ABI */ }
+            entries.clear();
+        }
+    };
+    thread_local HandleSlotCache t_handleSlotCache;
 
     static uint32_t PopHandleSlotSlow() noexcept
     {
@@ -700,17 +731,17 @@ namespace JobSystem
 
     static uint32_t PopHandleSlot() noexcept
     {
-        if (t_handleSlotCache.empty()) return PopHandleSlotSlow();
-        const uint32_t index = t_handleSlotCache.back();
-        t_handleSlotCache.pop_back();
+        if (t_handleSlotCache.entries.empty()) return PopHandleSlotSlow();
+        const uint32_t index = t_handleSlotCache.entries.back();
+        t_handleSlotCache.entries.pop_back();
         return index;
     }
 
     static void PushHandleSlot(uint32_t index) noexcept
     {
-        if (t_handleSlotCache.size() < kHandleSlotCacheCap)
+        if (t_handleSlotCache.entries.size() < kHandleSlotCacheCap)
         {
-            try { t_handleSlotCache.push_back(index); return; }
+            try { t_handleSlotCache.entries.push_back(index); return; }
             catch (...) { }
         }
         try
@@ -721,32 +752,50 @@ namespace JobSystem
         catch (...) { /* 归还失败就让该槽退役：宁可用新槽，也不复用旧代次 */ }
     }
 
-    void BindHandleSlot(HandleState* state) noexcept
+    bool BindHandleSlot(HandleState* state) noexcept
     {
+#ifdef ENTJOY_TESTING
+        if (g_failHandleSlotBindForTests) return false;
+#endif
         const uint32_t index = PopHandleSlot();
-        if (index == 0xFFFFFFFFu) return;
+        if (index == 0xFFFFFFFFu) return false;
         HandleSlot* slot = HandleSlotAt(index);
+        HandleSlotGuard guard(slot);
         const uint64_t epoch = slot->generation.load(std::memory_order_relaxed) >> 1;
         state->slotIndex = index;
         state->handleValue = (epoch << kHandleSlotBits) | (static_cast<uint64_t>(index) + 1u);
-        slot->state.store(state, std::memory_order_relaxed);
+        slot->state.store(state, std::memory_order_release);
+        return true;
     }
 
     void DetachHandleSlot(HandleState* state) noexcept
     {
         const uint32_t index = state->slotIndex;
-        state->slotIndex = 0xFFFFFFFFu;
-        state->handleValue = 0;
-        if (index == 0xFFFFFFFFu) return;
+        if (index == 0xFFFFFFFFu)
+        {
+            state->handleValue = 0;
+            return;
+        }
         HandleSlot* slot = HandleSlotAt(index);
-        slot->state.store(nullptr, std::memory_order_relaxed);
-        const uint64_t next = slot->generation.load(std::memory_order_relaxed) + 2;
-        if ((next >> 1) >= kHandleEpochMax)
+        bool retired = false;
+        {
+            HandleSlotGuard guard(slot);
+            // slotIndex/handleValue 的读侧（ResolveHandle/ResolveHandleAndAcquire）都在槽锁内，
+            // 清零必须同锁，否则非原子 handleValue 会与并行解析构成数据竞争。
+            state->slotIndex = 0xFFFFFFFFu;
+            state->handleValue = 0;
+            slot->state.store(nullptr, std::memory_order_release);
+            const uint64_t next = slot->generation.load(std::memory_order_relaxed) + 2;
+            if ((next >> 1) >= kHandleEpochMax)
+                retired = true;
+            else
+                slot->generation.store(next, std::memory_order_release);
+        }
+        if (retired)
         {
             g_handleSlotRetired.fetch_add(1, std::memory_order_relaxed);
             return;   // 墓碑：该槽不再回到空闲链
         }
-        slot->generation.store(next, std::memory_order_release);
         PushHandleSlot(index);
     }
 
@@ -755,8 +804,23 @@ namespace JobSystem
         return state ? reinterpret_cast<void*>(static_cast<uintptr_t>(state->handleValue)) : nullptr;
     }
 
-    // 解析 ABI 句柄：槽位与代次都对上才返回 state，否则返回 nullptr（陈旧/伪造/越界）。
-    HandleState* ResolveHandle(void* raw) noexcept
+    static constexpr uint32_t kHandleLiveTag = 0x4A4F5945u;
+
+    // 在槽锁内验证身份并在锁内取得引用：解析与 AcquireState 之间不能被回收窗口插入。
+    // refCount==0 的 state 可能已进入 RecycleState（尚未拿到槽锁），CAS 会拒绝复活它。
+    static bool TryAcquireStateNoZero(HandleState* state) noexcept
+    {
+        uint32_t rc = state->refCount.load(std::memory_order_relaxed);
+        while (rc != 0 && rc != 0xFFFFFFFFu)
+        {
+            if (state->refCount.compare_exchange_weak(rc, rc + 1,
+                    std::memory_order_acq_rel, std::memory_order_relaxed))
+                return true;
+        }
+        return false;
+    }
+
+    static HandleState* ResolveHandleLocked(void* raw, bool acquire) noexcept
     {
         if (!raw) return nullptr;
         const uint64_t value = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(raw));
@@ -767,15 +831,39 @@ namespace JobSystem
         if (encoded != 0 && index < (pages << kHandlePageBits))
         {
             HandleSlot* slot = HandleSlotAt(index);
-            if ((slot->generation.load(std::memory_order_acquire) >> 1) == epoch)
-                return slot->state.load(std::memory_order_acquire);
+            HandleSlotGuard guard(slot);
+            if ((slot->generation.load(std::memory_order_relaxed) >> 1) == epoch)
+            {
+                HandleState* state = slot->state.load(std::memory_order_relaxed);
+                if (state && state->handleValue == value)
+                {
+                    if (!acquire) return state;
+                    if (state->liveTag.load(std::memory_order_acquire) == kHandleLiveTag &&
+                        TryAcquireStateNoZero(state))
+                        return state;
+                }
+            }
         }
         g_handleStaleResolve.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
-    static constexpr uint32_t kHandleLiveTag = 0x4A4F5945u;
+
+    // 解析 ABI 句柄：槽位与代次都对上才返回 state，否则返回 nullptr（陈旧/伪造/越界）。
+    // 不取得引用，仅供诊断/测试等调用方持有其他保活证据时使用。
+    HandleState* ResolveHandle(void* raw) noexcept
+    {
+        return ResolveHandleLocked(raw, false);
+    }
+
+    // 解析句柄并转移一个 state 引用给调用方（ReleaseState 释放）；旧式 ResolveHandle+AcquireState
+    // 之间若发生最后一次释放，会拿到已回收 state。所有 C ABI 句柄操作都必须走本入口。
+    HandleState* ResolveHandleAndAcquire(void* raw) noexcept
+    {
+        return ResolveHandleLocked(raw, true);
+    }
     HandleState* CreateStateInlinePooled(size_t payloadBytes, void** outPayload)
     {
+        if (outPayload) *outPayload = nullptr;
         const size_t bytes = sizeof(HandleState) + payloadBytes;
         // 池只保 16 字节对齐，而 HandleState 要求 64：多租一行再向上对齐，原始指针留作归还。
         void* raw = JobSystem::ContextMemory::Rent(static_cast<int>(bytes + 64));
@@ -786,10 +874,17 @@ namespace JobSystem
         state->ownsBlock = true;
         state->blockBase = raw;
         state->blockBytes = static_cast<uint32_t>(bytes + 64);
-        if (outPayload) *outPayload = (void*)(reinterpret_cast<unsigned char*>(state) + sizeof(HandleState));
         state->liveTag.store(kHandleLiveTag, std::memory_order_release);
-        BindHandleSlot(state);
+        if (!BindHandleSlot(state))
+        {
+            // 槽位耗尽：在 state 暴露给调度/句柄前失败，避免"已提交却返回空句柄"。
+            state->liveTag.store(0, std::memory_order_relaxed);
+            state->~HandleState();
+            JobSystem::ContextMemory::Return(raw, static_cast<int>(bytes + 64));
+            throw std::bad_alloc();
+        }
         g_liveHandleStates.fetch_add(1, std::memory_order_relaxed);
+        if (outPayload) *outPayload = (void*)(reinterpret_cast<unsigned char*>(state) + sizeof(HandleState));
         return state;
     }
 
@@ -844,7 +939,12 @@ namespace JobSystem
         state->dependency = nullptr;
         state->dependencies.clear();
         state->liveTag.store(kHandleLiveTag, std::memory_order_release);
-        BindHandleSlot(state);
+        if (!BindHandleSlot(state))
+        {
+            state->liveTag.store(0, std::memory_order_relaxed);
+            delete state;
+            throw std::bad_alloc();
+        }
         g_liveHandleStates.fetch_add(1, std::memory_order_relaxed);
         return state;
     }
@@ -991,6 +1091,12 @@ namespace JobSystem
 
     void ConsumeLongBatchBarriers() noexcept
     {
+        // worker 或正在执行 job 的线程绝不能在此同步等另一个长批退役：
+        // barrier 批的剩余令牌可能就在本 worker 的 deque 里（或所有 worker 都在嵌套调度中），
+        // 等待会把执行资源本身占住。延后给主线程/非执行路径（Schedule/Complete 之外的下一次
+        // Schedule、GetStats、Shutdown）消费；barrier 状态由 RegisterLongBatchBarrier 持引用保活。
+        if (ChaseLevScheduler_IsWorkerThread() || IsExecutingJob())
+            return;
         // 无锁短路：长批 barrier 是罕见事件（批墙钟 > 800 µs 才登记），而本函数在每次
         // Schedule/Complete 上都被调用。stale-0 最多让已登记的 barrier 延后到下一次
         // Flush/Shutdown 消费（等价于"没有下一次提交就不消费"），不产生泄漏也不阻塞退役。
@@ -1884,7 +1990,73 @@ namespace JobSystem
     {
         // 进来的句柄是 (代次 | 槽位) 编码值：任一项解析失败即整次合并失败，
         // 不能把陈旧子句柄静默当成"已完成"，否则调用方会拿到一个"看起来成功"的组合句柄。
-        return CombineStates<true>(count, [&](int i) { return ResolveHandle(handles[i]); });
+        // 解析时取引用并在整个合并窗口持有：避免子句柄在 Resolve 与 CombineStates 的
+        // Acquire 之间被最后一个持有者释放/回收。
+        std::vector<HandleState*> acquired;
+        try
+        {
+            acquired.reserve(static_cast<size_t>(count));
+            for (int i = 0; i < count; ++i)
+            {
+                HandleState* state = ResolveHandleAndAcquire(handles[i]);
+                if (!state)
+                {
+                    for (HandleState* ref : acquired) ReleaseState(ref);
+                    return {};
+                }
+                acquired.push_back(state);
+            }
+            JobHandle combined = CombineStates<false>(count, [&](int i) { return acquired[static_cast<size_t>(i)]; });
+            for (HandleState* ref : acquired) ReleaseState(ref);
+            return combined;
+        }
+        catch (...)
+        {
+            for (HandleState* ref : acquired) ReleaseState(ref);
+            throw;
+        }
+    }
+
+    // 原生组合句柄（经 C ABI 创建、再由 C# 公开 NativeJobHandle(IntPtr) 包装）没有
+    // C# 侧 DependencyBlock；把其传递依赖 state 的编码句柄交给托管侧逐个收集异常。
+    // outHandles == nullptr / capacity <= 0 时只返回总数，不取引用。
+    int CollectDependencyHandles(HandleState* root, void** outHandles, int capacity) noexcept
+    {
+        if (!root) return 0;
+        try
+        {
+            std::vector<HandleState*> work;
+            std::vector<HandleState*> unique;
+            for (HandleState* dep : root->dependencies) work.push_back(dep);
+            while (!work.empty())
+            {
+                HandleState* state = work.back();
+                work.pop_back();
+                if (!state) continue;
+                bool seen = false;
+                for (HandleState* existing : unique)
+                {
+                    if (existing == state) { seen = true; break; }
+                }
+                if (seen) continue;
+                unique.push_back(state);
+                for (HandleState* dep : state->dependencies) work.push_back(dep);
+            }
+            if (!outHandles || capacity <= 0) return static_cast<int>(unique.size());
+            int written = 0;
+            for (HandleState* state : unique)
+            {
+                if (written >= capacity) break;
+                void* encoded = EncodeHandle(state);
+                if (!encoded) continue;
+                // 返回给调用方的是一个新的原生引用，调用方用 JobSystem_ReleaseHandle 归还；
+                // 仅在确实写入 outHandles 时取引用。
+                AcquireState(state);
+                outHandles[written++] = encoded;
+            }
+            return written;
+        }
+        catch (...) { return 0; }
     }
 
 } // namespace JobSystem

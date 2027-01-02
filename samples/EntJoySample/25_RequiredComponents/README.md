@@ -4,6 +4,15 @@
 
 本示例通过 `-p:EntJoySampleEntry=EntJoySample.RequiredComponentsSample.RequiredComponentsSample` 选择入口；托管示例可追加 `-p:EnableNativeCompile=false`。
 
+## 运行
+
+从仓库根目录：
+
+```powershell
+dotnet build samples/EntJoySample/EntJoySample.csproj -c Release -p:EnableNativeCompile=false -p:EntJoySampleEntry=EntJoySample.RequiredComponentsSample.RequiredComponentsSample -o artifacts/entjoy-sample/required-components
+dotnet artifacts/entjoy-sample/required-components/EntJoySample.dll
+```
+
 ## 语义
 
 - `Unit` 声明需要 `Position` 与 `Renderable`；创建或添加 `Unit` 时缺失的依赖会以零值加入。

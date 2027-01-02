@@ -37,6 +37,9 @@ namespace NativeTranspiler.Analyzer
             foreach (var field in structSymbol.GetMembers().OfType<IFieldSymbol>()
                 .Where(f => !f.IsStatic && f.CanBeReferencedByName && !f.IsImplicitlyDeclared))
             {
+                if (NativeTranspiler.IsEntJoyContainerNamed(field.Type, Config.UnsafeList))
+                    diagnostics.Add(Diagnostic.Create(UnsafeListNotSupportedError, field.Locations.FirstOrDefault(),
+                        structSymbol.Name, field.Name));
                 if (!IsUnmanagedType(field.Type))
                     diagnostics.Add(Diagnostic.Create(InvalidJobFieldError, field.Locations.FirstOrDefault(), structSymbol.Name, field.Name, field.Type.ToDisplayString()));
             }
@@ -166,6 +169,10 @@ namespace NativeTranspiler.Analyzer
                                 break;
                             }
                             var localType = ResolveLocalType(semanticModel, localDecl);
+                            if (localType != null && NativeTranspiler.IsEntJoyContainerNamed(localType, Config.UnsafeList))
+                                foreach (var v in localDecl.Declaration.Variables)
+                                    diagnostics.Add(Diagnostic.Create(UnsafeListNotSupportedError, v.GetLocation(),
+                                        executeMethod.Name, v.Identifier.Text));
                             if (localType != null && !IsUnmanagedType(localType) && !(isChunkJob && IsAllowedChunkSpanLocal(localDecl, semanticModel)))
                                 foreach (var v in localDecl.Declaration.Variables)
                                     diagnostics.Add(Diagnostic.Create(InvalidLocalVariableTypeError, v.GetLocation(), executeMethod.Name, v.Identifier.Text, localType.ToDisplayString()));
@@ -190,6 +197,12 @@ namespace NativeTranspiler.Analyzer
                             }
                             if (symbolInfo.Symbol is IMethodSymbol calledMethod)
                             {
+                                if (NativeApiSurface.IsSendEvent(calledMethod) && !isChunkJob)
+                                {
+                                    diagnostics.Add(Diagnostic.Create(SendEventRequiresChunkJobError,
+                                        invocation.GetLocation(), executeMethod.Name));
+                                    continue;
+                                }
                                 if (NativeTranspiler.IsNativeHashMap(calledMethod.ContainingType))
                                 {
                                     bool supported = calledMethod.Name == Config.ContainsKey

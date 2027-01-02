@@ -4,6 +4,8 @@
 
 Compares C#, scalar C++, AutoSIMD, and ISPC. Eight groups cover arithmetic, math functions, reduction, branching, Gather, movement, stress, and edge cases, alongside Entity/Chunk checks.
 
+The sample source in this directory is currently fully commented out and is not part of the `EntJoySample` build. Runnable AutoSIMD/ISPC checks live in `tools/NativeTranspilerFixture`.
+
 ## Run
 
 The directory contains benchmark source. Run the scalar C++, AutoSIMD, and ISPC numerical and ECS writeback checks from the repository root:

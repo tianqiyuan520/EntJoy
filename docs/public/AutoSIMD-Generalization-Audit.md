@@ -47,6 +47,8 @@
 3. 属产品覆盖决策而非修正现有形状判断：`IJobParallelForBatch`、`IJobEntity`、非规范索引循环的别名分析。
 4. 保留专用快路径，不要求泛化：固定展开、单表达式 select/blend、静态求和、overlap tail、归约模式选择。
 
+5. 修复后状态（2026-12-31）：A-6 已闭合——所有同一存储的写-写对（含 guarded/masked 保护形态）统一要求双方索引可证明单射，且同索引或仿射地址不相交；无法证明即回退标量，带掩码不再豁免非仿射写对。`math.hash(float2/int2)` 已映射到 `NativeMath.h` 的 C++ 镜像（含 `hashFloatToUint` 转换语义），含 varying 实参调用仍按标量回退处理，未向量化。整数 `/`、`%` 按宿主 C++ 算术语义执行（A-9），不模拟托管 `DivideByZeroException`/`OverflowException`。
+
 ## 验收口径
 
 每项泛化必须同时具备：统一的 IR/状态语义、真实原生 fixture 逐元素对照、Debug 回归、覆盖率变化（如有新增向量化形态）、样例构建和文档同步。形状拒绝后走标量回退仍是合法结果；只有证明其拒绝理由不是必要语义边界时，才把“移除该判断”列为待办。

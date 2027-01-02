@@ -95,7 +95,7 @@ public struct FallibleBatchJob : IJobParallelFor
         Assert.DoesNotContain(result.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
         Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
         Assert.Contains("bool __autosimd_no_abs_overflow = true;", result.Cpp);
-        Assert.Contains("if (__autosimd_no_abs_overflow)", result.Cpp);
+        Assert.Contains("if (__autosimd_no_abs_overflow", result.Cpp);
         Assert.Contains("EntJoy::Mathematics::abs(", result.Cpp);
         Assert.Contains("absSigned<int>", result.Cpp);
         Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", result.Cpp);
@@ -196,7 +196,7 @@ public struct ShortAbsBatchJob : IJobParallelFor
         Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
         Assert.Contains("bool __autosimd_no_abs_overflow_short = true;", result.Cpp);
         Assert.Contains("== (-32767 - 1)", result.Cpp);
-        Assert.Contains("if (__autosimd_no_abs_overflow_short)", result.Cpp);
+        Assert.Contains("if (__autosimd_no_abs_overflow_short", result.Cpp);
         Assert.Contains("EntJoy::Mathematics::abs(", result.Cpp);
         Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", result.Cpp);
     }
@@ -322,7 +322,7 @@ public struct RuntimeRoundBatchJob : IJobParallelFor
         Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
         Assert.Contains("bool __autosimd_runtime_math_ok = true;", result.Cpp);
         Assert.Contains("if (Digits < 0 || Digits > 6) __autosimd_runtime_math_ok = false;", result.Cpp);
-        Assert.Contains("if (__autosimd_runtime_math_ok)", result.Cpp);
+        Assert.Contains("if (__autosimd_runtime_math_ok", result.Cpp);
         Assert.Contains("roundDigits", result.Cpp);
         Assert.DoesNotContain("__ENTJOY_UNSUPPORTED", result.Cpp);
     }

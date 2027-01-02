@@ -24,12 +24,11 @@ public struct FindWithinJobPointer : IJobParallelFor
     public NativeArray<float2> QueryPositions, SortedPositions;
     public NativeArray<int2> HashIndex;
     public NativeList<int2> CellStartEnd;
-    public NativeArray<int> Results;
+    public NativeArray<int> Results, Results2;
 
     public void Execute(int index)
     {
-        int baseIdx = index * MaxNeighbor;
-        for (int i = 0; i < MaxNeighbor; i++) Results[baseIdx + i] = -1;
+        int baseIdx = index * 2;
 
         float2 q = QueryPositions[index];
         int2 centerCell = (int2)math.floor((q - GridOrigin) * GridResolutionInv);
@@ -48,7 +47,7 @@ public struct FindWithinJobPointer : IJobParallelFor
                 {
                     Results[baseIdx + found] = HashIndex[iCell].y;
                     found++;
-                    if (found == MaxNeighbor) return;
+                    if (found == 2) return;
                 }
             }
         }
@@ -72,9 +71,9 @@ public struct FindWithinJobPointer : IJobParallelFor
                     float2 pos = SortedPositions[iCell];
                     if (math.distancesq(q, pos) <= SquaredRadius)
                     {
-                        Results[baseIdx + found] = HashIndex[iCell].y;
+                        Results2[baseIdx + found] = HashIndex[iCell].y;
                         found++;
-                        if (found == MaxNeighbor) return;
+                        if (found == 2) return;
                     }
                 }
             }

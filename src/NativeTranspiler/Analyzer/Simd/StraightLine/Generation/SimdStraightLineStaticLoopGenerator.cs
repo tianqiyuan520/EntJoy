@@ -31,6 +31,11 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             {
                 if (!TryCollectDirectMathGuardSources(loop, originalModel, guardSources))
                     return Reject("fallible math in candidate loop requires scalar execution", out reason);
+                var writtenStorages = SimdStorageFacts.CollectWrittenStorages(loop, originalModel, null);
+                foreach (var sources in guardSources.Values)
+                    foreach (var guardParam in sources)
+                        if (writtenStorages.Contains(guardParam))
+                            return Reject("fallible math guard array is written by the candidate loop; scalar fallback required", out reason);
             }
             if (!IntForLoop.TryAnalyze(loop, originalModel, out var range)
                 || range.Comparison is not (SyntaxKind.LessThanExpression or SyntaxKind.LessThanOrEqualExpression)
@@ -172,6 +177,8 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                     ? analyzed.AliasGuards
                     : SimdLoopModel.AnalyzeStaticAliases(loop, loopSymbol, originalModel,
                         arrayParameters.Cast<ISymbol>().ToArray());
+                if (guardSources.Count > 0)
+                    guards = guards.Select(guard => new SimdAliasGuard(guard.Left, guard.Right, false)).ToList();
                 var disjointParts = SimdGuardEmitter.CppHelperCalls(guards);
                 if (disjointParts.Count == 0)
                 {

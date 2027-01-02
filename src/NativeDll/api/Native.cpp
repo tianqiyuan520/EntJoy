@@ -1,6 +1,7 @@
 #include "Native.h"
 #include "JobSystem.h"
 
+#include <cstdio>
 #include <iostream>
 
 namespace {
@@ -20,13 +21,13 @@ void AddArraysParallelWorker(void* ctx, int index) {
 
 HEAD void CallingConvention Test1()
 {
-    printf("call success\n");
+    std::printf("call success\n");
 }
 
 EXTERNC void CallingConvention TestLog(char* log)
 {
     if (!log) return;
-    printf("%s", log);
+    std::printf("%s", log);
 }
 
 HEAD void CallingConvention AddArrays(double* a, double* b, double* c, int length)

@@ -107,10 +107,16 @@ namespace NativeTranspiler.Analyzer
             "[NativeTranspile] method '{0}' uses unsupported queue operation '{1}'. NativeQueue<T>/NativeRingQueue<T> are read-only views: supported members are Count, Capacity, IsCreated, IsEmpty, NativeRingQueue.IsFull, and TryPeek(out existingLocal).",
             "NativeTranspiler", DiagnosticSeverity.Error, true);
         public static readonly DiagnosticDescriptor UnsupportedNativeListOperationError = new("NT048", "Unsupported NativeList operation in native job",
-            "[NativeTranspile] method '{0}' uses unsupported list operation '{1}'. NativeList<T>/UnsafeList<T> native operations: Add, Insert, RemoveAt, RemoveAtSwapBack, Clear, Resize, EnsureCapacity, TrimExcess, GetUnsafePtr, Length, Capacity and indexing. Dispose, Array/Span views and GetListData remain managed-only.",
+            "[NativeTranspile] method '{0}' uses unsupported list operation '{1}'. NativeList<T> native operations: Add, Insert, RemoveAt, RemoveAtSwapBack, Clear, Resize, EnsureCapacity, TrimExcess, GetUnsafePtr, Length, Capacity and indexing. Dispose, Array/Span views and GetListData remain managed-only.",
             "NativeTranspiler", DiagnosticSeverity.Error, true);
         public static readonly DiagnosticDescriptor UnsupportedContainerAbiError = new("NT049", "Unsupported container ABI shape",
             "[NativeTranspile] method '{0}' cannot use container '{1}' as a return type or ref/out parameter; pass resource containers by value or in",
+            "NativeTranspiler", DiagnosticSeverity.Error, true);
+        public static readonly DiagnosticDescriptor SendEventRequiresChunkJobError = new("NT050", "SendEvent requires an IJobChunk job",
+            "[NativeTranspile] '{0}' uses SendEvent<T>(), but event-buffer bindings and World dispatch exist only for IJobChunk jobs; ordinary IJob/IJobParallelFor/IJobEntity/static methods have no event binding. Move this work to an IJobChunk, or call SendEvent on the main thread.",
+            "NativeTranspiler", DiagnosticSeverity.Error, true);
+        public static readonly DiagnosticDescriptor UnsafeListNotSupportedError = new("NT051", "UnsafeList is not supported in native jobs",
+            "[NativeTranspile] '{0}' uses UnsafeList<T> '{1}'; UnsafeList fields, parameters and locals have no native write binding (only NativeList<T> exposes writable list bindings and NativeArray<T> exposes the read-only view). Use NativeList<T> for writable lists.",
             "NativeTranspiler", DiagnosticSeverity.Error, true);
     }
 }

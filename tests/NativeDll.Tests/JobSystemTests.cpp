@@ -627,6 +627,97 @@ static void TestHandleSlotGenerationRejectsStaleHandle()
     Require(JobSystem::ResolveHandle(nextEncoded) == next, "new handle did not resolve to its state");
     JobSystem::ReleaseState(next);
 }
+
+// P1-3：解析必须取得引用（锁内 CAS），陈旧句柄在回收后不能复活。
+static void TestResolveHandleAndAcquireRetainsState()
+{
+    JobSystem::HandleState* state = JobSystem::CreateState(true);
+    Require(state != nullptr, "CreateState returned null");
+    void* encoded = JobSystem::EncodeHandle(state);
+    Require(encoded != nullptr, "EncodeHandle produced a null handle");
+    JobSystem::HandleState* acquired = JobSystem::ResolveHandleAndAcquire(encoded);
+    Require(acquired == state, "fresh handle did not resolve+acquire");
+    JobSystem::ReleaseState(acquired);
+    Require(JobSystem::ResolveHandle(encoded) == state, "state died while its initial reference was held");
+    JobSystem::ReleaseState(state);
+    Require(JobSystem::ResolveHandleAndAcquire(encoded) == nullptr, "stale handle acquired after recycle");
+}
+
+// J-4：槽位分配失败必须在 state 暴露/发布之前失败，不得产生 handleValue=0 的已提交作业。
+static void TestHandleSlotExhaustionFailsBeforePublishing()
+{
+#ifdef ENTJOY_TESTING
+    const int64_t before = JobSystem::g_liveHandleStates.load(std::memory_order_relaxed);
+    JobSystem::g_failHandleSlotBindForTests = true;
+    bool threw = false;
+    try
+    {
+        JobSystem::HandleState* leaked = JobSystem::CreateState(true);
+        (void)leaked;
+    }
+    catch (const std::bad_alloc&) { threw = true; }
+    catch (...) { }
+    JobSystem::g_failHandleSlotBindForTests = false;
+    Require(threw, "slot exhaustion did not fail CreateState before ownership transfer");
+    Require(JobSystem::g_liveHandleStates.load(std::memory_order_relaxed) == before,
+        "failed CreateState leaked a live state");
+    JobSystem::HandleState* state = JobSystem::CreateState(true);
+    Require(state != nullptr && JobSystem::EncodeHandle(state) != nullptr,
+        "slot allocation did not recover after transient exhaustion");
+    JobSystem::ReleaseState(state);
+#endif
+}
+
+// J-4：内联池路径在槽位绑定失败时同样先回滚 context 与 payload 输出，不发布悬垂指针。
+static void TestInlinePooledHandleSlotExhaustionRollsBack()
+{
+#ifdef ENTJOY_TESTING
+    const int64_t before = JobSystem::g_liveHandleStates.load(std::memory_order_relaxed);
+    JobSystem::g_failHandleSlotBindForTests = true;
+    void* payload = reinterpret_cast<void*>(0x1);
+    bool threw = false;
+    try
+    {
+        JobSystem::HandleState* leaked = JobSystem::CreateStateInlinePooled(64, &payload);
+        (void)leaked;
+    }
+    catch (const std::bad_alloc&) { threw = true; }
+    catch (...) { }
+    JobSystem::g_failHandleSlotBindForTests = false;
+    Require(threw, "slot exhaustion did not fail CreateStateInlinePooled");
+    Require(payload == nullptr, "failed inline pooled create left a dangling payload pointer");
+    Require(JobSystem::g_liveHandleStates.load(std::memory_order_relaxed) == before,
+        "failed inline pooled create leaked a live state");
+
+    void* recoveredPayload = nullptr;
+    JobSystem::HandleState* state = JobSystem::CreateStateInlinePooled(64, &recoveredPayload);
+    Require(state != nullptr && recoveredPayload != nullptr && JobSystem::EncodeHandle(state) != nullptr,
+        "inline pooled create did not recover after transient slot exhaustion");
+    JobSystem::ReleaseState(state);
+#endif
+}
+
+// J-3：worker/执行中线程消费长批 barrier 时不得阻塞等待（延后给主线程安全点）。
+static void TestLongBatchBarrierSkipsExecutingThread()
+{
+    // 先清掉前序用例遗留的已退役 barrier，确保下面只验证本用例注册的一项。
+    JobSystem::ConsumeLongBatchBarriers();
+    JobSystem::HandleState* barrier = JobSystem::CreateState(true);
+    barrier->backendRetired.store(false, std::memory_order_release);
+    JobSystem::RegisterLongBatchBarrier(barrier);
+    JobSystem::EnterExecutionScope();
+    auto start = std::chrono::steady_clock::now();
+    JobSystem::ConsumeLongBatchBarriers();
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    JobSystem::ExitExecutionScope();
+    Require(elapsed < std::chrono::milliseconds(250),
+        "ConsumeLongBatchBarriers blocked while the caller was executing a job");
+
+    barrier->backendRetired.store(true, std::memory_order_release);
+    barrier->backendRetired.notify_all();
+    JobSystem::ConsumeLongBatchBarriers();
+    JobSystem::ReleaseState(barrier); // CreateState 的初始引用；Register 的引用已由 Consume 释放
+}
 void TestCopiedHandleCleansUpOnce()
     {
         constexpr int length = 20'000;
@@ -3446,6 +3537,14 @@ int main()
         std::cout << "PASS ChunkRunElementCoverage\n";
         TestHandleSlotGenerationRejectsStaleHandle();
         std::cout << "PASS HandleSlotGenerationRejectsStaleHandle\n";
+        TestResolveHandleAndAcquireRetainsState();
+        std::cout << "PASS ResolveHandleAndAcquireRetainsState\n";
+        TestHandleSlotExhaustionFailsBeforePublishing();
+        std::cout << "PASS HandleSlotExhaustionFailsBeforePublishing\n";
+        TestInlinePooledHandleSlotExhaustionRollsBack();
+        std::cout << "PASS InlinePooledHandleSlotExhaustionRollsBack\n";
+        TestLongBatchBarrierSkipsExecutingThread();
+        std::cout << "PASS LongBatchBarrierSkipsExecutingThread\n";
         TestStaleHandlesAreCountedNotIgnored();
         std::cout << "PASS StaleHandlesAreCountedNotIgnored\n";
         TestCombineRejectsStaleChildHandle();

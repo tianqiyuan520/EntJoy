@@ -4,10 +4,15 @@
     <TargetFramework>net8.0</TargetFramework>
     <Nullable>disable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- NativeDll.dll 由 tools/NativeDllCore 的 CMake 构建产出（Windows）。默认为 CI windows-test 使用的 Release 输出；
+         可用 -p:EntJoyNativeDllPath=<path> 指向其他构建目录。 -->
+    <EntJoyNativeDllPath Condition="'$(EntJoyNativeDllPath)' == ''">$(MSBuildThisFileDirectory)..\..\tools\NativeDllCore\build\Release\NativeDll.dll</EntJoyNativeDllPath>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\EntJoy.Jobs\EntJoy.Jobs.csproj" />
-    <None Include="..\..\tools\NativeDllCore\build-local\Release\NativeDll.dll"
-          CopyToOutputDirectory="PreserveNewest" Link="NativeDll.dll" />
+    <None Include="$(EntJoyNativeDllPath)" CopyToOutputDirectory="PreserveNewest" Link="NativeDll.dll" Condition="Exists('$(EntJoyNativeDllPath)')" />
   </ItemGroup>
+  <Target Name="EntJoyRequireNativeDll" BeforeTargets="Build" Condition="!Exists('$(EntJoyNativeDllPath)')">
+    <Error Text="JobConfigPrecedence needs NativeDll.dll at '$(EntJoyNativeDllPath)'. Build tools/NativeDllCore first (cmake -S tools/NativeDllCore -B tools/NativeDllCore/build -A x64; cmake --build tools/NativeDllCore/build --config Release) or pass -p:EntJoyNativeDllPath=&lt;path&gt;." />
+  </Target>
 </Project>

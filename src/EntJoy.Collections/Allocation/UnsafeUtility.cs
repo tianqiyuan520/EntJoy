@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -16,6 +16,26 @@ namespace EntJoy.Collections
 
         internal static T* Malloc<T>(int size, Allocator allocator, int safetyHandleIndex = -1) where T : unmanaged
             => (T*)Malloc(size, allocator, safetyHandleIndex, ValueAlignment<T>.Bytes);
+
+        internal static ulong OwnerToken(in AtomicSafetyHandle safety)
+            => ((ulong)(uint)safety.Index << 32) | (uint)safety.Version;
+
+        /// <summary>通过安全句柄派生的 owner token 分配；Persistent 块在分配器中登记 owner，释放时校验。</summary>
+        internal static T* MallocOwned<T>(int size, Allocator allocator, in AtomicSafetyHandle safety) where T : unmanaged
+        {
+            if (allocator == Allocator.Persistent)
+                return (T*)PersistentAllocator.AllocOwned(size, ValueAlignment<T>.Bytes, OwnerToken(safety));
+            return Malloc<T>(size, allocator, safety.Index);
+        }
+
+        /// <summary>按 owner token 释放 Persistent 块；返回 false 表示 token 陈旧/不匹配（未释放新拥有者）。</summary>
+        internal static bool FreeOwned(void* buffer, Allocator allocator, in AtomicSafetyHandle safety)
+        {
+            if (buffer == null) return true;
+            if (allocator == Allocator.Persistent)
+                return PersistentAllocator.FreeOwned(buffer, OwnerToken(safety));
+            return false;
+        }
 
         private static void* Malloc(int size, Allocator allocator, int safetyHandleIndex, int alignment)
         {

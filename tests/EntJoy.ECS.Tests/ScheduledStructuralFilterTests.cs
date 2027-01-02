@@ -222,6 +222,7 @@ namespace EntJoy.ECS.Tests
         public void NativeRawChunksReceiveSubmissionTimeStructuralMasksAndRebuildOnChange()
         {
             TestBackend.EnsureInitialized();
+            if (!TestBackend.IsNative) return;
             using var world = new World("NativeRawStructuralChunks");
             World.DefaultWorld = world;
             var em = world.EntityManager;
@@ -260,6 +261,7 @@ namespace EntJoy.ECS.Tests
         public void NativeRawEntityBatchUsesTheSamePrecomputedStructuralMasks()
         {
             TestBackend.EnsureInitialized();
+            if (!TestBackend.IsNative) return;
             using var world = new World("NativeRawStructuralEntityBatch");
             World.DefaultWorld = world;
             var em = world.EntityManager;

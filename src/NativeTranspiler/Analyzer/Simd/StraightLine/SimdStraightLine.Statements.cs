@@ -139,6 +139,8 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                     var condition = LowerExpression(branch.Condition, allowMask: true);
                     if (condition == null) return null;
                     if (condition.Type.IsScalar && condition.Type.Base == SimdStraightLineBaseKind.Bool)
+                        MarkScalarReadsBeforePromotion(branch.Condition);
+                    if (condition.Type.IsScalar && condition.Type.Base == SimdStraightLineBaseKind.Bool)
                     {
                         var savedLocals = new Dictionary<ILocalSymbol, SimdStraightLineType>(_locals, SymbolEqualityComparer.Default);
                         _scalarBranchDepth++;

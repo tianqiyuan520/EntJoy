@@ -76,7 +76,7 @@ class Program
             // ═══════════════════════════════════════════════════════
             Console.WriteLine("\n── Part B: NativeJobScheduler (C# → C++) ──");
             try { NativeStressTests.RunAll(_timeoutSec, _longMode, _workers, _contractsOnly, _mainThreadAssist); }
-            finally { EntJoy.JobSystem.NativeJobScheduler.Shutdown(); }
+            finally { JobScheduler.Shutdown(); }
             NativeStressTests.VerifyDrained();
         }
 

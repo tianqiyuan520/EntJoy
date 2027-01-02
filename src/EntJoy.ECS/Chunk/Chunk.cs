@@ -27,6 +27,7 @@ namespace EntJoy.ECS
 
         public Archetype Archetype => Meta.Archetype;
         public readonly int EntityCount => _entityCount;
+        internal long StructuralVersion => _lease == null ? 0 : Volatile.Read(ref _lease.StructuralVersion);
         public int Capacity => Meta.EntityCapacity;
         public int TotalSize => Meta.TotalSize;
         public int ComponentCount => Meta.ComponentCount;
@@ -91,6 +92,7 @@ namespace EntJoy.ECS
             ((Entity*)((byte*)MemoryBlock + EntityArrayOffset))[slot] = entity;
             InitializeSlot(slot);
             _entityCount = slot + 1;
+            BumpStructuralVersion();
         }
 
         // 首次使用的槽位由构造时的整块清零保证为零；复用过的槽位要逐列再清。
@@ -165,6 +167,7 @@ namespace EntJoy.ECS
             }
 
             _entityCount = last;
+            BumpStructuralVersion();
         }
 
         private void DisposeSlotComponents(int slot, bool continueOnDisposeError)
@@ -235,8 +238,21 @@ namespace EntJoy.ECS
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public ref T GetComponent<T>(int entityIndex, int componentIndex) where T : struct
+        /// <summary>只读逐实体访问；可写访问只允许经 Archetype/EntityManager 的受控写入口。</summary>
+        public ref readonly T GetComponent<T>(int entityIndex, int componentIndex) where T : struct
         {
+            ref readonly var value = ref GetComponentStorage<T>(entityIndex, componentIndex);
+            if (Meta.RelationColumns[componentIndex])
+                throw new InvalidOperationException(
+                    "Relationship columns require GetComponentReadOnly; change values through EntityManager or DeferredCommandBuffer.");
+            return ref value;
+        }
+
+        /// <summary>受控写入口：仅供 Archetype 的写 API 使用，包含关系列/可写访问校验。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ref T GetComponentWritable<T>(int entityIndex, int componentIndex) where T : struct
+        {
+            ComponentTypeManager.CheckWritableAccess<T>();
             ref var value = ref GetComponentStorage<T>(entityIndex, componentIndex);
             if (Meta.RelationColumns[componentIndex])
                 throw new InvalidOperationException(
@@ -251,6 +267,7 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal ref T GetComponentUnchecked<T>(int entityIndex, int componentIndex) where T : struct
         {
+            ComponentTypeManager.CheckWritableAccess<T>();
             if (Meta.Archetype.Types[componentIndex].IsShared)
                 throw new NotSupportedException("Shared components have no per-entity column.");
             if (Meta.RelationColumns[componentIndex])
@@ -282,6 +299,8 @@ namespace EntJoy.ECS
         public ref Entity GetEntity(int entityIndex)
         {
             ValidateView();
+            if ((uint)entityIndex >= (uint)_entityCount)
+                throw new IndexOutOfRangeException($"Entity index {entityIndex} out of range (count={_entityCount}).");
             return ref ((Entity*)((byte*)MemoryBlock + EntityArrayOffset))[entityIndex];
         }
 
@@ -300,7 +319,11 @@ namespace EntJoy.ECS
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int GetComponentOffset(int componentIndex) => Meta.ComponentOffsets[componentIndex];
+        public int GetComponentOffset(int componentIndex)
+        {
+            ValidateView();
+            return Meta.ComponentOffsets[componentIndex];
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ulong* GetEnableBitMapPointer(int componentIndex)
@@ -313,7 +336,7 @@ namespace EntJoy.ECS
 
         // 块被回收后租约失效，所有副本一起拒绝访问；零值 Chunk 没有租约，同样视为不可用。
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private readonly void ValidateView()
+        internal readonly void ValidateView()
         {
             if (_lease != null && _lease.Alive) return;
             throw new ObjectDisposedException(
@@ -323,6 +346,11 @@ namespace EntJoy.ECS
 
         // 块内存被回收时由 Archetype 调用：只置租约失效，副本的后续访问由 ValidateView 拒绝。
         internal void InvalidateLease() => _lease.Alive = false;
+
+        private void BumpStructuralVersion()
+        {
+            if (_lease != null) Interlocked.Increment(ref _lease.StructuralVersion);
+        }
 
         // 不经实体数校验的位图字指针：追加时槽位下标等于当前实体数，两种校验在此都不成立。
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -469,6 +497,8 @@ namespace EntJoy.ECS
         public bool IsEntityChanged(int entityIndex)
         {
             ValidateView();
+            if ((uint)entityIndex >= (uint)_entityCount)
+                throw new IndexOutOfRangeException($"Entity index {entityIndex} out of range (count={_entityCount}).");
             ulong* bitMap = ChangedBitMask();
             if (bitMap == null) return false;
             return (bitMap[entityIndex >> 6] & (1UL << (entityIndex & 63))) != 0;
@@ -479,6 +509,8 @@ namespace EntJoy.ECS
         public void MarkEntityChanged(int entityIndex)
         {
             ValidateView();
+            if ((uint)entityIndex >= (uint)_entityCount)
+                throw new IndexOutOfRangeException($"Entity index {entityIndex} out of range (count={_entityCount}).");
             ulong* bitMap = ChangedBitMask();
             if (bitMap == null) return;
             bitMap[entityIndex >> 6] |= 1UL << (entityIndex & 63);

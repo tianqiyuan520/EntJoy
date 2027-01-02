@@ -297,7 +297,7 @@ namespace NativeTranspiler.Analyzer
                 bindingsCode = bindingsCode.Replace(BindingsGenerator.FingerprintPlaceholder, $"0x{fingerprint}UL");
                 CodeGenIo.WriteAllTextWithRetry(Path.Combine(outputDir, abiFile),
                     "#include <cstdint>\n#include \"NativeEcsLayouts.h\"\n"
-                    + "\nGENERATED_API uint32_t CALLINGCONVENTION NativeTranspiled_GetAbiVersion() { return 8u; }\n"
++ "\nGENERATED_API uint32_t CALLINGCONVENTION NativeTranspiled_GetAbiVersion() { return 10u; }\n"
                     + "GENERATED_API int CALLINGCONVENTION NativeTranspiled_GetChunkContextHeaderSize() { return (int)sizeof(__EntJoyChunkContextHeader); }\n"
                     + "GENERATED_API uint64_t CALLINGCONVENTION NativeTranspiled_GetChunkContextHeaderLayoutFingerprint() { return __EntJoyChunkContextHeaderFingerprint(); }\n"
                     + "GENERATED_API uint64_t CALLINGCONVENTION NativeTranspiled_GetEcsLayout(int index) { return EntJoy::EcsLayouts::fingerprint(index); }\n"

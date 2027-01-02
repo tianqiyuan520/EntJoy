@@ -38,7 +38,8 @@ namespace EntJoy.Collections
         {
             dst = default;
             if (!src.IsCreated) return;
-            var copy = new NativeReference<T>(src.Value, src._value.AllocatorKind);
+            // 独立拷贝恒用 Persistent：源可能是 Temp/TempJob 宿主，帧末会被 TempAllocator 回收。
+            var copy = new NativeReference<T>(src.Value, Allocator.Persistent);
             dst = copy;
         }
 
@@ -55,7 +56,15 @@ namespace EntJoy.Collections
             T value = default;
             NativeSnapshotCodec.Read(reader, ref value);
             var restored = new NativeReference<T>(value, Allocator.Persistent);
-            _value.Dispose();
+            try
+            {
+                _value.Dispose();
+            }
+            catch
+            {
+                restored.Dispose();
+                throw;
+            }
             _value = restored._value;
         }
     }

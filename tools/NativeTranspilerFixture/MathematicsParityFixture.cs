@@ -58,6 +58,36 @@ public struct MathematicsDoubleCppJob : IJobParallelFor
     }
 }
 
+[NativeTranspile]
+public struct MathematicsHashJob : IJobParallelFor
+{
+    public NativeArray<float2> FloatInput;
+    public NativeArray<int2> IntInput;
+    public NativeArray<uint> FloatHash, IntHash, AsUint;
+    public void Execute(int index)
+    {
+        FloatHash[index] = math.hash(FloatInput[index]);
+        IntHash[index] = math.hash(IntInput[index]);
+        AsUint[index] = math.asuint(FloatInput[index].x);
+    }
+}
+
+[NativeTranspile]
+public struct MathematicsRoundBoundaryJob : IJobParallelFor
+{
+    public NativeArray<float> Input, Digits2, AwayFromZero, ToEven, ToZero, Floor, Ceil;
+    public void Execute(int index)
+    {
+        float v = Input[index];
+        Digits2[index] = MathF.Round(v, 2);
+        AwayFromZero[index] = MathF.Round(v, 2, MidpointRounding.AwayFromZero);
+        ToEven[index] = MathF.Round(v, 2, MidpointRounding.ToEven);
+        ToZero[index] = MathF.Round(v, 2, MidpointRounding.ToZero);
+        Floor[index] = MathF.Round(v, 2, MidpointRounding.ToNegativeInfinity);
+        Ceil[index] = MathF.Round(v, 2, MidpointRounding.ToPositiveInfinity);
+    }
+}
+
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct MathematicsSimdJob : IJobParallelFor
 {
@@ -513,6 +543,9 @@ internal static unsafe class MathematicsParityFixture
         using var systemTranscendental = new NativeArray<float2>(count);
         using var integralInput = new NativeArray<int2>(count);
         using var integralOutput = new NativeArray<int2>(count);
+        using var floatHash = new NativeArray<uint>(count);
+        using var intHash = new NativeArray<uint>(count);
+        using var asUint = new NativeArray<uint>(count);
         Span<float2> inputValues = input.AsSpan(), otherValues = other.AsSpan();
         Span<int2> integralValues = integralInput.AsSpan();
         var random = new Random(26993);
@@ -576,6 +609,56 @@ internal static unsafe class MathematicsParityFixture
             CheckDouble(library);
             CheckDoubleSimd(library);
             CheckDoubleChunk();
+            var hashJob = new MathematicsHashJob
+            {
+                FloatInput = input, IntInput = integralInput,
+                FloatHash = floatHash, IntHash = intHash, AsUint = asUint,
+            };
+            var runHash = (delegate* unmanaged[Cdecl]<void*, int, int, void>)GeneratedExports.RangeKernel<MathematicsHashJob>(library);
+            runHash(&hashJob, 0, count);
+            for (int i = 0; i < count; i++)
+            {
+                if (floatHash[i] != math.hash(input[i]))
+                    throw new InvalidOperationException($"Math hash(float2) mismatch at {i}: {floatHash[i]} != {math.hash(input[i])}.");
+                if (intHash[i] != math.hash(integralInput[i]))
+                    throw new InvalidOperationException($"Math hash(int2) mismatch at {i}: {intHash[i]} != {math.hash(integralInput[i])}.");
+                if (asUint[i] != math.asuint(input[i].x))
+                    throw new InvalidOperationException($"Math asuint mismatch at {i}: {asUint[i]} != {math.asuint(input[i].x)}.");
+            }
+            Console.WriteLine("PASS: math.hash/asuint C++ parity.");
+
+            float[] roundBoundaries =
+            [
+                1.005f, 1.015f, 2.675f, 0.125f, 0.135f, -1.005f, -2.675f, -0.125f,
+                1.2345678f, 1234567.8f, 1e8f, -1e8f, 1e8f + 64f, -1e8f - 64f,
+                float.MaxValue, float.Epsilon, -float.Epsilon, 3.1415927f, 99.995f, -99.995f,
+            ];
+            using var roundInput = new NativeArray<float>(roundBoundaries.Length);
+            using var roundDigits2 = new NativeArray<float>(roundBoundaries.Length);
+            using var roundAway = new NativeArray<float>(roundBoundaries.Length);
+            using var roundEven = new NativeArray<float>(roundBoundaries.Length);
+            using var roundZero = new NativeArray<float>(roundBoundaries.Length);
+            using var roundFloor = new NativeArray<float>(roundBoundaries.Length);
+            using var roundCeil = new NativeArray<float>(roundBoundaries.Length);
+            roundBoundaries.AsSpan().CopyTo(roundInput.AsSpan());
+            var roundJob = new MathematicsRoundBoundaryJob
+            {
+                Input = roundInput, Digits2 = roundDigits2, AwayFromZero = roundAway, ToEven = roundEven,
+                ToZero = roundZero, Floor = roundFloor, Ceil = roundCeil,
+            };
+            var runRound = (delegate* unmanaged[Cdecl]<void*, int, int, void>)GeneratedExports.RangeKernel<MathematicsRoundBoundaryJob>(library);
+            runRound(&roundJob, 0, roundBoundaries.Length);
+            for (int i = 0; i < roundBoundaries.Length; i++)
+            {
+                float v = roundBoundaries[i];
+                CompareRoundBits(roundDigits2[i], MathF.Round(v, 2), "digits2", i);
+                CompareRoundBits(roundAway[i], MathF.Round(v, 2, MidpointRounding.AwayFromZero), "away", i);
+                CompareRoundBits(roundEven[i], MathF.Round(v, 2, MidpointRounding.ToEven), "even", i);
+                CompareRoundBits(roundZero[i], MathF.Round(v, 2, MidpointRounding.ToZero), "zero", i);
+                CompareRoundBits(roundFloor[i], MathF.Round(v, 2, MidpointRounding.ToNegativeInfinity), "floor", i);
+                CompareRoundBits(roundCeil[i], MathF.Round(v, 2, MidpointRounding.ToPositiveInfinity), "ceil", i);
+            }
+            Console.WriteLine("PASS: MathF.Round exact boundary parity.");
         }
         finally { NativeLibrary.Free(library); }
 
@@ -644,6 +727,13 @@ internal static unsafe class MathematicsParityFixture
                 throw new InvalidOperationException(
                     $"{typeof(T).Name}: {operation} at {i}, expected {expected:R}, actual {actual:R}.");
             }
+        }
+
+        static void CompareRoundBits(float actual, float expected, string mode, int index)
+        {
+            if (float.IsNaN(actual) && float.IsNaN(expected)) return;
+            if (BitConverter.SingleToInt32Bits(actual) != BitConverter.SingleToInt32Bits(expected))
+                throw new InvalidOperationException($"MathF.Round {mode} mismatch at {index}: expected {expected:R}, actual {actual:R}.");
         }
     }
 

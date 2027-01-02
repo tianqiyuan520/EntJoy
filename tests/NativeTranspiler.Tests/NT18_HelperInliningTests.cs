@@ -40,10 +40,13 @@ namespace InlineProbe {
             var result = Emit("");
             var transform = ReadHelper(result, "Transform");
             var chain = ReadHelper(result, "Chain");
-            Assert.Contains("static __forceinline int SharpNative_InlineProbe_Helpers_Transform(", transform);
-            Assert.Contains("static __forceinline int SharpNative_InlineProbe_Helpers_Chain(", chain);
+            Assert.Contains("#if defined(_MSC_VER)\nstatic __forceinline", transform);
+            Assert.Contains("static inline __attribute__((always_inline))", transform);
+            Assert.Contains("int SharpNative_InlineProbe_Helpers_Transform(", transform);
+            Assert.Contains("#if defined(_MSC_VER)\nstatic __forceinline", chain);
+            Assert.Contains("static inline __attribute__((always_inline))", chain);
+            Assert.Contains("int SharpNative_InlineProbe_Helpers_Chain(", chain);
             Assert.Contains("SharpNative_InlineProbe_Helpers_Transform(x)", chain);
-            Assert.DoesNotContain("always_inline", transform + chain);
             Assert.DoesNotContain("GENERATED_API", transform + chain);
             Assert.Contains("EJ_BATCH_ALWAYS_INLINE", result.Cpp);
         }
@@ -59,7 +62,10 @@ namespace InlineProbe {
             Assert.Contains("#if defined(_MSC_VER)\nstatic __forceinline", helper);
             Assert.Contains("static inline __attribute__((always_inline))", helper);
             Assert.DoesNotContain("noinline", helper);
-            Assert.Contains("static __forceinline int SharpNative_InlineProbe_Helpers_Chain(", ReadHelper(result, "Chain"));
+            var chain = ReadHelper(result, "Chain");
+            Assert.Contains("#if defined(_MSC_VER)\nstatic __forceinline", chain);
+            Assert.Contains("static inline __attribute__((always_inline))", chain);
+            Assert.Contains("int SharpNative_InlineProbe_Helpers_Chain(", chain);
         }
 
         [Theory]

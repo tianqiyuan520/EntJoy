@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using EntJoy.Collections;
 
 namespace EntJoy.ECS
@@ -65,25 +66,6 @@ namespace EntJoy.ECS
                 ref var entityInfoRef = ref GetAliveInfoRef(entity);
                 var arch = entityInfoRef.Archetype;
                 arch.SetRaw(entityInfoRef.ChunkIndex, entityInfoRef.SlotInChunk, componentType, value);
-
-                // Observer：Set（写入后派发，NewValue 用写入值；v1 不提供 OldValue；count=1）
-                if (_observerCount > 0 && _observers != null)
-                {
-                    var compTypeForObs = ComponentTypeManager.GetComponentType(componentType);
-                    if (_observers.TryGetValue(compTypeForObs.Id, out var reg) && reg.Set.Count > 0)
-                    {
-                        var valueHandle = GCHandle.Alloc(value, GCHandleType.Pinned);
-                        try
-                        {
-                            // Set 桶复用 DispatchAdded（新值语义）
-                            DispatchAdded(reg.Set, &entity, (void*)valueHandle.AddrOfPinnedObject(), 1);
-                        }
-                        finally
-                        {
-                            valueHandle.Free();
-                        }
-                    }
-                }
             }
         }
 
@@ -173,6 +155,46 @@ namespace EntJoy.ECS
                 int componentIndex = RequireComponentIndex<T>(info.Archetype, entity);
                 info.Archetype.ChunkListInternal[info.ChunkIndex].SetComponentEnabled(componentIndex, info.SlotInChunk, enabled);
             }
+        }
+
+        /// <summary>
+        /// 查询视图（ComponentLookup）的启用位写入：与结构变更共用操作门，等待相关 Job 后持结构锁写入。
+        /// 不占用查询迭代租约，因此 QueryForEach 回调内仍可修改启用位。
+        /// </summary>
+        internal void SetComponentEnabledForLookup(Entity entity, ComponentType type, bool enabled)
+        {
+            CheckDisposed();
+            if (_threadSafe) Monitor.Enter(_structuralOperationLock);
+            try
+            {
+                if (!JobBookkeepingIdle()) CompleteEntityJobs(entity);
+                if (_threadSafe) Monitor.Enter(_structuralLock);
+                try
+                {
+                    ref var info = ref GetAliveInfoRef(entity);
+                    if (!info.Archetype.TryGetComponentTypeIndex(type, out int componentIndex))
+                        throw new InvalidOperationException($"Entity {entity} does not have component {type.Type.Name}.");
+                    info.Archetype.ChunkListInternal[info.ChunkIndex].SetComponentEnabled(componentIndex, info.SlotInChunk, enabled);
+                }
+                finally
+                {
+                    if (_threadSafe) Monitor.Exit(_structuralLock);
+                }
+            }
+            finally
+            {
+                if (_threadSafe) Monitor.Exit(_structuralOperationLock);
+            }
+        }
+
+        /// <summary>
+        /// 可写 lookup 访问前等待该实体的活动作业完成。ref 返回后结构锁无法跨越调用方写入，
+        /// 因此只串行化“等待+定位”；并发结构变更仍由调用方遵守主线程契约。
+        /// </summary>
+        internal void PrepareComponentLookupWrite(Entity entity)
+        {
+            CheckDisposed();
+            if (!JobBookkeepingIdle()) CompleteEntityJobs(entity);
         }
 
         /// <summary>读取 enableable 组件的启用状态；实体不含该组件或组件不可 enable 时抛出。</summary>

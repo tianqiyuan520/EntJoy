@@ -36,7 +36,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             {
                 var overlap = CanOverlapTail(method);
                 body = new SimdStraightLineCppPrinter().Print(method);
-            overlapBody = overlap ? new SimdStraightLineCppPrinter().Print(method, "index < autosimdVectorEnd") : "";
+            overlapBody = overlap ? new SimdStraightLineCppPrinter().Print(method, $"{indexParamName} < autosimdVectorEnd") : "";
             }
             catch (System.Exception exception)
             {
@@ -150,9 +150,9 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             AppendAt(sb, 1, "if (autosimdVectorEnd > __startIndex)");
             AppendAt(sb, 1, "{");
             AppendAt(sb, 2, "simd_value<int> autosimdLaneBase = simd_value<int>::sequence(0, g_simdWidthInt);");
-            AppendAt(sb, 2, "for (int autosimdOffset = __startIndex; autosimdOffset < autosimdVectorEnd; autosimdOffset += g_simdWidthInt)");
+            AppendAt(sb, 2, $"for (int autosimdOffset = __startIndex; autosimdOffset < autosimdVectorEnd; autosimdOffset += g_simdWidthInt)");
             AppendAt(sb, 2, "{");
-            AppendAt(sb, 3, "simd_value<int> index = autosimdLaneBase + autosimdOffset;");
+            AppendAt(sb, 3, $"simd_value<int> {indexParamName} = autosimdLaneBase + autosimdOffset;");
             sb.Append(CodeIndent.Shift(body, 3));
             AppendAt(sb, 2, "}");
             AppendAt(sb, 1, "}");
@@ -161,26 +161,27 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                 AppendAt(sb, 1, "// AutoSIMD overlap-tail: recompute the tail in the last full-width vector; finished lanes are masked");
                 AppendAt(sb, 1, "if (autosimdFullWidth && __count >= g_simdWidthInt && autosimdVectorEnd < __startIndex + __count)");
                 AppendAt(sb, 1, "{");
-                AppendAt(sb, 2, "simd_value<int> index = simd_value<int>::sequence(__startIndex + __count - g_simdWidthInt, g_simdWidthInt);");
+                AppendAt(sb, 2, $"simd_value<int> {indexParamName} = simd_value<int>::sequence(__startIndex + __count - g_simdWidthInt, g_simdWidthInt);");
                 sb.Append(CodeIndent.Shift(overlapBody, 2));
                 AppendAt(sb, 1, "}");
             }
 
-            string doneLabel = $"__scalar_returned_{indexParamName}";
             if (overlapTail)
             {
                 AppendAt(sb, 1, "if (!autosimdFullWidth || __count < g_simdWidthInt)");
                 AppendAt(sb, 1, "{");
             }
-            AppendAt(sb, overlapTail ? 2 : 1, $"for (int {indexParamName} = autosimdVectorEnd; {indexParamName} < __startIndex + __count; ++{indexParamName})");
-            AppendAt(sb, overlapTail ? 2 : 1, "{");
+            int loopIndent = overlapTail ? 2 : 1;
+            AppendAt(sb, loopIndent, $"for (int {indexParamName} = autosimdVectorEnd; {indexParamName} < __startIndex + __count; ++{indexParamName})");
+            AppendAt(sb, loopIndent, "{");
+            if (hasReturn) AppendAt(sb, loopIndent + 1, "[&]() {");
             foreach (var line in scalarRemainderBody.Split('\n'))
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                AppendAt(sb, overlapTail ? 3 : 2, line.TrimEnd());
+                AppendAt(sb, loopIndent + (hasReturn ? 2 : 1), line.TrimEnd());
             }
-            if (hasReturn) AppendAt(sb, overlapTail ? 3 : 2, $"{doneLabel}: ;");
-            AppendAt(sb, overlapTail ? 2 : 1, "}");
+            if (hasReturn) AppendAt(sb, loopIndent + 1, "}();");
+            AppendAt(sb, loopIndent, "}");
             if (overlapTail) AppendAt(sb, 1, "}");
             return sb.ToString();
         }

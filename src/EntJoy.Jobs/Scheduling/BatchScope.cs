@@ -153,6 +153,8 @@ namespace EntJoy.JobSystem
         public JobHandle[] Submit()
         {
             if (_disposed) throw new ObjectDisposedException(nameof(BatchScope));
+            // 线程契约先于任何幂等返回：封批后的跨线程 Submit 也必须被拒绝，不能返回缓存句柄。
+            EnsureOwner();
             if (_abandoned) throw new InvalidOperationException("Batch was rolled back after a failed submit; create a new BatchScope.");
             if (_sealed)
             {
@@ -161,7 +163,6 @@ namespace EntJoy.JobSystem
                     throw new InvalidOperationException("BatchScope was submitted with SubmitSingleHandle(); use that handle or CompleteAll().");
                 return _handles ?? Array.Empty<JobHandle>();
             }
-            EnsureOwner();
 
             if (!_native)
             {
@@ -180,12 +181,13 @@ namespace EntJoy.JobSystem
                 return handles;
             }
             _handleOut = new IntPtr[_count];
+            int submitted;
             try
             {
                 fixed (NativeJobCore.NativeJobBatchDesc* descPtr = _items)
                 fixed (IntPtr* outPtr = _handleOut)
                 {
-                    NativeJobCore.JobSystem_ScheduleBatch(descPtr, _count, outPtr);
+                    submitted = NativeJobCore.JobSystem_ScheduleBatch(descPtr, _count, outPtr);
                 }
             }
             catch
@@ -201,6 +203,45 @@ namespace EntJoy.JobSystem
             {
                 // native Schedule 内部已对依赖 Acquire；此处释放 C# 侧 retain（防依赖句柄提前释放）
                 ReleaseDependencyLeases();
+            }
+
+            if (submitted != _count)
+            {
+                // 部分/全部拒绝：native 返回的是实际成功提交数。已提交项等待完成后再抛，
+                // 未提交项回收 context；整批按失败处理，避免调用方把 default 句柄当成正常作业。
+                // 先收敛所有权状态：后续逐项等待/回收即便抛错，Dispose 也不会再次归还已由 native 接管的 context。
+                int total = _count;
+                var items = _items;
+                var handleOut = _handleOut;
+                _ownershipTransferred = true;
+                _count = 0;
+                _abandoned = true;
+                _handles = Array.Empty<JobHandle>();
+                Exception firstFailure = null;
+                int accepted = 0;
+                for (int i = 0; i < total; i++)
+                {
+                    if (handleOut[i] != IntPtr.Zero)
+                    {
+                        accepted++;
+                        try
+                        {
+                            var acceptedHandle = new JobHandle(new NativeJobHandle(handleOut[i]));
+                            acceptedHandle.Complete();
+                        }
+                        catch (Exception failure) { firstFailure ??= failure; }
+                    }
+                    else
+                    {
+                        try { ReleaseOwnedContext(items[i]); }
+                        catch (Exception failure) { firstFailure ??= failure; }
+                    }
+                }
+                var partial = new InvalidOperationException(
+                    $"BatchScope submission was rejected partially: {accepted}/{total} job(s) accepted.");
+                if (firstFailure != null)
+                    throw new AggregateException("One or more jobs in the partially submitted batch failed.", firstFailure, partial);
+                throw partial;
             }
 
             // 走到这里才表示 native 接管了 context：此前任何路径仍由 Dispose 回收。

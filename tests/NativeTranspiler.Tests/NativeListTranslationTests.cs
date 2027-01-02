@@ -7,6 +7,39 @@ namespace NativeTranspiler.Tests
     public class NativeListTranslationTests
     {
         [Fact]
+        public void UnsafeListFieldIsRejectedWithNT051()
+        {
+            var result = GeneratorHarness.EmitFor(@"using NativeTranspiler; using EntJoy.JobSystem; using EntJoy.Collections;
+[NativeTranspile(AutoSIMD = AutoSIMD.Disabled)]
+public struct UnsafeListFieldJob : IJob
+{
+    public UnsafeList<int> Items;
+    public void Execute() { }
+}");
+            Assert.True(result.Diagnostics.Any(d => d.Id == "NT051"
+                && d.Severity == DiagnosticSeverity.Error
+                && d.GetMessage().Contains("Items")), result.DiagnosticSummary);
+        }
+
+        [Fact]
+        public void UnsafeListParameterAndLocalAreRejectedWithNT051()
+        {
+            var result = GeneratorHarness.EmitFor(@"using NativeTranspiler; using EntJoy.Collections;
+public static class UnsafeListProbe
+{
+    [NativeTranspile]
+    public static void Run(UnsafeList<int> items)
+    {
+        UnsafeList<int> local = default;
+        int len = local.Length;
+    }
+}");
+            var messages = result.Diagnostics.Where(d => d.Id == "NT051").Select(d => d.GetMessage()).ToArray();
+            Assert.Contains(messages, text => text.Contains("items"));
+            Assert.Contains(messages, text => text.Contains("local"));
+        }
+
+        [Fact]
         public void SupportedNativeListOperationsEmitUnsafeListCalls()
         {
             var result = GeneratorHarness.EmitFor(@"using NativeTranspiler; using EntJoy.JobSystem; using EntJoy.Collections;

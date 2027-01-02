@@ -35,6 +35,10 @@ namespace NativeTranspiler.Analyzer
         /// </summary>
         private string TranslateElementAccess(ElementAccessExpressionSyntax elementAccess, bool asScalarIndex)
         {
+            var accessType = SymbolHelper.GetBoundType(_semanticModel, elementAccess)?.SpecialType ?? SpecialType.None;
+            if (accessType is (SpecialType.System_Int64 or SpecialType.System_UInt64
+                or SpecialType.System_IntPtr or SpecialType.System_UIntPtr))
+                return $"/*{UnsupportedMarkers.Expr}SIMD_Int64Element*/ 0";
             // Resolve NativeArray type via _jobStruct symbol (avoid semantic model in source gen context)
             bool isNativeArray = false;
             string elemCppType = "float";
@@ -91,6 +95,10 @@ namespace NativeTranspiler.Analyzer
                     return $"(({elemCppType}*){baseExpr}.Ptr)[{indexExpr}]";
                 }
             }
+
+            if (isNativeArray && elemCppType is ("long long" or "unsigned long long" or "long" or "unsigned long"
+                or "intptr_t" or "uintptr_t"))
+                return $"/*{UnsupportedMarkers.Expr}SIMD_Int64Element*/ 0";
 
             // 向量 load/gather 只支持 float/int（n_load_ps / n_load_epi32 / gather）。
             //   byte / uint 等窄或宽元素、以及不可向量化的基址 → 退回标量下标读。
@@ -167,9 +175,12 @@ namespace NativeTranspiler.Analyzer
                         return $"simd_value<int>{{ n_load_epi32((const int*)({baseExpr}) + {pointerOffset}) }}";
                 }
 
-                // SIMD gather
+                // SIMD gather：屏蔽执行只读取活动 lane，零长度数组上的非活动 lane 不得触发越界 gather。
+                bool maskedGather = !_currentMask.IsAllTrue;
                 if (SimdVectorTypes.IsFloat2(elemCppType))
                 {
+                    if (maskedGather)
+                        return $"simd_value<EntJoy::Mathematics::float2>::gather({baseExpr}, {safeIdx}, {_currentMask})";
                     if (safeIdx != indexExpr)
                     {
                 string tidx = $"__clamped_index_{_labelCounter++}";
@@ -179,18 +190,30 @@ namespace NativeTranspiler.Analyzer
                     return $"simd_value<EntJoy::Mathematics::float2>{{ simd_value<float>::gathf({baseExpr}, {safeIdx}.v), simd_value<float>::gathfy({baseExpr}, {safeIdx}.v) }}";
                 }
                 if (SimdVectorTypes.IsInt2(elemCppType))
-                    return $"simd_value<EntJoy::Mathematics::int2>::gather({baseExpr}, {safeIdx})";
+                    return maskedGather
+                        ? $"simd_value<EntJoy::Mathematics::int2>::gather({baseExpr}, {safeIdx}, {_currentMask})"
+                        : $"simd_value<EntJoy::Mathematics::int2>::gather({baseExpr}, {safeIdx})";
                 // uint2 与 int2 同寄存器布局：gather 按位重新解释指针即可（元素内容不变）。
                 if (SimdVectorTypes.IsUint2(elemCppType))
-                    return $"simd_value<EntJoy::Mathematics::int2>::gather((const EntJoy::Mathematics::int2*){baseExpr}, {safeIdx})";
+                    return maskedGather
+                        ? $"simd_value<EntJoy::Mathematics::int2>::gather((const EntJoy::Mathematics::int2*){baseExpr}, {safeIdx}, {_currentMask})"
+                        : $"simd_value<EntJoy::Mathematics::int2>::gather((const EntJoy::Mathematics::int2*){baseExpr}, {safeIdx})";
                 if (elemCppType == "float")
-                    return $"simd_value<float>::gathf({baseExpr}, {safeIdx}.v)";
+                    return maskedGather
+                        ? $"simd_value<float>::gather({baseExpr}, {safeIdx}.v, {_currentMask})"
+                        : $"simd_value<float>::gathf({baseExpr}, {safeIdx}.v)";
                 if (elemCppType == "int")
-                    return $"simd_value<int>::gather({baseExpr}, {safeIdx})";
+                    return maskedGather
+                        ? $"simd_value<int>::gather({baseExpr}, {safeIdx}, {_currentMask})"
+                        : $"simd_value<int>::gather({baseExpr}, {safeIdx})";
                 // uint 的 gather 走同一套 32 位整数收集；指针按 int* 重新解释，位模式不变。
                 if (elemCppType == "unsigned int")
-                    return $"simd_value<int>::gather((const int*)({baseExpr}), {safeIdx})";
-                return $"simd_value<float>::gathf({baseExpr}, {safeIdx}.v)";
+                    return maskedGather
+                        ? $"simd_value<int>::gather((const int*)({baseExpr}), {safeIdx}, {_currentMask})"
+                        : $"simd_value<int>::gather((const int*)({baseExpr}), {safeIdx})";
+                return maskedGather
+                    ? $"simd_value<float>::gather({baseExpr}, {safeIdx}.v, {_currentMask})"
+                    : $"simd_value<float>::gathf({baseExpr}, {safeIdx}.v)";
             }
 
             // 窄整数（u8/s8/u16/s16）连续访问：一次扩宽 load 取 8/16 个元素，替代逐 lane 读。
@@ -216,7 +239,7 @@ namespace NativeTranspiler.Analyzer
                 // 由写入侧（EmitElementStore）与兜底判定共同保证不出错。
                 if (elemCppType == "float2" || elemCppType == "int2"
                     || (!IsBuiltinScalarElem(elemCppType) && TextScan.FindSubstring(elemCppType, "::") >= 0))
-                    return $"{baseExpr}[{LaneAt(idxVar, "0")}]";
+                    return $"/*{UnsupportedMarkers.Expr}SIMD_UnvectorizableElementRead*/ 0";
 
                 string elemPtr = $"(({elemCppType}*)({baseExpr}))";
                 string resVar = $"__gv_{_labelCounter++}";
@@ -247,7 +270,7 @@ namespace NativeTranspiler.Analyzer
             //     详见 docs  的设计修正。
             if (indexKind >= VarKind.Varying)
             {
-                indexExpr = LaneAt(indexExpr, "0");
+                return $"/*{UnsupportedMarkers.Expr}SIMD_VaryingScalarElementRead*/ 0";
             }
             return $"{baseExpr}[{indexExpr}]";
         }
@@ -458,14 +481,14 @@ namespace NativeTranspiler.Analyzer
         private string GatherStructFieldScalar(string array, string structure, string field, string index,
             string fieldType, int stride, int componentOffset)
         {
+            string safe = !_currentMask.IsAllTrue
+                ? $"simd_min(simd_max({index}, simd_value<int>(0)), simd_value<int>::broadcast({ArrayLength(array)} - 1))"
+                : index;
             if (fieldType is "unsigned char" or "signed char" or "short" or "unsigned short" or "bool")
             {
                 if (componentOffset != 0)
                     return $"/*{UnsupportedMarkers.Expr}SIMD_StructFieldType*/ 0";
-                string safeNarrow = !_currentMask.IsAllTrue
-                    ? $"simd_min(simd_max({index}, simd_value<int>(0)), simd_value<int>::broadcast({ArrayLength(array)} - 1))"
-                    : index;
-                return $"entjoy_gather_field<{fieldType}, int>((const {fieldType}*)(&{ArrayData(array)}[0].{field}), {safeNarrow}, {_currentMask}, sizeof({structure}))";
+                return $"entjoy_gather_field<{fieldType}, int>((const {fieldType}*)(&{ArrayData(array)}[0].{field}), {safe}, {_currentMask}, sizeof({structure}))";
             }
             bool integer = fieldType == "int" || fieldType == "unsigned int"
                 || SimdVectorTypes.IsInt2(fieldType) || SimdVectorTypes.IsUint2(fieldType);
@@ -476,11 +499,11 @@ namespace NativeTranspiler.Analyzer
             string pointerElem = SimdVectorTypes.IsUint2(fieldType) ? SimdVectorTypes.Int2 : fieldType;
             string scalar = integer ? "int" : "float";
             string gather = integer ? "n_gather_epi32" : "n_gather_ps";
-            string safe = !_currentMask.IsAllTrue
-                ? $"simd_min(simd_max({index}, simd_value<int>(0)), simd_value<int>::broadcast({ArrayLength(array)} - 1))" : index;
             string pointer = $"(const {scalar}*)(&{ArrayData(array)}[0].{field})";
             if (componentOffset != 0)
                 pointer = $"(({pointer}) + {componentOffset})";
+            if (!_currentMask.IsAllTrue)
+                return $"entjoy_gather_field<{scalar}, {scalar}>({pointer}, {safe}, {_currentMask}, sizeof({structure}))";
             string scale = stride is 1 or 2 or 4 or 8 ? $"sizeof({structure})" : "1";
             string offsets = scale == "1" ? $"n_mullo_epi32({CppIntegerSemantics.MemberOperand(safe)}.v, n_set1_epi32(sizeof({structure})))" : $"{CppIntegerSemantics.MemberOperand(safe)}.v";
             return $"simd_value<{scalar}>{{ {gather}<{scale}>({pointer}, {offsets}) }}";

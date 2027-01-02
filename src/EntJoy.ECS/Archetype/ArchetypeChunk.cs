@@ -9,14 +9,15 @@ namespace EntJoy.ECS
     {
         private readonly Chunk _chunk;
         private readonly int _count;
+        private readonly long _structuralVersion;
         private readonly QueryReadState _readState;
-        private readonly bool _trusted;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal ArchetypeChunk(Chunk chunk)
         {
             _chunk = chunk;
             _count = chunk.MemoryBlock != 0 ? chunk.EntityCount : 0;
+            _structuralVersion = chunk.StructuralVersion;
             if (NativeJobScheduler.IsExecutingJob)
             {
                 // Registered Job dependencies protect this chunk; unrelated archetypes may change.
@@ -24,7 +25,6 @@ namespace EntJoy.ECS
                 return;
             }
             bool relationships = chunk.MemoryBlock != 0 && chunk.Archetype.HasRelationships;
-            _trusted = false;
             _readState = new QueryReadState(chunk.MemoryBlock != 0 ? chunk.Archetype.Owner : null, relationships);
         }
 
@@ -34,8 +34,8 @@ namespace EntJoy.ECS
         {
             _chunk = chunk;
             _count = chunk.MemoryBlock != 0 ? chunk.EntityCount : 0;
+            _structuralVersion = chunk.StructuralVersion;
             _readState = readState;
-            _trusted = true;
         }
 
         public int Count
@@ -67,7 +67,10 @@ namespace EntJoy.ECS
         {
             if (_chunk.MemoryBlock == nint.Zero)
                 throw new InvalidOperationException("ArchetypeChunk is not initialized (default constructed or chunk was disposed).");
-            if (!_trusted) _readState.Validate();
+            _chunk.ValidateView();
+            if (_chunk.StructuralVersion != _structuralVersion)
+                throw new InvalidOperationException("Chunk contents changed since this ArchetypeChunk was captured; re-acquire it from a fresh query.");
+            _readState.Validate();
             _chunk.Archetype.CheckReadable();
         }
 

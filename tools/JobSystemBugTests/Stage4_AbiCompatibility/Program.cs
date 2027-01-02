@@ -17,7 +17,7 @@ unsafe static class Program
                     throw new Exception("ABI export missing");
                 uint version = ((delegate* unmanaged[Cdecl]<uint>)ptr)();
                 // 与 NativeJobCore.ExpectedJobSystemAbiVersion 一致。
-                if (version != 5) throw new Exception($"ABI version {version}");
+                if (version != 7) throw new Exception($"ABI version {version}");
                 Console.WriteLine("PASS ABI version"); passed++;
             }
             finally { NativeLibrary.Free(dll); }

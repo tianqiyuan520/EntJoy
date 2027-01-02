@@ -189,6 +189,9 @@ namespace NativeTranspiler.Analyzer
                 string iSuffix = i < 0 ? "m" + (-(long)i).ToString() : i.ToString();
                 string contLabel = $"__unr_cont_{_labelCounter++}_{iSuffix}";
 
+                AppendLine("{");
+                _indent++;
+
                 // Reset mask for each iteration
                 _currentMask = savedMask;
                 string bodyMask = "";
@@ -216,11 +219,11 @@ namespace NativeTranspiler.Analyzer
                         EnsureNamedCurrentMask();
                         AppendLine($"{_currentMask} = {_currentMask} & ~{_returnedMaskVar};");
                     }
-                    // Jump to the unrolled loop's exit label when all lanes have returned.
-                    //   exitLabel (which would skip the post_mask init above → UB).
-                    //   __simd_exit is always emitted by the batch loop generator.
-                    _gotoTargets.Add("__simd_exit");
-                    AppendLine($"if (!{_currentMask}.any_true()) {{ goto __simd_exit; }}");
+                    // All remaining lanes left this iteration set; skip the rest of the unrolled
+                    // loop but still run statements after the loop for lanes that broke (not
+                    // returned). Jumping to __simd_exit would skip that post-loop code.
+                    _gotoTargets.Add(exitLabel);
+                    AppendLine($"if (!{_currentMask}.any_true()) {{ goto {exitLabel}; }}");
                 }
 
                 // Broadcast the iteration value
@@ -270,6 +273,8 @@ namespace NativeTranspiler.Analyzer
                     if (_gotoTargets.Contains(contLabel))
                         AppendLine($"{contLabel}: ;");
                 }
+                _indent--;
+                AppendLine("}");
             }
 
             _currentMask = savedMask;
@@ -278,6 +283,8 @@ namespace NativeTranspiler.Analyzer
             //   - NO lanes returned → default store writes 777 for all lanes (post_mask = all lanes)
             if (!_returnedMaskVar.IsEmpty)
             {
+                AppendLine("{");
+                _indent++;
                 // Compute non-returned lanes mask (for the default store)
                 if (savedMask.IsAllTrue)
                 {
@@ -290,13 +297,13 @@ namespace NativeTranspiler.Analyzer
                     EnsureNamedCurrentMask();
                     AppendLine($"{_currentMask} = {_currentMask} & ~{_returnedMaskVar};");
                 }
-                // Skip default store ONLY when ALL lanes returned (post_mask is empty).
-                //   The goto is from AFTER post_mask init, so no UB.
-                //   `__returned_0.any_true()` = at least one lane returned;
-                //   when the k-loop exits and post_mask is all-false, ALL lanes returned.
-                //   (If post_mask has lanes → some didn't return → they need the default store.)
+                // Skip the default store when every lane has returned. The post-mask
+                // stays in its own block so the goto exits a scope instead of bypassing
+                // an initialization in the label's scope.
                 _gotoTargets.Add(exitLabel);
                 AppendLine($"if ({_returnedMaskVar}.any_true() && !{_currentMask}.any_true()) {{ goto {exitLabel}; }}");
+                _indent--;
+                AppendLine("}");
             }
             if (hasBreak)
                 AppendLine($"{exitLabel}: ;");

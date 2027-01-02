@@ -152,6 +152,7 @@ namespace EntJoy::Simd::Scalar {
         using Math = MathForType;
         using Base::Base;
         using Base::operator=;
+        using Base::self;
 
   template<typename Tarr>
   static Derived gathf(const Tarr* base, n_int idx) {
@@ -576,8 +577,20 @@ inline T entjoy_unsigned_right_shift_assign(T& target, U shift) {
     return target;
 }
 template<typename T, typename U>
+inline T entjoy_div_assign(T& target, U rhs) {
+    if constexpr (std::is_integral_v<T> && std::is_integral_v<U>
+        && (std::is_signed_v<T> != std::is_signed_v<U>))
+        target = static_cast<T>(static_cast<long long>(target) / static_cast<long long>(rhs));
+    else
+        target /= rhs;
+    return target;
+}
+template<typename T, typename U>
 inline T entjoy_mod_assign(T& target, U rhs) {
-    if constexpr (std::is_floating_point_v<T>)
+    if constexpr (std::is_integral_v<T> && std::is_integral_v<U>
+        && (std::is_signed_v<T> != std::is_signed_v<U>))
+        target = static_cast<T>(static_cast<long long>(target) % static_cast<long long>(rhs));
+    else if constexpr (std::is_floating_point_v<T>)
         target = static_cast<T>(std::fmod(target, rhs));
     else
         target = static_cast<T>(target % rhs);
@@ -591,6 +604,15 @@ inline simd_value<float> entjoy_simd_fmod(simd_value<float> a, simd_value<float>
         vr[i] = std::fmod(va[i], vb[i]);
     return simd_value<float>{ n_load_ps(vr) };
 }
+inline simd_value<float> operator%(simd_value<float> a, simd_value<float> b) {
+    return entjoy_simd_fmod(a, b);
+}
+inline simd_value<float> operator%(simd_value<float> a, float b) {
+    return entjoy_simd_fmod(a, simd_value<float>(b));
+}
+inline simd_value<float> operator%(float a, simd_value<float> b) {
+    return entjoy_simd_fmod(simd_value<float>(a), b);
+}
 
 // ============================================================
 // simd_value<int>
@@ -601,6 +623,7 @@ namespace EntJoy::Simd::Scalar {
         using Base = Value<Derived, int>;
         using Base::Base;
         using Base::operator=;
+        using Base::v;
 
         static Derived sequence(int base) {
             int tmp[kMaxSimdWidth];
@@ -770,6 +793,15 @@ namespace EntJoy::Simd::Rules {
 // Type-specific SIMD operations: unsigned integer modulo
 // ============================================================
 
+inline simd_value<float> simd_convert_u32_to_float(simd_value<int> value) {
+    int lanes[NSIMD_WIDTH];
+    float converted[NSIMD_WIDTH];
+    value.store(lanes);
+    for (int i = 0; i < NSIMD_WIDTH; ++i)
+        converted[i] = static_cast<float>(static_cast<unsigned int>(lanes[i]));
+    return simd_value<float>::load(converted);
+}
+
 /// <summary>
 /// Narrow-integer truncation in the vector domain: 对应 C# 的 (byte)/(sbyte)/(ushort)/(short)。
 /// 值仍以 int32 lane 承载，截断 + 符号扩展在这里做，避免把 simd 值 C 风格转型成标量。
@@ -854,7 +886,8 @@ inline simd_value<int> simd_mod_u32(simd_value<int> x, unsigned int d) {
 template<typename TField, typename TOut>
 inline simd_value<TOut> entjoy_gather_field(const TField* base, simd_value<int> index, simd_mask active, int stride)
 {
-    static_assert(std::is_integral_v<TField> && std::is_integral_v<TOut>);
+    static_assert((std::is_integral_v<TField> && std::is_integral_v<TOut>)
+        || (std::is_floating_point_v<TField> && std::is_floating_point_v<TOut>));
     int indices[NSIMD_WIDTH];
     TOut values[NSIMD_WIDTH]{};
     index.store(indices);

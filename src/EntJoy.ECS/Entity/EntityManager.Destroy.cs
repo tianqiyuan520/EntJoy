@@ -226,7 +226,7 @@ namespace EntJoy.ECS
             ClearLocateB(entity.Id);
             PushRecycled(entity);
             InvalidateStructuralQueries();
-            if (!_relationIndex.IsEmpty || archetype.HasRelationships) InvalidateRelationshipQueries();
+            InvalidateRelationshipQueries();
             if (notifications != null)
                 foreach (var notification in notifications) CommitRelationNotification(notification);
         }

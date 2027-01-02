@@ -65,10 +65,10 @@ namespace EntJoy.ECS
                 var disabled = filter.Disabled ?? Array.Empty<ComponentType>();
                 EnabledColumns = new int[enabled.Length + disabled.Length];
                 for (int i = 0; i < enabled.Length; i++)
-                    EnabledColumns[i] = archetype.GetComponentTypeIndex(enabled[i]);
+                    EnabledColumns[i] = archetype.TryGetComponentTypeIndex(enabled[i], out int enabledColumn) ? enabledColumn : -1;
                 for (int i = 0; i < disabled.Length; i++)
                 {
-                    int column = archetype.GetComponentTypeIndex(disabled[i]);
+                    int column = archetype.TryGetComponentTypeIndex(disabled[i], out int disabledColumn) ? disabledColumn : -1;
                     EnabledColumns[enabled.Length + i] = column < 0 ? -1 : -(column + 2);
                 }
 
@@ -183,6 +183,9 @@ namespace EntJoy.ECS
     /// <summary>运行时与生成枚举器共用的 Chunk 游标；调用方以查询租约保护遍历，并在结果访问时校验借用状态。</summary>
     public unsafe struct QueryTraversalCursor
     {
+        // 测试用故障注入：游标构造入口消耗一次并抛出，验证调用方的租约清理。
+        internal static int ConstructionFailureCount;
+
         private readonly QueryTraversalPlan _plan;
         private readonly QueryTraversalPlan.TraversalSnapshot _snapshot;
         private readonly object _sharedValue;
@@ -222,6 +225,11 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public QueryTraversalCursor(EntityQuery query, QueryBuilder builder, ComponentType[] columns)
         {
+            if (ConstructionFailureCount > 0)
+            {
+                ConstructionFailureCount--;
+                throw new InvalidOperationException("Injected QueryTraversalCursor construction failure.");
+            }
             var manager = query.EntityManager;
             _plan = query.GetTraversalPlan(columns);
             // 游标固定迭代构造时的快照：之后别的线程刷新 plan 不会改变本次遍历看到的数据。

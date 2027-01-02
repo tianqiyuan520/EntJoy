@@ -20,8 +20,27 @@ namespace EntJoy.Collections
         private UnsafeList<T>* _listData;   // 指向堆上数据的指针
         private AtomicSafetyHandle _safety;
 
-        public int Length => HasLiveStorage ? _listData->Length : 0;
-        public int Capacity => HasLiveStorage ? _listData->Capacity : 0;
+        /// <summary>当前逻辑长度。已创建且安全句柄存活时参与作业读写声明检查；未创建/已释放返回 0。</summary>
+        public int Length
+        {
+            get
+            {
+                if (!HasLiveStorage) return 0;
+                SafetyHandleManager.CheckReadAndThrow(_safety);
+                return _listData->Length;
+            }
+        }
+
+        /// <summary>当前容量。已创建且安全句柄存活时参与作业读写声明检查；未创建/已释放返回 0。</summary>
+        public int Capacity
+        {
+            get
+            {
+                if (!HasLiveStorage) return 0;
+                SafetyHandleManager.CheckReadAndThrow(_safety);
+                return _listData->Capacity;
+            }
+        }
         public bool IsCreated => HasLiveStorage;
         private bool HasLiveStorage => _listData != null && SafetyHandleManager.IsLive(_safety);
 
@@ -39,12 +58,12 @@ namespace EntJoy.Collections
             _listData = null;
             try
             {
-                _listData = UnsafeUtility.Malloc<UnsafeList<T>>(sizeof(UnsafeList<T>), allocator, _safety.Index);
+                _listData = UnsafeUtility.MallocOwned<UnsafeList<T>>(sizeof(UnsafeList<T>), allocator, _safety);
                 *_listData = new UnsafeList<T>(initialCapacity, allocator);
             }
             catch
             {
-                if (_listData != null) UnsafeUtility.Free(_listData, allocator);
+                if (_listData != null) UnsafeUtility.FreeOwned(_listData, allocator, _safety);
                 SafetyHandleManager.Release(ref _safety);
                 throw;
             }
@@ -79,6 +98,12 @@ namespace EntJoy.Collections
             }
         }
 
+        /// <summary>
+        /// 返回堆上 <see cref="UnsafeList{T}"/> 控制块地址。这是调度绑定/原生互操作入口：
+        /// 不登记作业读声明、不做主线程冲突检查（调度阶段必须在依赖作业仍写入时取得地址）。
+        /// 宿主在其他线程已登记读写声明期间解引用前，必须先 Complete 相关作业；需要被检查的访问请用
+        /// 索引器、<see cref="AsArray"/>、<see cref="AsSpan"/> 或 <see cref="Clone"/>。
+        /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
         public UnsafeList<T>* GetListData()
         {
@@ -158,6 +183,10 @@ namespace EntJoy.Collections
             return NativeArray<T>.CreateView(data->Ptr, data->Length, _safety, data->Allocator, data->BufferVersion);
         }
 
+        /// <summary>
+        /// 返回当前元素缓冲区地址。与 <see cref="GetListData"/> 一样是裸指针逃逸口：
+        /// 只校验存活，不登记作业访问/不做冲突检查（绑定在调度阶段取地址）。解引用前由调用方保证作业已完成。
+        /// </summary>
         public void* GetUnsafePtr() => EnsureCreated()->Ptr;
 
         /// <summary>返回可写 Span 并登记写声明（Span 可写，按写入对待）。只读用途用 <see cref="AsReadOnlySpan"/>。</summary>
@@ -183,6 +212,7 @@ namespace EntJoy.Collections
         public NativeList<T> Clone()
         {
             if (!IsCreated) return default;
+            SafetyHandleManager.CheckReadAndThrow(_safety);
             int length = _listData->Length;
             var copy = new NativeList<T>(_listData->Capacity, Allocator.Persistent);
             try
@@ -236,6 +266,8 @@ namespace EntJoy.Collections
             long highest = int.MaxValue / Math.Max(1, Unsafe.SizeOf<T>());
             if (length < 0 || length > highest)
                 throw new InvalidDataException("Invalid NativeList snapshot length.");
+            NativeSnapshotCodec.ValidateAllocation(reader, length, Unsafe.SizeOf<T>(),
+                (long)length * Unsafe.SizeOf<T>(), "NativeList snapshot");
             var restored = new NativeList<T>(length, Allocator.Persistent);
             try
             {
@@ -269,10 +301,12 @@ namespace EntJoy.Collections
         {
             if (_listData == null) return;
 
+            var safety = _safety;
             if (SafetyHandleManager.Release(ref _safety))
             {
+                var allocator = _listData->Allocator;
                 _listData->Dispose();
-                UnsafeUtility.Free(_listData, _listData->Allocator);
+                UnsafeUtility.FreeOwned(_listData, allocator, safety);
             }
             _listData = null;
         }

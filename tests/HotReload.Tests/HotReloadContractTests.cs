@@ -10,6 +10,7 @@ namespace HotReload.Tests
     /// 热重载契约门禁（不需要原生构建/编译器）：重载结果的契约 + 监视器的检测与排队语义。
     /// 真换模块不在这里覆盖，由 `tools/HotReloadProbe` 的 p1-7 / p2 / p4 承担。
     /// </summary>
+    [Collection("HotReloadNative")]
     public class HotReloadContractTests : IDisposable
     {
         private readonly string _dir;

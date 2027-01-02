@@ -6,6 +6,8 @@ namespace EntJoy.Collections
     /// <summary>
     /// 宿主单线程写的原生集合；只读 Job 可并发查询。元素按原始字节哈希和比较，
     /// 填充字节必须稳定；实现复用 NativeHashMap&lt;T, byte&gt; 的开放寻址表与生命周期。
+    /// 与 <c>NativeHashMap&lt;K,V&gt;</c> 相同：相等性按位（<c>-0.0</c> 与 <c>+0.0</c>、不同 NaN payload、
+    /// 不同 padding 字节都不相等），元素构造必须让全部字节稳定。
     /// </summary>
     public struct NativeHashSet<T> : IDisposable
         where T : unmanaged
@@ -18,6 +20,7 @@ namespace EntJoy.Collections
 
         public NativeHashSet(int initialCapacity, Allocator allocator = Allocator.Persistent)
         {
+            NativeHashKeyDiagnostics.WarnIfRisky<T>();
             _map = new NativeHashMap<T, byte>(initialCapacity, allocator);
         }
 

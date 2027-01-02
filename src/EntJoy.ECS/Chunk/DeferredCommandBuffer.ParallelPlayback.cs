@@ -65,6 +65,7 @@ namespace EntJoy.ECS
                 return;
             }
             if (!manager.TryGetComponentPointer(entity, typeId, size, out void* target)) return;
+            ComponentTypeManager.DestroyComponentValue(new ComponentType(typeId), target);
             Buffer.MemoryCopy(payload, target, size, size);
             manager.MarkComponentWritten(entity, typeId);
         }

@@ -165,6 +165,39 @@ if (args.Length > 0 && args[0] == "jobs")
     finally { NativeJobScheduler.Shutdown(); }
     return 0;
 }
+if (args.Length > 0 && args[0] == "autosimd-sanitizer")
+{
+    try
+    {
+        GuardedElementFixture.Run();
+        UserColumnFixture.Run();
+        ListViewFixture.Run();
+        TranslationSemanticsFixture.Run();
+        IrScalarInductionFixture.Run();
+        IrBoolValuesFixture.Run();
+        AutoSimdLocalLoopFixture.Run();
+        AutoSimdBatchFallbackFixture.Run();
+        AutoSimdScalarFallbackFixture.Run();
+        AutoSimdSemanticsFixture.Run();
+        StraightLineFixture.Run();
+        StraightLineMathFixture.Run();
+        StraightLineMaskedScatterFixture.Run();
+        StraightLineFindWithinFixture.Run();
+        StraightLineClosestPointFixture.Run();
+        StraightLineComparisonFixture.Run();
+        DoubleMathFixture.Run();
+        Uint2SimdFixture.Run();
+        DifferentialTranslationFixture.Run();
+        DifferentialPairFixture.Run();
+        ChunkLoopBindingsFixture.Run();
+    }
+    finally
+    {
+        JobScheduler.Shutdown();
+    }
+    Console.WriteLine("PASS: AutoSIMD generated-kernel sanitizer fixture.");
+    return 0;
+}
 Console.WriteLine("=== NativeTranspiler fixture: generated-code semantics (F-4 / F-5) ===");
 GuardedElementFixture.Run();
 UserColumnFixture.Run();
@@ -175,6 +208,7 @@ IrBoolValuesFixture.Run();
 AutoSimdLocalLoopFixture.Run();
         AutoSimdBatchFallbackFixture.Run();
         AutoSimdScalarFallbackFixture.Run();
+        AutoSimdSemanticsFixture.Run();
         NativeReferenceFixture.Run();
         NativeHashMapFixture.Run();
         NativeHashSetFixture.Run();

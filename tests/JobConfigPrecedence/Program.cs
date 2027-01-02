@@ -2,7 +2,8 @@ using System.Collections.Generic;
 using EntJoy.JobSystem;
 
 string mode = args.Length == 0 ? "preset" : args[0];
-Environment.SetEnvironmentVariable("ENTJOY_JOB_WORKERS", "7");
+// 61 不在任何 CI/开发机的默认 worker 数附近，避免默认档与"采纳了环境变量"偶然同值。
+Environment.SetEnvironmentVariable("ENTJOY_JOB_WORKERS", "61");
 Environment.SetEnvironmentVariable("ENTJOY_MAIN_ASSIST", "1");
 Environment.SetEnvironmentVariable("ENTJOY_JOB_COST_CACHE", "0");
 Environment.SetEnvironmentVariable("ENTJOY_DIAG_TIMING", "1");
@@ -60,7 +61,7 @@ else if (mode == "override")
 else
 {
     JobScheduler.Initialize(new JobConfig());
-    if (JobScheduler.WorkerCount == 7)
+    if (JobScheduler.WorkerCount == 61)
         throw new InvalidOperationException("environment worker count was adopted");
     Expect("ENTJOY_MAIN_ASSIST", "0");
     Expect("ENTJOY_JOB_COST_CACHE", "1");

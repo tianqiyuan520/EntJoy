@@ -73,6 +73,16 @@ namespace EntJoy.ECS
             foreach (string value in entries)
             {
                 if (value == null) throw new InvalidDataException("Snapshot string table contains a null string.");
+                try
+                {
+                    StrictUtf8.GetByteCount(value);
+                }
+                catch (EncoderFallbackException ex)
+                {
+                    throw new InvalidDataException("Snapshot string table contains an unpaired UTF-16 surrogate.", ex);
+                }
+                if (table._strings.Count == int.MaxValue)
+                    throw new InvalidDataException("Snapshot string table exceeds the StringId capacity.");
                 if (!table._ids.TryAdd(value, new StringId(table._strings.Count + 1)))
                     throw new InvalidDataException("Snapshot string table contains a duplicate string.");
                 table._strings.Add(value);

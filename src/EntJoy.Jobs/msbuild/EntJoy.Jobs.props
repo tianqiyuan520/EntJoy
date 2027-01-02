@@ -55,9 +55,12 @@
     <CompilerVisibleProperty Include="EntJoyNativeCodeGenDir" />
     <CompilerVisibleProperty Include="_EntJoyCmakePlatform" />
     <CompilerVisibleProperty Include="_EntJoyPackagedRuntime" />
-    <!-- B3：AutoSIMD = Enabled 的显式"我已量过"开关。默认不设 ⇒ IJobParallelFor/IJobFor/IJob 上
-         开 AutoSIMD 直接 error（NT024：实测比标量基线慢 ~10%）。设 true 才放行。 -->
-
+    <!-- 原生构建选项：生成器通过 build_property.* 读取，必须经 CompilerVisibleProperty 暴露。
+         用法：dotnet build -p:EntJoyLto=1 / -p:EntJoyKernelO2=1 / -p:EntJoyMsvcExtraFlags=... / -p:EntJoyDumpBindings=<path>。 -->
+    <CompilerVisibleProperty Include="EntJoyLto" />
+    <CompilerVisibleProperty Include="EntJoyKernelO2" />
+    <CompilerVisibleProperty Include="EntJoyMsvcExtraFlags" />
+    <CompilerVisibleProperty Include="EntJoyDumpBindings" />
     <!-- job 后端清点（NT032）：off（默认，关闭）| warn（混合项目清点一次）| strict（一律报且升级为 error）。
          用来发现"本意原生却漏写 [NativeTranspile]"——漏写会静默降级到托管内核（语义正确、性能量级不同）。 -->
     <CompilerVisibleProperty Include="EntJoyJobIntent" />

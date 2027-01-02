@@ -18,4 +18,4 @@
 
 `NativeList<T>.AsArray()` 带有缓冲区版本。列表移动缓冲区或释放后重新取得视图。Span 和原生指针由调用方在借用期间维护其生命周期。
 
-可运行示例见 [CollectionsRuntimeExample.cs](../../samples/EntJoySample/04_NativeCollections/CollectionsRuntimeExample.cs)。
+可运行样例见 [CollectionsRuntimeExample.cs](../../samples/EntJoySample/04_NativeCollections/CollectionsRuntimeExample.cs)（CI 样例冒烟入口）；更完整的验证见 `tests/EntJoy.ECS.Tests`。

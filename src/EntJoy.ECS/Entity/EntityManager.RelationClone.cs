@@ -478,9 +478,14 @@ namespace EntJoy.ECS
                     for (int c = 0; c < layout.Types.Length; c++)
                     {
                         var type = layout.Types[c];
-                        if (type.IsShared) continue;
+                        if (type.IsShared)
+                        {
+                            chunk.MarkColumnChanged(c);
+                            continue;
+                        }
                         byte* destination = (byte*)chunk.GetComponentArrayPointer(c) + item.Slot * type.Size;
                         Buffer.MemoryCopy(values + item.Offset + layout.Offsets[c], destination, type.Size, type.Size);
+                        chunk.MarkColumnChanged(c);
                         if (type.IsEnableable) chunk.SetComponentEnabled(c, item.Slot, layout.Enabled[c]);
                     }
                     chunk.MarkEntityChanged(item.Slot);

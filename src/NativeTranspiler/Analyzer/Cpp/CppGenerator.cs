@@ -95,7 +95,7 @@ namespace NativeTranspiler.Analyzer
             ? (MethodImplOptions)System.Convert.ToInt32(methodImpl.ConstructorArguments[0].Value)
             : default;
         // 默认策略不变；NoInlining 优先于 AggressiveInlining。
-        string prefix = "static __forceinline ";
+        string prefix = "#if defined(_MSC_VER)\nstatic __forceinline\n#else\nstatic inline __attribute__((always_inline))\n#endif\n";
         if ((options & MethodImplOptions.NoInlining) != 0)
             prefix = "#if defined(_MSC_VER)\nstatic __declspec(noinline)\n#else\nstatic __attribute__((noinline))\n#endif\n";
         else if ((options & MethodImplOptions.AggressiveInlining) != 0)
@@ -348,13 +348,20 @@ namespace NativeTranspiler.Analyzer
                 indexParamName: parallel.Counter, simdIndexVar: lanes, batchOffsetVar: offset,
                 simdMathPrecision: precision, nativeArrayParams: arrays, batchLoopVar: offset,
                 useNativeArrayViews: job != null,
+                rejectUnsupportedCalls: true,
                 chunkPrefixTermination: hasEarlyReturn, stagedChunkWrites: stagedWrites);
             var vectorBody = generator.Generate(parallel.Loop.Statement, stagedWrites);
-            if (vectorBody == null || vectorBody.Contains(UnsupportedMarkers.Prefix)) return false;
+            if (vectorBody == null || vectorBody.Contains(UnsupportedMarkers.Prefix))
+            {
+                return false;
+            }
             string returnedMask = generator.ReturnedMaskVariable;
             if (hasEarlyReturn && string.IsNullOrEmpty(returnedMask)) return false;
 
-            var disjointChecks = SimdGuardEmitter.CppHelperCalls(parallel.AliasGuards, useNativeArrayViews: job != null);
+            var aliasGuards = allowDirectMathGuard
+                ? parallel.AliasGuards.Select(guard => new SimdAliasGuard(guard.Left, guard.Right, false)).ToList()
+                : parallel.AliasGuards;
+            var disjointChecks = SimdGuardEmitter.CppHelperCalls(aliasGuards, useNativeArrayViews: job != null);
             var preludeLines = new List<string>();
             if (prelude != null)
             {

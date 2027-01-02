@@ -4,6 +4,8 @@
 
 Native job examples covering column views, combined dependencies, context ownership, and component layout.
 
+This directory's sample source is currently fully commented out. It is not part of the `EntJoySample` build and does not run in CI; the command below runs the `tools/NativeTranspilerFixture` checks instead.
+
 ## Run
 
 This directory contains API reference source. Run the native code, column layout, and entity lookup checks from the repository root:

@@ -27,10 +27,10 @@ namespace NativeTranspiler.Analyzer
         /// </summary>
         private static bool IsAllowedMethodCall(IMethodSymbol method, Compilation compilation, bool allowChunkMethods = false)
         {
-            // 0. SendEvent 入口（World / EntityManager / SystemAPI）：就地展开为 EventBuffer 写入。
+            // 0. SendEvent 只由 IJobChunk 展开为 EventBuffer 写入；普通 job/静态方法没有事件绑定。
             if (method.Name == Config.SendEvent && method.IsGenericMethod
                 && NativeApiSurface.IsEmitEntryType(method.ContainingType, compilation))
-                return true;
+                return allowChunkMethods;
 
             // 1. 允许对容器类型的实例方法调用 (NativeList, NativeArray)
             if (!method.IsStatic)

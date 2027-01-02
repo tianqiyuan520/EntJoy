@@ -41,7 +41,23 @@ namespace EntJoy.ECS
             using var mutation = BeginStructuralMutation();
             CompleteActiveJobs();
             using var changes = BeginRelationChanges();
-            using (EnterStructural()) AddMultiRelationCore(source, target, type);
+            using (EnterStructural())
+            {
+                ValidateRelationshipEntity(source, type, "source");
+                ValidateRelationshipEntity(target, type, "target");
+                AddMissingRequiredComponents(source, type);
+                AddMultiRelationCore(source, target, type);
+            }
+        }
+
+        private void NotifyRelationColumnChanged(Entity source, ComponentType type)
+        {
+            ref var location = ref GetEntityInfoRef(source.Id);
+            var arch = location.Archetype;
+            if (arch.HasComponent(type))
+                arch.NotifyComponentChanged(location.ChunkIndex, location.SlotInChunk, arch.GetComponentTypeIndex(type));
+            else
+                arch.NotifyComponentChanged(location.ChunkIndex, location.SlotInChunk);
         }
 
         private void AddMultiRelationCore(Entity source, Entity target, ComponentType type)
@@ -69,8 +85,7 @@ namespace EntJoy.ECS
             reverse.Add(source);
 
             if (displaced) CommitRemoveMultiEdge(previous, type, slot);
-            ref var location = ref GetEntityInfoRef(source.Id);
-            location.Archetype.NotifyComponentChanged(location.ChunkIndex, location.SlotInChunk);
+            NotifyRelationColumnChanged(source, type);
             InvalidateRelationshipQueries();
             CommitRelationNotification(removed);
             CommitRelationNotification(notification);
@@ -143,8 +158,7 @@ namespace EntJoy.ECS
                     if (values[i].Matches(target)) { values[i] = RelationSlot.Default; break; }
             }
             _relationIndex.RemoveRelTypeId(type.Id, source, target);
-            ref var location = ref GetEntityInfoRef(source.Id);
-            location.Archetype.NotifyComponentChanged(location.ChunkIndex, location.SlotInChunk);
+            NotifyRelationColumnChanged(source, type);
             InvalidateRelationshipQueries();
         }
 
@@ -190,8 +204,7 @@ namespace EntJoy.ECS
                     var slots = (RelationSlot*)GetRelationValue(source, type);
                     for (int i = 0; i < type.MultiRelationMaxSlots; i++) slots[i] = RelationSlot.Default;
                 }
-                ref var location = ref GetEntityInfoRef(source.Id);
-                location.Archetype.NotifyComponentChanged(location.ChunkIndex, location.SlotInChunk);
+                NotifyRelationColumnChanged(source, type);
                 InvalidateRelationshipQueries(targets.Length);
                 if (notifications != null) foreach (var notification in notifications) CommitRelationNotification(notification);
             }

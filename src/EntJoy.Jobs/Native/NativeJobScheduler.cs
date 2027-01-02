@@ -287,10 +287,18 @@ public static unsafe partial class NativeJobScheduler
     /// <summary>
     /// 在当前 NativeTranspiled 句柄上按名取导出函数指针（生成代码用它替代
     /// `[DllImport(EntryPoint="Get_…_AdapterPtr")]`：DllImport 的解析结果被运行时缓存、换不掉）。
+    /// 返回的原始指针不附模块租约：只保证在本次热重载安全点之前有效，不得缓存跨
+    /// <see cref="ReloadNativeLibrary"/> 使用；需要跨调度/重载的生命周期请用
+    /// <see cref="EnterNativeExports"/> 作用域或 <c>NativeExportSlot.GetScoped</c>。
+    /// 仅需探测导出是否存在时用 <see cref="TryGetNativeExportPtr"/>。
     /// ⚠ 名字不存在 ⇒ 抛（显式失败，不返回 0）。
     /// </summary>
     public static IntPtr GetNativeExportPtr(string entryPointName)
         => NativeJobCore.GetNativeExportPtr(entryPointName);
+
+    /// <summary>探测当前 NativeTranspiled 模块是否存在指定导出；不取得裸指针租约、不抛。</summary>
+    public static bool TryGetNativeExportPtr(string entryPointName, out IntPtr address)
+        => NativeJobCore.TryGetNativeTranspiledExport(entryPointName, out address);
 
     /// <summary>
     /// 当前进程是否已加载兼容的 NativeTranspiled 模块。
@@ -320,29 +328,55 @@ public static unsafe partial class NativeJobScheduler
     }
 
     // 持久分配器（托管回调注册到 native）
+    // C++ UnsafeList<T> 扩容会按 alignof(T) 要求对齐（可 >16）；不对齐的缓冲区会让 SIMD 读写 UB。
+    private static int NormalizeNativeAlignment(int alignment)
+    {
+        if (alignment <= IntPtr.Size) return IntPtr.Size;
+        if (alignment > 4096 || (alignment & (alignment - 1)) != 0) return 0;
+        return alignment;
+    }
+
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static void* PersistentAllocUnmanaged(int size)
+    private static void* PersistentAllocUnmanaged(int size, int alignment, ulong* outOwnerToken)
     {
         // 异常不得穿越原生边界（fail-fast 终止进程）；分配失败按原生契约返回 nullptr。
-        try { return PersistentAllocator.Alloc(size); }
+        try
+        {
+            int normalized = NormalizeNativeAlignment(alignment);
+            if (outOwnerToken != null) *outOwnerToken = 0;
+            if (normalized == 0) return null;
+            var handle = PersistentAllocator.AllocTracked(size, normalized);
+            if (outOwnerToken != null) *outOwnerToken = (ulong)handle.Generation;
+            return handle.Pointer;
+        }
         catch { return null; }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static void PersistentFreeUnmanaged(void* ptr)
+    private static void PersistentFreeUnmanaged(void* ptr, ulong ownerToken)
     {
-        try { PersistentAllocator.Free(ptr); } catch { }
+        try
+        {
+            if (ptr != null)
+                PersistentAllocator.FreeTracked(new PersistentAllocator.AllocationHandle(ptr, (long)ownerToken));
+        }
+        catch { }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static void* TempAllocUnmanaged(int size)
+    private static void* TempAllocUnmanaged(int size, int alignment, ulong* outOwnerToken)
     {
-        try { return (void*)TempAllocator.Alloc(size, -1); }
+        try
+        {
+            if (outOwnerToken != null) *outOwnerToken = 0;
+            int normalized = NormalizeNativeAlignment(alignment);
+            return normalized == 0 ? null : (void*)TempAllocator.Alloc(size, -1, normalized);
+        }
         catch { return null; }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static void TempFreeUnmanaged(void* ptr)
+    private static void TempFreeUnmanaged(void* ptr, ulong ownerToken)
     {
         try { TempAllocator.Free((IntPtr)ptr); } catch { }
     }

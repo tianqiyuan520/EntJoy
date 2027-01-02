@@ -43,10 +43,10 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                 case IdentifierNameSyntax identifier:
                     if (_indexSymbol != null
                         && SymbolEqualityComparer.Default.Equals(_model?.GetSymbolInfo(identifier).Symbol, _indexSymbol))
-                        return new SimdStraightLineName(SimdStraightLineType.Int.ToVector(), "index");
+            return new SimdStraightLineName(SimdStraightLineType.Int.ToVector(), _indexName);
                     if (TryGetLocal(identifier, out var localType))
                     {
-                        return new SimdStraightLineName(localType, EmittedName(identifier));
+                        return new SimdStraightLineName(localType, EmittedName(identifier), EmittedIdentity(identifier));
                     }
                     if (_model?.GetSymbolInfo(identifier).Symbol is IFieldSymbol fieldSymbol)
                     {
@@ -139,7 +139,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                     if (pointerIndex == null) return null;
                     if (!pointerIndex.Type.IsVector || pointerIndex.Type.Base != SimdStraightLineBaseKind.Int)
                         return RejectExpression("pointer gather index must be a vector<int> expression");
-                    return new SimdStraightLineGather(pointerAlias.ElementType.ToVector(), pointerAlias.CollectionPointer,
+                    return new SimdStraightLineGather(pointerAlias.ElementType.ToVector(), pointerAlias.Collection,
                         pointerIndex, pointerAlias.ElementType, CurrentValidLanes());
                 case ElementAccessExpressionSyntax element when element.Expression is IdentifierNameSyntax collection
                     && element.ArgumentList.Arguments.Count == 1:
@@ -229,6 +229,22 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                     || prefixIncrement.IsKind(SyntaxKind.PreDecrementExpression):
                     return LowerLocalIncrement(prefixIncrement.Operand, prefixIncrement.IsKind(SyntaxKind.PreIncrementExpression), true);
                 case PrefixUnaryExpressionSyntax prefix:
+                    if (prefix.IsKind(SyntaxKind.UnaryMinusExpression) && _model != null)
+                    {
+                        var foldedOperand = _model.GetConstantValue(prefix.Operand);
+                        bool uintOperand = _model.GetTypeInfo(prefix.Operand).Type?.SpecialType == SpecialType.System_UInt32
+                            || foldedOperand.HasValue && foldedOperand.Value is uint;
+                        if (uintOperand)
+                        {
+                            // C# folds -2147483648 to int.MinValue; any other -uint promotes to long.
+                            // Never emit unary minus directly on an unsigned C++ operand.
+                            var folded = _model.GetConstantValue(prefix);
+                            if (folded.HasValue && folded.Value is int intValue)
+                                return new SimdStraightLineLiteral(SimdStraightLineType.Int,
+                                    CppNumericLiteral.FormatConstant(intValue), intValue);
+                            return RejectExpression("unary minus on uint produces a 64-bit value; requires scalar fallback");
+                        }
+                    }
                     var prefixOperand = LowerExpression(prefix.Operand, false);
                     if (prefixOperand == null) return null;
                     if (prefix.Kind() == SyntaxKind.LogicalNotExpression)
@@ -771,6 +787,14 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                             var scalarResult = TypeForBase(resultBase);
                             var type = left.Type.IsVector || right.Type.IsVector ? scalarResult.ToVector() : scalarResult;
                             if (unsignedShift) type = left.Type;
+                            if (type.IsScalar && op == SyntaxKind.ModuloExpression
+                                && type.Base is (SimdStraightLineBaseKind.Float or SimdStraightLineBaseKind.Double))
+                                return RejectExpression("scalar floating-point remainder is not supported by StraightLine");
+                            if (type.IsVector && op is (SyntaxKind.ModuloExpression or SyntaxKind.LeftShiftExpression or SyntaxKind.RightShiftExpression))
+                            {
+                                if (left.Type.IsScalar)
+                                    left = new SimdStraightLineBroadcast(type, left);
+                            }
                             bool nonZeroLiteralDivisor = right is SimdStraightLineLiteral divisorLiteral
                                 && divisorLiteral.Type.IsScalar
                                 && divisorLiteral.Text is not ("0" or "0u" or "0U" or "0f" or "0F" or "0d" or "0D");
@@ -799,6 +823,18 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                         or SyntaxKind.GreaterThanExpression or SyntaxKind.GreaterThanOrEqualExpression
                         or SyntaxKind.EqualsExpression or SyntaxKind.NotEqualsExpression)
                     {
+                        var leftNumeric = SymbolHelper.GetBoundType(_model, binary.Left)?.SpecialType ?? SpecialType.None;
+                        var rightNumeric = SymbolHelper.GetBoundType(_model, binary.Right)?.SpecialType ?? SpecialType.None;
+                        bool leftUnsigned = leftNumeric == SpecialType.System_UInt32;
+                        bool rightUnsigned = rightNumeric == SpecialType.System_UInt32;
+                        bool leftSigned = leftNumeric is SpecialType.System_Int32 or SpecialType.System_Int16 or SpecialType.System_SByte;
+                        bool rightSigned = rightNumeric is SpecialType.System_Int32 or SpecialType.System_Int16 or SpecialType.System_SByte;
+                        if ((leftUnsigned && rightSigned) || (rightUnsigned && leftSigned))
+                        {
+                            var signedOperand = leftUnsigned ? binary.Right : binary.Left;
+                            if (!IsNonNegativeIntegerConstant(signedOperand))
+                                return RejectExpression("mixed signed/unsigned comparison promotes to 64-bit and requires the generic path");
+                        }
                         var comparisonType = left.Type.IsScalar && right.Type.IsScalar ? SimdStraightLineType.Bool : SimdStraightLineType.Mask;
                         return new SimdStraightLineBinary(comparisonType, op.ToString(), left, right);
                     }
@@ -829,6 +865,23 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
         {
             _reason = reason;
             return null;
+        }
+
+        private bool IsNonNegativeIntegerConstant(ExpressionSyntax expression)
+        {
+            var constant = _model.GetConstantValue(expression);
+            if (!constant.HasValue) return false;
+            return constant.Value switch
+            {
+                int value => value >= 0,
+                uint _ => true,
+                long value => value >= 0 && value <= uint.MaxValue,
+                short value => value >= 0,
+                ushort _ => true,
+                byte _ => true,
+                sbyte value => value >= 0,
+                _ => false
+            };
         }
 
         private SimdStraightLineExpr? LowerLocalIncrement(ExpressionSyntax operand, bool increment, bool prefix)

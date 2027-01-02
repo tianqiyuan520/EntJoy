@@ -22,7 +22,7 @@ EntJoy.ECS                          NativeDll（C++ 原生运行时）
 
 ## 可发布运行库
 
-版本统一由 [src/Directory.Build.props](../../src/Directory.Build.props) 管理，当前 `1.0.2`。只有这四个工程显式可打包：
+版本统一由 [src/Directory.Build.props](../../src/Directory.Build.props) 管理，当前 `1.0.3`（`SharedBlob<T>.Value` 在 1.0.3 改为按值返回，属源/二进制不兼容变更）。只有这四个工程显式可打包：
 
 | 工程 | 运行时职责 | 直接依赖 | 用户如何获得 |
 |---|---|---|---|
@@ -42,13 +42,14 @@ EntJoy.ECS                          NativeDll（C++ 原生运行时）
 | [EntJoy.ECS.SourceGenerator](../../src/EntJoy.ECS.SourceGenerator/README.md) | Roslyn 增量生成器，`netstandard2.0` | ECS 库或消费方程序集编译时 | 生成组件元数据、生命周期、查询/元组重载、EntityManager/Query 成员、注册代码；职责见该工程 README |
 | [NativeTranspiler](../../src/NativeTranspiler/NativeTranspiler.csproj) | Roslyn 生成器/分析器，`netstandard2.0` | 编译含原生 Job 的消费方时 | 将受支持 C# Job 翻译为 C++/ISPC，并生成绑定、诊断 |
 | [NativeTranspiler.Tasks](../../src/NativeTranspiler.Tasks/NativeTranspiler.Tasks.csproj) | MSBuild 任务库，`netstandard2.0` | 构建触发原生编译时 | 运行转译结果的原生编译与产物接线 |
-| [NativeDll](../../src/NativeDll) | C++ 原生动态库；[原生构建工程](../../src/NativeDll/NativeDll.vcxproj) | CMake/原生编译 | 原生任务调度运行时；原生 Job 通过转译绑定链接它 |
+| [NativeDll](../../src/NativeDll) | C++ 原生动态库；由 [NativeDllCore](../../tools/NativeDllCore) / 原生套件的 CMake 构建（[NativeDll.vcxproj](../../src/NativeDll/NativeDll.vcxproj) 是遗留 VS 工程，不在任何 sln 中） | CMake/原生编译 | 原生任务调度运行时；原生 Job 通过转译绑定链接它 |
 | [Shared/Analyzer](../../src/Shared/Analyzer) | 两个链接源码文件，不是独立工程 | 编入上述 Roslyn 工具时 | 共享 Execute 重载选择与 Job 标识辅助 |
 
 `EntJoy.Jobs` 的 [MSBuild props](../../src/EntJoy.Jobs/msbuild/EntJoy.Jobs.props) 与 [targets](../../src/EntJoy.Jobs/msbuild/EntJoy.Jobs.targets) 同时服务仓库源码消费与 NuGet 包消费：
 
 - Source 模式：Roslyn 工具和任务来自仓库工程，原生库由 `src/NativeDll` 与本地工具链构建。
 - Package 模式：分析器、任务、头文件、库和预编译 `NativeDll` 从 package 自带资产取得。
+- 构建期选项（`EntJoyLto`、`EntJoyKernelO2`、`EntJoyMsvcExtraFlags`、`EntJoyDumpBindings`）由 props 的 `CompilerVisibleProperty` 暴露给生成器，用 `-p:` 传入；详见 [Gates-and-Flags](Gates-and-Flags.md) 的 E 节。
 - 普通托管 Job 不需要原生编译；原生运行时不可用时，受支持路径可回退托管调度。需要原生内核的转译 Job 才依赖原生编译和 `NativeDll`。
 
 NativeTranspiler 的详细目录与职责见 [NativeTranspiler README](../../src/NativeTranspiler/README.md)：`Generation/` 放生成器入口/上下文/编排/CMake，`Ast/` 放语句/表达式基础翻译，`Cpp/`（`Jobs/` 放 Job 生成器）与 `Ispc/`（`Generator/` 放生成器、`Statements/` 放语句翻译）放两套后端，`Simd/`（`ControlFlow/`、`StraightLine/`，后者分 `Rules/` 与 `Generation/`）放 AutoSIMD，`Common/` 根级放跨后端共享内核；功能强相关的绑定、校验、SIMD 共享模型、编解码与数值规则分别归在 `Common/Bindings/`、`Common/Validation/`、`Common/SimdSupport/`、`Common/Codegen/`、`Common/Numeric/`。生成管线依赖各能力模块，能力模块不反向引用生成入口；目录表达维护归属，现有内部/公开命名空间保持不变。
@@ -72,15 +73,15 @@ ECS 内部的状态所有权、Job/查询借用/结构修改的同步边界与�
 |---|---|---|
 | `src/` | 生产运行库、生成器、原生任务与原生库 | 公共 API/包行为修改必须带测试与契约更新 |
 | `tests/` | 单元、集成、生成器形态、NativeTranspiler、包消费、文档链接检查 | 核心项目在解决方案；其余按专题用具体 csproj 或工作流脚本运行 |
-| `samples/EntJoySample/` | 29 个编号示例与统一导航 | 示例应可编译、优先可独立运行并有真实预期输出 |
-| `samples/Godot/` | Godot 接入壳 | 渲染引擎适配不属于 ECS 运行时 |
+| `samples/EntJoySample/` | 26 个编号目录与统一导航 | 可运行入口（04、18、19、25、26）由 CI 构建并运行；其余目录当前为注释状态的参考源码，不参与构建 |
+| `samples/Godot/` | Godot 接入壳 | 渲染引擎适配不属于 ECS 运行时；CI 使用 Godot 4.4.1 .NET 构建并做 headless 导入/冒烟 |
 | [`tools/`](../../tools/README.md) | 基准、原生夹具、压力测试、探针、E2E 与性能守卫 | 有单独的目录导览，标明长期 CI 工具、手动对照与本地专属脚手架；不全是产品代码 |
 | `docs/public/` | 当前使用指南与契约，随根仓库跟踪 | 链接检查覆盖当前入口；说明“现在怎样使用/保证什么” |
 | `docs/` 其他文件 | 阶段交接、设计记录、审计与归档，位于独立 docs 仓库 | 保留历史证据；当前实现以 `public/` 为准，历史命令不保证仍可运行 |
 | `.github/workflows/` | CI、发布与门禁 | 构建命令和验收矩阵的权威入口 |
 | `artifacts/`、`bin/`、`obj/` | 本地产物、构建结果与验证日志，默认忽略 | 不作为源码或契约；不要手工修改生成 DLL |
 
-`EntJoy.sln` 是常用开发入口，但不等同于“全部工程”：它聚合生产工程、两个示例与部分热点测试；其他测试/夹具独立构建，避免把每个实验都塞进默认解决方案。
+`EntJoy.sln` 是常用开发入口，但不等同于“全部工程”：它聚合生产工程、`EntJoySample` 与 `HotReload.Tests`；`samples/Godot` 使用自己的 `Godot.sln`（需还原 `Godot.NET.Sdk`），不在根 `EntJoy.sln` 中，由 `godot-sample` CI 作业构建并做 headless 导入/冒烟。原生库与其余测试/夹具用 CMake 或各自 csproj/脚本独立构建，避免把每个实验都塞进默认解决方案。
 
 ## 修改时从哪里入手
 

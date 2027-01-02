@@ -50,7 +50,9 @@ public struct JobHandle : IEquatable<JobHandle>
     internal readonly bool HasManagedHandle => _managedHandle.Completion != null;
 
     /// <summary>调度前校验依赖句柄属于当前后端且仍然有效，失效句柄不得降级为无依赖。</summary>
-    internal readonly void ValidateScheduleDependency(bool nativeBackend)
+    // 生成绑定绕过 JobScheduler 的统一入口时也必须调用（原生节点只携带 _nativeHandle，
+    // 不能把托管句柄静默当作无依赖）；公开供生成代码调用。
+    public readonly void ValidateScheduleDependency(bool nativeBackend)
     {
         if (HasNativeHandle && HasManagedHandle)
             throw new InvalidOperationException("Native and Managed job handles cannot be mixed.");

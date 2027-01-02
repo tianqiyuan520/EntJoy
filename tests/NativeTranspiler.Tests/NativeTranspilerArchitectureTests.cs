@@ -69,7 +69,8 @@ namespace NativeTranspiler.Tests
                 "SimdLoopModel.cs",
                 "SimdMathCapabilities.cs",
                 "SimdSourceFacts.cs",
-                "SimdStagedLoopWriteCollector.cs"
+                "SimdStagedLoopWriteCollector.cs",
+                "SimdStorageFacts.cs"
             }, Files(root, "Common/SimdSupport"));
             Assert.Equal(new[]
             {

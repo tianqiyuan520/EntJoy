@@ -6,8 +6,14 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
 {
     internal sealed class SimdStraightLineMethod
     {
-        public SimdStraightLineMethod(SimdStraightLineStmt[] body) => Body = body;
+        public SimdStraightLineMethod(SimdStraightLineStmt[] body, string indexName = "index")
+        {
+            Body = body;
+            IndexName = indexName;
+        }
+
         public SimdStraightLineStmt[] Body { get; }
+        public string IndexName { get; }
     }
 
     /// <summary>
@@ -40,12 +46,14 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                 RejectionReason = validationReason;
                 return null;
             }
-            if (!SimdStraightLineDependencies.TryValidate(body, out var dependencyReason))
+            var indexName = method.ParameterList.Parameters.Count > 0
+                ? method.ParameterList.Parameters[0].Identifier.ValueText : "index";
+            if (!SimdStraightLineDependencies.TryValidate(body, indexName, out var dependencyReason))
             {
                 RejectionReason = dependencyReason;
                 return null;
             }
-            return new SimdStraightLineMethod(body);
+            return new SimdStraightLineMethod(body, indexName);
         }
     }
 }

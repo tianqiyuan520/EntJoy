@@ -7,5 +7,6 @@ namespace EntJoy.ECS
     internal sealed class ChunkBlockLease
     {
         internal bool Alive = true;
+        internal long StructuralVersion;
     }
 }

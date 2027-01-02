@@ -26,6 +26,8 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             new(SymbolEqualityComparer.Default);
         private readonly Dictionary<ILocalSymbol, string> _nameAliases =
             new(SymbolEqualityComparer.Default);
+        private readonly Dictionary<ILocalSymbol, string> _nameIdentities =
+            new(SymbolEqualityComparer.Default);
         private readonly Dictionary<ILocalSymbol, StructLocalInfo> _structLocals =
             new(SymbolEqualityComparer.Default);
         private readonly Dictionary<ILocalSymbol, PointerAliasInfo> _pointerAliases =
@@ -34,6 +36,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
         private List<SimdStraightLineStmt>? _pendingStatements;
         private int _expressionTempCounter;
         private int _structFieldCounter;
+        private int _loopCounterSerial;
         private List<SimdStraightLineStmt>? _currentList;
         // 非空掩码名/lane guard 表示当前位于对应循环或受保护分支的 lowering 上下文。
         private string? _maskedLoopLanesName;
@@ -61,11 +64,13 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             _localUsedBeforePromotion.Clear();
             _declarationSites.Clear();
             _nameAliases.Clear();
+            _nameIdentities.Clear();
             _structLocals.Clear();
             _pointerAliases.Clear();
             _pendingStatements = null;
             _expressionTempCounter = 0;
             _structFieldCounter = 0;
+            _loopCounterSerial = 0;
             _maskedLoopLanesName = null;
             _iterationExitMaskName = null;
             _finishedLanesName = null;
@@ -84,6 +89,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             _reason = null;
             if (method.DescendantTokens().Any(token => token.IsKind(SyntaxKind.IdentifierToken)
                 && (TextScan.HasPrefix(token.ValueText, "__autosimd")
+                    || TextScan.HasPrefix(token.ValueText, "autosimd")
                     || TextScan.HasPrefix(token.ValueText, "simd_"))))
             {
                 reason = "source identifiers may not use StraightLine reserved temporary prefixes";
@@ -261,7 +267,8 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             foreach (var pair in fields)
                 fieldInfos[pair.Key] = new StructFieldInfo(pair.Value.Type, pair.Value.WordOffset,
                     $"__autosimd_struct_{_structFieldCounter++}_{pair.Key.Name}");
-            var info = new StructLocalInfo(structType, ResolveCollection(collectionName).Emitted, elementIndex,
+            var sourceCollection = ResolveCollection(collectionName);
+            var info = new StructLocalInfo(structType, sourceCollection.Emitted, sourceCollection.Symbol, elementIndex,
                 strideBytes / 4, fieldInfos);
             var declarations = new List<SimdStraightLineStmt>();
             foreach (var pair in fieldInfos)
@@ -289,11 +296,12 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
 
         private sealed class StructLocalInfo
         {
-            public StructLocalInfo(INamedTypeSymbol structType, string collectionPointer, SimdStraightLineExpr index,
-                int strideWords, Dictionary<IFieldSymbol, StructFieldInfo> fields)
+            public StructLocalInfo(INamedTypeSymbol structType, string collectionPointer, ISymbol? arraySymbol,
+                SimdStraightLineExpr index, int strideWords, Dictionary<IFieldSymbol, StructFieldInfo> fields)
             {
                 StructType = structType;
                 CollectionPointer = collectionPointer;
+                ArraySymbol = arraySymbol;
                 Index = index;
                 StrideWords = strideWords;
                 Fields = fields;
@@ -301,6 +309,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
 
             public INamedTypeSymbol StructType { get; }
             public string CollectionPointer { get; }
+            public ISymbol? ArraySymbol { get; }
             public SimdStraightLineExpr Index { get; }
             public int StrideWords { get; }
             public Dictionary<IFieldSymbol, StructFieldInfo> Fields { get; }
@@ -429,7 +438,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                     ? $"reinterpret_cast<float*>({collectionAccess.Emitted})"
                     : $"reinterpret_cast<int*>({collectionAccess.Emitted})";
                 var target = new SimdStraightLineElementAccess(field.Type,
-                    new SimdStraightLineCollection(null, pointer), wordIndex);
+                    new SimdStraightLineCollection(collectionAccess.Symbol, pointer), wordIndex);
                 var value = new SimdStraightLineName(field.Type, field.LocalName);
                 stores.Add(lanes == null
                     ? new SimdStraightLineAssign(target, value)
@@ -443,19 +452,21 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             string pointer = baseKind == SimdStraightLineBaseKind.Float
                 ? $"reinterpret_cast<const float*>({local.CollectionPointer})"
                 : $"reinterpret_cast<const int*>({local.CollectionPointer})";
-            return new SimdStraightLineGather(TypeForBase(baseKind).ToVector(), pointer, wordIndex,
+            return new SimdStraightLineGather(TypeForBase(baseKind).ToVector(),
+                new SimdStraightLineCollection(local.ArraySymbol, pointer), wordIndex,
                 TypeForBase(baseKind), CurrentValidLanes());
         }
 
         private sealed class PointerAliasInfo
         {
-            public PointerAliasInfo(string collectionPointer, SimdStraightLineType elementType)
+            public PointerAliasInfo(SimdStraightLineCollection collection, SimdStraightLineType elementType)
             {
-                CollectionPointer = collectionPointer;
+                Collection = collection;
                 ElementType = elementType;
             }
 
-            public string CollectionPointer { get; }
+            public SimdStraightLineCollection Collection { get; }
+            public string CollectionPointer => Collection.Emitted;
             public SimdStraightLineType ElementType { get; }
         }
 

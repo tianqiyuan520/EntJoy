@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Operations;
 using System.Collections.Generic;
@@ -23,6 +24,9 @@ namespace NativeTranspiler.Analyzer
         internal Dictionary<DirectMathGuardKind, HashSet<(string length, string value)>> DirectScans { get; } =
             new Dictionary<DirectMathGuardKind, HashSet<(string length, string value)>>();
         internal List<string> RuntimeChecks { get; } = new List<string>();
+        internal HashSet<ISymbol> ScannedArrays { get; } = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        internal List<(ILocalSymbol Local, string Suffix)> ScannedChunkFields { get; } =
+            new List<(ILocalSymbol, string)>();
         internal bool HasGuards => DirectScans.Count > 0 || RuntimeChecks.Count > 0;
     }
 
@@ -119,6 +123,7 @@ namespace NativeTranspiler.Analyzer
                 || !MatchesDirectMathGuardElement(NativeTranspiler.GetContainerElementType(field.Type), kind))
                 return false;
             AddDirectScan(plan, kind, ViewScan(kind, field.Name));
+            plan.ScannedArrays.Add(field);
             return true;
         }
 
@@ -225,7 +230,14 @@ namespace NativeTranspiler.Analyzer
                         plan.RuntimeChecks, seenChecks))
                     return false;
             }
-            return plan.HasGuards && RuntimeMathFieldsAreReadOnly(body, model, acceptedValues);
+            if (!plan.HasGuards
+                || !RuntimeMathFieldsAreReadOnly(body, model, acceptedValues)
+                || !DirectMathScansAreReadOnly(body, model, jobStruct, plan))
+            {
+                plan = new JobMathGuardPlan();
+                return false;
+            }
+            return true;
         }
 
         internal static bool TryCollectChunkMathGuardPlan(SyntaxNode body, SemanticModel model,
@@ -252,7 +264,14 @@ namespace NativeTranspiler.Analyzer
                         plan.RuntimeChecks, seenChecks))
                     return false;
             }
-            return plan.HasGuards && RuntimeMathFieldsAreReadOnly(body, model, acceptedValues);
+            if (!plan.HasGuards
+                || !RuntimeMathFieldsAreReadOnly(body, model, acceptedValues)
+                || !DirectMathScansAreReadOnly(body, model, null, plan))
+            {
+                plan = new JobMathGuardPlan();
+                return false;
+            }
+            return true;
         }
 
         private static bool TryAddDirectChunkGuard(IMethodSymbol target, InvocationExpressionSyntax invocation,
@@ -277,7 +296,119 @@ namespace NativeTranspiler.Analyzer
             string view = NativeArrayViewAccess.View(local.Name);
             var scan = ViewScan(kind, local.Name);
             AddDirectScan(plan, kind, (view + ".Length", scan.value + suffix));
+            plan.ScannedChunkFields.Add((local, suffix.ToString()));
             return true;
+        }
+
+        /// <summary>
+        /// An entry scan is loop-invariant only when the scanned array is not written by the
+        /// candidate body. Reject the guard plan instead of hoisting a stale range check.
+        /// </summary>
+        private static bool DirectMathScansAreReadOnly(SyntaxNode body, SemanticModel model,
+            INamedTypeSymbol? jobStruct, JobMathGuardPlan plan)
+        {
+            if (plan.ScannedArrays.Count == 0 && plan.ScannedChunkFields.Count == 0) return true;
+            if (plan.ScannedArrays.Count > 0)
+            {
+                var writtenStorages = SimdStorageFacts.CollectWrittenStorages(body, model, jobStruct);
+                foreach (var scanned in plan.ScannedArrays)
+                    if (writtenStorages.Contains(scanned)) return false;
+            }
+            if (plan.ScannedChunkFields.Count == 0) return true;
+            // A direct math call may legally write its own scanned element (RMW) or write the
+            // element back after computing from it. Only writes that can change the scanned
+            // field before the direct call invalidate the entry scan.
+            var chunkMathReads = new Dictionary<ILocalSymbol, List<(string suffix, string element, InvocationExpressionSyntax invocation)>>(
+                SymbolEqualityComparer.Default);
+            foreach (var invocation in body.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>())
+            {
+                if (invocation.ArgumentList.Arguments.Count != 1
+                    || model.GetSymbolInfo(invocation).Symbol is not IMethodSymbol mathMethod
+                    || !SimdMathCapabilities.IsMapped(mathMethod)
+                    || model.GetOperation(invocation) is not IInvocationOperation mathOperation
+                    || !SimdMathCapabilities.CanThrow(mathOperation)
+                    || !TryFindDirectMathGuardKind(mathMethod, out _))
+                    continue;
+                var argument = invocation.ArgumentList.Arguments[0].Expression;
+                var suffixBuilder = new StringBuilder();
+                ExpressionSyntax current = argument;
+                while (current is MemberAccessExpressionSyntax member)
+                {
+                    suffixBuilder.Insert(0, "." + member.Name.Identifier.ValueText);
+                    current = member.Expression;
+                }
+                if (current is not ElementAccessExpressionSyntax elementAccess
+                    || elementAccess.ArgumentList.Arguments.Count != 1
+                    || elementAccess.Expression is not IdentifierNameSyntax arrayIdentifier
+                    || model.GetSymbolInfo(arrayIdentifier).Symbol is not ILocalSymbol readLocal)
+                    continue;
+                if (!chunkMathReads.TryGetValue(readLocal, out var reads))
+                    chunkMathReads[readLocal] = reads = new List<(string, string, InvocationExpressionSyntax)>();
+                reads.Add((suffixBuilder.ToString(), elementAccess.ToString(), invocation));
+            }
+            foreach (var node in body.DescendantNodesAndSelf())
+            {
+                ExpressionSyntax? target = node switch
+                {
+                    AssignmentExpressionSyntax assignment => assignment.Left,
+                    PrefixUnaryExpressionSyntax prefix
+                        when prefix.Kind() is SyntaxKind.PreIncrementExpression or SyntaxKind.PreDecrementExpression
+                        => prefix.Operand,
+                    PostfixUnaryExpressionSyntax postfix
+                        when postfix.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression
+                        => postfix.Operand,
+                    ArgumentSyntax argument when !argument.RefOrOutKeyword.IsKind(SyntaxKind.None)
+                        => argument.Expression,
+                    _ => null
+                };
+                if (target == null) continue;
+                foreach (var (local, scannedSuffix) in plan.ScannedChunkFields)
+                {
+                    bool directIdentifier = target.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>()
+                        .Any(id => SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(id).Symbol, local));
+                    if (directIdentifier)
+                    {
+                        var access = target.DescendantNodesAndSelf().OfType<ElementAccessExpressionSyntax>()
+                            .FirstOrDefault(element => element.Expression is IdentifierNameSyntax id
+                                && SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(id).Symbol, local));
+                        if (access == null) return false;
+                        string writeSuffix = SuffixAbove(access, target);
+                        if (writeSuffix.Length == 0 || scannedSuffix.Length == 0
+                            || writeSuffix == scannedSuffix
+                            || writeSuffix.StartsWith(scannedSuffix + ".", System.StringComparison.Ordinal)
+                            || scannedSuffix.StartsWith(writeSuffix + ".", System.StringComparison.Ordinal))
+                        {
+                            bool sameElementMathWrite = chunkMathReads.TryGetValue(local, out var reads)
+                                && reads.Where(read => read.suffix == scannedSuffix && read.element == access.ToString())
+                                    .Select(read => read.invocation)
+                                    .ToList() is { Count: > 0 } matchingReads
+                                && (matchingReads.All(invocation => node.Span.Contains(invocation.Span))
+                                    || matchingReads.All(invocation => node.SpanStart > invocation.Span.End));
+                            if (!sameElementMathWrite) return false;
+                        }
+                        continue;
+                    }
+                    var targetStorages = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+                    SimdStorageFacts.AddWrittenStorages(target, model, jobStruct, body, targetStorages);
+                    if (targetStorages.Contains(local)) return false;
+                }
+            }
+            return true;
+        }
+
+        private static string SuffixAbove(SyntaxNode node, SyntaxNode target)
+        {
+            var parts = new List<string>();
+            SyntaxNode current = node;
+            while (current.Parent is MemberAccessExpressionSyntax member
+                && member.Expression == current
+                && target.Span.Contains(member.Span))
+            {
+                parts.Add(member.Name.Identifier.ValueText);
+                current = member;
+            }
+            parts.Reverse();
+            return parts.Count == 0 ? "" : "." + string.Join(".", parts);
         }
 
         private static bool RuntimeMathFieldsAreReadOnly(SyntaxNode body, SemanticModel model,

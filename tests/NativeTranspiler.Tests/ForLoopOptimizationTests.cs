@@ -36,7 +36,7 @@ public struct GeneralLoopJob : IJobParallelFor {
     {
         var result = Emit(loop);
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-        var autosimdBlock = Regex.Match(result.Cpp, @"// Unrolled loop: \d+ iterations\r?\n\s*int k = -?\d+;");
+        var autosimdBlock = Regex.Match(result.Cpp, @"// Unrolled loop: \d+ iterations\r?\n\s*(?:\{\r?\n\s*)?int k = -?\d+;");
         string[] actual;
         if (autosimdBlock.Success)
         {

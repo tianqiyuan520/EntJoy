@@ -7,27 +7,26 @@
 > 运行时约束见 [运行时契约与已知边界](Runtime-Contracts-and-Known-Limitations.md)。
 > 下文表格中的 `ENTJOY_*` 是设置键名，不是环境变量来源。代码侧通过 `JobConfig.NativeSettings`
 > 或 `NativeJobScheduler.ConfigureNativeSetting` 写入；未设置时使用内置默认值。
+> 构建期开关（E 节）是 MSBuild 属性，用 `-p:<Name>=<value>` 传入，不读环境变量。
 
 ## Relationship 验证
 
-Release Gate 包含必需的 relationship-test：Linux 显式 Managed、Windows 显式 Native，运行 M:N 规模、三种形态长稳及批量分配预算。每次提交使用短规模，extended 输入或周期性运行使用百万边压力及每形态百万轮。实际后端、运行规模、结束标志、样本与内存上界均核对，结果作为 artifact 保存。
+Release Gate 包含必需的 relationship-test：Linux 显式 Managed、Windows 显式 Native，运行 M:N 规模、三种形态长稳及批量分配预算。每次提交与 tag 发布使用短规模（`bench@100000`）；百万边压力（`bench@1000000`）及每形态百万轮只在手动 `workflow_dispatch` 勾选 `relationship-extended` 时运行，`relationship-alloc-baseline.json` 已覆盖 `bench@1000000`（需要时用本地 `-Rebaseline` 重录）。周期性 `schedule` 会运行整套 Release Gate（所有作业使用短规模 `bench@100000`）并额外运行 `extended-stress` 压力作业；它不启用百万边关系档（`relationship-extended` 仍为 false）。实际后端、运行规模、结束标志、样本与内存上界均核对，结果作为 artifact 保存。
 
 NativeTranspiler 回归另实际编译、运行 Debug/Release 的 Relationship C++/ISPC 样例。参数、复跑入口和预算见 [RelationshipValidation](../../tools/RelationshipValidation/README.md)。
 
 ## 性能门控
 
-`tools/perf-guard/perf-guard.ps1` 是性能回归门控：固定 5 项负载（`ijob_ns_per_job`、`batch_single_ns_per_job`、`chunk_job_cpp_1024_us`、`query_foreach_100k_us`、`chunk_job_cpp_100k_us`），2 worker + 关分层编译，best-of-3 取最小，对 `baseline.json` 的比值超过 **1.5×** 退出码 1。它不在 CI 里，需手工跑（`powershell -NoProfile -File tools\perf-guard\perf-guard.ps1`）。
+`tools/perf-guard/perf-guard.ps1` 是性能回归门控：固定 9 个负载臂（`ijob_ns_per_job`、`batch_single_ns_per_job`、`chunk_job_cpp_1024_us`、`query_foreach_100k_us`、`chunk_job_cpp_100k_us`、`chunk_job_csharp_100k_us`、`entity_job_cpp_100k_us`、`entity_job_empty_cpp_100k_us`、`entity_job_managed_100k_us`），2 worker + 关分层编译，best-of-3 取最小，对 `baseline.json` 的比值超过 **1.5×** 退出码 1（另含不稳定/漂移判定）。它不在 CI 里，需手工跑（`powershell -NoProfile -File tools\perf-guard\perf-guard.ps1`）；跑之前须重建 `EcsComparison` 与 `JobSubmitBench` 的 Release 输出，并把同一 Release 构建的 `NativeDll.dll` 放进 `JobSubmitBench` 输出目录。
 
-`baseline.json` 记录在提交 `e33a4f05` 的树上，`note` 字段写明录制机器、时间、CPU 负载与 worker 数。其中 `ijob_ns_per_job`、`batch_single_ns_per_job` 两臂由 `tools/JobSubmitBench` 产出，该工具现已随仓库跟踪；旧基线录制时其本地版本未入库，因此这两臂的数字仍只有同一台机器、同一份工具下的前后对比才成立；另外三臂由已跟踪的 `tools/EcsComparison` 产出。改门控或改基线都按"带时间戳的主张"处理，不当作不变量。
+当前 `baseline.json` 由 `00363301` 重录（`note` 字段：TQY-R7000P，2026-12-21 11:36，CPU 负载 16%，3 reps best-of-each，`DOTNET_TieredCompilation=0`、2 job workers），覆盖上述 9 个臂；其中 `batch_single_ns_per_job=171.7`、`ijob_ns_per_job=336.3`。`ijob_ns_per_job`、`batch_single_ns_per_job` 两臂由 `tools/JobSubmitBench` 产出，其余由 `tools/EcsComparison` 产出。改门控或改基线都按"带时间戳的主张"处理，不当作不变量；基线键集合应与脚本注册的 9 个臂一致。
 
-最近一次读数与基线对照见 [性能基线（2026-12-01）](Performance-Baseline-20261201.md) 的 K 节：门控 PASS，三项 ECS 检查为基线的 1.29–1.47×。
-
-2026-12-20 在 AMD Ryzen 7 8845H 上于 pair 公有字段迁移后重跑完整门禁（`powershell -NoProfile -ExecutionPolicy Bypass -File tools\perf-guard\perf-guard.ps1`，3 reps best-of-each、`ENTJOY_JOB_WORKERS=2`、`DOTNET_TieredCompilation=0`、CPU 负载 26%）：9 个臂全部 `ok`，`PASS`，未重录基线。最大基线比为 `batch_single_ns_per_job` 的 1.497×（best 169.2 ns / 基线 113 ns），`ijob_ns_per_job` 为 1.218×，`chunk_job_cpp_1024_us` 为 1.041×，其余六个臂为 0.846–1.200×。完整输出保存在本次运行的 `%TEMP%\entjoy_perf_guard_full3.log`。跑门禁前须重建 `EcsComparison` 与 `JobSubmitBench` 的 Release 输出，并将同一 Release 构建的 `NativeDll.dll` 放入 `JobSubmitBench` 输出目录。
+最近一次完整通过记录见 [AutoSIMD 实现交接](AutoSIMD-Implementation-Handoff.md)：2026-12-26 提交 `a7a8d8a3` 上 `PASS`（CPU 负载 49%，9 项 `ok`）；2026-12-31 的改动未重跑该门禁。历史读数（如 [性能基线（2026-12-01）](Performance-Baseline-20261201.md) 的 K 节）对应旧基线，不与当前 `baseline.json` 直接比较。
 
 ## 约定
 
 - 解析时机：原生配置在首次 `JobScheduler.Initialize` 时冻结；之后仅 `ENTJOY_JOB_BATCH_TABLE_DUMP` 可写。
-- 构建期开关**不会因 env 变化触发重新生成**：改它必须 `dotnet build-server shutdown` + `-t:Rebuild`。
+- 构建期开关是 MSBuild 属性（`-p:...` 或 csproj 属性），**不会因环境变量变化触发重新生成**：改它必须 `dotnet build-server shutdown` + `-t:Rebuild`。
 - **默认开的功能一律保留其 `=0` 关闭口**（那是验收与回退的入口，不是"无意义功能"）。
 
 ---
@@ -59,7 +58,7 @@ NativeTranspiler 回归另实际编译、运行 Debug/Release 的 Relationship C
 | `ENTJOY_CLAIM_BATCH` | 0 = ECS 1、其余 4 | 每次认领的 tile 上限；显式值优先于默认，`step = clamp(tileCount/workers, 1, cap)` |
 | `ENTJOY_TILES_PER_WORKER` | **512** | flat parallel-for 的默认 tiles/worker（**只影响 flat 路**）。64 → 512：8 worker、1e6 元素交替配对整步 −2.8～−3.5% |
 | `ENTJOY_TILES_UNIFORM_ALL` | 开 | 等宽边界推导与批内快照覆盖任意 cs；`=0` 收窄到 cs <= 16 |
-| `ENTJOY_KERNEL_O2` | 关 | 构建期：`=1` 关闭 ClangCL 的附加 O3 优化选项，保留基础 `/O2 /fp:fast`。默认追加 `-O3 -ffp-contract=fast`；转译内核使用 `-fno-unroll-loops`，调度器使用 `-funroll-loops`。AutoSIMD 精度目标保留独立配置 |
+| `EntJoyKernelO2`（MSBuild 属性） | 关（`=1` 才关 O3） | 构建期：`-p:EntJoyKernelO2=1` 关闭 ClangCL 的附加 O3 优化选项，保留基础 `/O2 /fp:fast`。默认追加 `-O3 -ffp-contract=fast`；转译内核使用 `-fno-unroll-loops`，调度器使用 `-funroll-loops`。AutoSIMD 精度目标保留独立配置 |
 | `ENTJOY_JCC_TARGET_US` | 6400 | `ResolveChunkSize` 的 `two_factor` 分支唯一消费者（目标每 tile 串行量，µs） |
 | `ENTJOY_SPIN_BUSY` | 8192 | busy 自旋窗（pause 次数）。**只改自旋时长，不改变语义** |
 | `ENTJOY_STATS` | 开 | 诊断统计总开关（`=0` 旁路全部纯诊断 RMW）。⚠ `g_backendBatchesOutstanding` **不**受它门控 |
@@ -68,9 +67,10 @@ NativeTranspiler 回归另实际编译、运行 Debug/Release 的 Relationship C
 
 | env | 默认 | 语义 |
 |---|---|---|
-| `ENTJOY_NATIVE_ALLOW_MISMATCHED_FALLBACK` | 关 | 允许加载**版本不匹配**的原生库（默认拒绝；`=1` 才放行） |
 | `ENTJOY_WORKER_AFFINITY` | 关 | worker 绑核（默认交 OS 自由调度，避免 SMT 双线程死绑共享执行单元） |
 | `ENTJOY_JCC_ROBUST` | 关 | JCC 健壮分类（环形窗中位数 + 最小样本 + 冷却 + 双向迟滞 + 周期探针）。**价值 = 可复现性，不是速度**：同一负载 8 rep 下默认档 chunk 呈**双带**、摆 **11.2×**（更早抽样见过 ~40×），开启后压到 **1.0001×**。**已按纪律验收（6 对同会话/逐对同号/五段全看）⇒ 结论"不提默认"，理由 = 性能中性无净收益**：整步在 **median 口径 +0.054 ms（2/6）** 与 **min 口径 −0.081 ms（4/6）** 下**符号相反**、都没达到"逐对同号"；`count` 段稳定略好（5/6、−0.06 ms）。⚠ 两臂共有的 ~2× 偶发停顿是 doc12 表 16 已定性的 **GC/OS 停顿**（只污染 median 口径），**不是**本开关的缺点。⇒ 定位为**可选的可复现性阀**（显式开启可换稳定，代价是偶发停顿）；或改用**钉住 `cs`**（`ENTJOY_JOB_BATCH_TABLE` / `ENTJOY_TILES_PER_WORKER`）这条更便宜的路径。⚠ 开启后被判 mem-bound 的 job 只写**粗**成本通道（`GetPerElemCost` 可能为 0，须读 `GetCoarseCost`） |
+
+原生库版本/ABI 不匹配**没有环境变量放行口**：`NativeDll` 只接受与托管侧 `ExpectedJobSystemAbiVersion` 一致的导出；不匹配或装载失败时不会加载。`JobScheduler.Initialize` 走 `AllowFallback`，失败回退托管并打印 `[EntJoy][WARN]`；`NativeJobScheduler.Initialize` 默认 `RequireNativeIfPresent`，文件存在却装载/初始化失败时显式抛错。装载器细节见 [加固交接](JobSystem与Transpiler加固交接.md)。
 
 ⚠ **不在框架 env 面、但影响所有跨栈读数：主线程 assist** —— 框架只提供托管 API
 `NativeJobScheduler.SetMainThreadAssistEnabled`（导出 `JobSystem_SetMainThreadAssistEnabled`），
@@ -100,6 +100,8 @@ JobScheduler.Initialize(new JobConfig
 
 `JobConfig` 字段是预设基线，始终写入原生配置；`NativeSettings` 按键覆盖同一预设。
 可空字段为 `null` 时不写该键，由内置默认值决定。
+
+预设、覆盖与默认三档的优先级，以及「进程环境变量不会被采纳」，由 [tests/JobConfigPrecedence](../../tests/JobConfigPrecedence/README.md) 在 CI 的 Windows 原生腿验证。
 
 `NativeSettings` 在原生启动前写入 `JobSystemConfig` 支持的设置。键沿用 `ENTJOY_*` 命名，例如 `ENTJOY_SPIN_BUSY`、`ENTJOY_TILES_PER_WORKER`、`ENTJOY_WAKE_POLL`。
 
@@ -138,7 +140,6 @@ JobScheduler.Initialize(new JobConfig
 | `ENTJOY_JOB_BATCH_TABLE` / `_DUMP` | 逐 job 内批档表（键 = 内核在本模块内的 **RVA**，非 ASLR 指针哈希）；`_DUMP` 打首见键的尺寸 |
 | `ENTJOY_BATCHID_CALLBACK` | 逐批回调（把托管异常绑定到具体 batch） |
 | `ENTJOY_DEBUG` | Dear ImGui 调试面板 |
-| `ENTJOY_DUMP_BINDINGS` | 生成器侧：dump 形参绑定 |
 
 启动期回显（`[SIMD]`、`[JOBBATCHTABLE]`、`[CLAIM*]`、`JobSystem|guided=…`、DLL 绑定自证）与收尾摘要（`[JOBPHYS]`/`[JOBGEN]`/`[JOBF6]`/`[JOBGEOM]`/`[JOBF2F4]`/`[JOBWAKE]`/`[JOBWAKEPOLL]`）默认不打印：调用 `NativeJobScheduler.Report()` 时一次性输出。
 
@@ -161,12 +162,17 @@ batch 在核内顺序执行、空闲核按"偷一半"再平衡（[Unity 手册](
 
 ## E. 构建期开关（生成器 / MSBuild）
 
-| 开关 | 默认 | 语义 |
+下表开关都是 **MSBuild 属性**，用 `-p:<Name>=<value>`（或 csproj 属性）传入；实体是 `src/EntJoy.Jobs/msbuild/EntJoy.Jobs.props` 中的 `CompilerVisibleProperty`，只设环境变量不会到达生成器。
+
+| 开关（MSBuild 属性） | 默认 | 语义 |
 |---|---|---|
-| `ENTJOY_LTO` | 关（`== "1"` 才开） | 给 `NativeTranspiled` 开 LTO（MSVC `/GL`+`/LTCG` 等价物）；生成器把开关写进 CMake |
-| `ENTJOY_NT_SNAP_DIR` | — | 发射面快照目录（夹具的 emit-snapshot 基线） |
-| `EntJoyAutoSimdMeasured` | error | AutoSIMD 显式放行（默认对未测量内核报错） |
-| `ENTJOY_MSVC_EXTRA_FLAGS` | — | 追加给 MSVC/真机构建的额外开关（**实验用**：R21/R27/R28/R34 用它试过 `/Os`、`/GS-`、`/Qpar-`）。⚠ 真机 `NativeTranspiled` 是 **clang-cl** 编的（VS 自带 LLVM），**MSVC 专属开关会被静默忽略** ⇒ 用它得到的"空结果"不等于"MSVC 也这样"（doc16 §44.16） |
+| `EntJoyLto` | 关（`=1` 才开） | 给 `NativeTranspiled` 开 LTO（MSVC `/GL`+`/LTCG` 等价物）；生成器把开关写进 CMake |
+| `EntJoyKernelO2` | 关（`=1` 才关 O3） | 关闭 ClangCL 的附加 O3 优化选项（见 B 节同名行） |
+| `EntJoyMsvcExtraFlags` | — | 追加给 MSVC/真机构建的额外开关（**实验用**：R21/R27/R28/R34 用它试过 `/Os`、`/GS-`、`/Qpar-`）。⚠ 真机 `NativeTranspiled` 是 **clang-cl** 编的（VS 自带 LLVM），**MSVC 专属开关会被静默忽略** ⇒ 用它得到的"空结果"不等于"MSVC 也这样"（doc16 §44.16） |
+| `EntJoyDumpBindings` | — | 生成器侧：把绑定源码落盘到指定路径 |
+| `ENTJOY_NT_SNAP_DIR` | — | 发射面快照目录（仅夹具测试读取的环境变量，不是生成器开关） |
+
+`AutoSIMD.Enabled` 不再有显式测量放行开关：早期 `EntJoyAutoSimdMeasured` / NT024 已移除（见 [边界文档](NativeTranspiler-Boundaries-and-Diagnostics.md#diagnostics)），由调用方按作业形态选择；详见 [AutoSIMD 实现交接](AutoSIMD-Implementation-Handoff.md)。
 
 ⚠ **2026-10-07 有一条"加了又撤"的开关，记在这里以免后人重走**：曾实现过构建期属性
 `EntJoyNativeUnityBatch`（`0` = 交付档单 TU / `N>0` = 每 N 个发射件一批的"开发档"，两档各占
@@ -204,7 +210,7 @@ batch 在核内顺序执行、空闲核按"偷一半"再平衡（[Unity 手册](
 
 ## F. 未决（保留观察）
 
-| env | 默认 | 状态 |
+| 入口 | 默认 | 状态 |
 |---|---|---|
-| `ENTJOY_GUIDED_TILES` / `_K` / `_FLOOR` | 关 | driven by `g_guidedEnabled`（**guided 的 tile 尺寸**策略，chunk ∝ 剩余）。与已删的 `ENTJOY_CLAIM_GUIDED`（**认领预算**收缩）是**不同机制**；文档对该轴**无否证结论** ⇒ 暂不删。它经公开导出 `JobSystem_ConfigureGuided` + 托管 `NativeJobScheduler.SetGuidedEnabled` 暴露 ⇒ 删除会动 ABI，需单独决策 |
-| `ENTJOY_FORCE_INNER_BATCH` | 0 = 关 | 强制显式内批 + 跳过 JCC；同时是 `JOB_BATCH_TABLE` 未命中时的**活回退支** |
+| `JobSystem_ConfigureGuided` / `NativeJobScheduler.SetGuidedEnabled`（API，不是环境变量或设置键） | 关 | driven by `g_guidedEnabled`（**guided 的 tile 尺寸**策略，chunk ∝ 剩余）。与已删的 `ENTJOY_CLAIM_GUIDED`（**认领预算**收缩）是**不同机制**；文档对该轴**无否证结论** ⇒ 暂不删。它经公开导出 `JobSystem_ConfigureGuided` + 托管 `NativeJobScheduler.SetGuidedEnabled` 暴露 ⇒ 删除会动 ABI，需单独决策 |
+| `ENTJOY_FORCE_INNER_BATCH`（设置键） | 0 = 关 | 强制显式内批 + 跳过 JCC；同时是 `JOB_BATCH_TABLE` 未命中时的**活回退支** |

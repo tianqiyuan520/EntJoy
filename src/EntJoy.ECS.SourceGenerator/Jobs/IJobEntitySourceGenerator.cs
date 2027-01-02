@@ -43,6 +43,11 @@ namespace EntJoy.ECS.SourceGenerator
             "{0}",
             "EntJoy.ECS.SourceGenerator", DiagnosticSeverity.Error, true);
 
+        private static readonly DiagnosticDescriptor ManagedListRelationshipParameter = new(
+            "EJ2026", "Managed list relationship cannot be an Execute column parameter",
+            "Parameter '{0}' on IJobEntity '{1}' uses a managed list relationship; managed list relationships have no chunk column and cannot be Execute parameters. Use a business component or an explicit query.",
+            "EntJoy.ECS.SourceGenerator", DiagnosticSeverity.Error, true);
+
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
             // 唯一管线入口：先收集候选，再按固定诊断优先级处理；每个类型至多发射一个 HintName。
@@ -82,6 +87,15 @@ namespace EntJoy.ECS.SourceGenerator
                             job.JobType.Locations.FirstOrDefault(), job.JobType.Name));
                         continue;
                     }
+                    bool listedRelationshipError = false;
+                    foreach (var parameter in job.Execute.Parameters)
+                    {
+                        if (!JobQueryFilters.IsManagedListRelationship(parameter.Type)) continue;
+                        spc.ReportDiagnostic(Diagnostic.Create(ManagedListRelationshipParameter,
+                            parameter.Locations.FirstOrDefault(), parameter.Name, job.JobType.Name));
+                        listedRelationshipError = true;
+                    }
+                    if (listedRelationshipError) continue;
                     if (job.QueryFilters.Errors.Count > 0)
                     {
                         foreach (var error in job.QueryFilters.Errors)

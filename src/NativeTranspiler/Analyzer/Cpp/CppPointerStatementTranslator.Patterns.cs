@@ -117,7 +117,9 @@ namespace NativeTranspiler.Analyzer
             TranslateExpression(switchStmt.Expression);
             _builder.AppendLine(";");
 
-            string exitLabel = $"__ej_pattern_switch_end_{_patternSwitchExitCounter++}";
+            string exitLabel = PatternSwitchLabelScope.Length == 0
+                ? $"__ej_pattern_switch_end_{_patternSwitchExitCounter++}"
+                : $"__ej_pattern_switch_end_{PatternSwitchLabelScope}_{_patternSwitchExitCounter++}";
             _patternSwitchExitLabels[switchStmt] = exitLabel;
             bool first = true;
             foreach (var section in caseSections)

@@ -142,10 +142,12 @@ namespace JobSystem {
     // 句柄编码：ABI 只暴露 (代次 | 槽位)，解析必须过代次校验；解绑让所有旧句柄立即失效。
     void* EncodeHandle(HandleState* state) noexcept;
     HandleState* ResolveHandle(void* raw) noexcept;
+    // 在槽锁内完成身份校验并取得一个引用（调用方用 ReleaseState 释放）；陈旧句柄返回 nullptr。
+    HandleState* ResolveHandleAndAcquire(void* raw) noexcept;
     void NoteStaleHandleRelease() noexcept;
     void ResetHandleGenCountersForTests() noexcept;
     void GetHandleGenCounters(uint64_t* out, int count) noexcept;
-    void BindHandleSlot(HandleState* state) noexcept;
+    bool BindHandleSlot(HandleState* state) noexcept;
     void DetachHandleSlot(HandleState* state) noexcept;
 
     void AcquireState(HandleState* state) noexcept;
@@ -189,6 +191,9 @@ namespace JobSystem {
         return false;
     }
     void AddContinuationOrRunNow(HandleState* state, std::function<void()> continuation);
+    // 枚举组合 state 的传递依赖（不含 root 自身）并编码为原生句柄；outHandles 为空时只返回总数。
+    // 写入 outHandles 的每一项都带一个新的引用，调用方负责 Release（C ABI 为 JobSystem_ReleaseHandle）。
+    int CollectDependencyHandles(HandleState* root, void** outHandles, int capacity) noexcept;
     int CurrentWorkerCount();
 
     // C# 注册"当前 batch"回调。每次 job 执行窗口入口调 cb(batchId)、

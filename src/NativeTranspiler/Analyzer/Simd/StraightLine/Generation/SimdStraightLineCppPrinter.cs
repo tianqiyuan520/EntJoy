@@ -11,10 +11,12 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
 
         private string? _initialFinishedMask;
         private int _storeValueCounter;
+        private string _indexName = "index";
 
         public string Print(SimdStraightLineMethod method, string? initialFinishedMask = null)
         {
             _initialFinishedMask = initialFinishedMask;
+            _indexName = method.IndexName;
             _storeValueCounter = 0;
             _text.Clear();
             _indent = 0;
@@ -31,7 +33,16 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             {
                 case SimdStraightLineBlock block:
                     if (block.Annotation != null) Line("// " + block.Annotation);
-                    foreach (var child in block.Statements) PrintStatement(child);
+                    if (block.IsScope)
+                    {
+                        Line("{");
+                        _indent++;
+                        foreach (var child in block.Statements) PrintStatement(child);
+                        _indent--;
+                        Line("}");
+                    }
+                    else
+                        foreach (var child in block.Statements) PrintStatement(child);
                     return;
                 case SimdStraightLineDeclaration declaration:
                     if (declaration.Initializer == null) throw new InvalidOperationException("StraightLine declaration without initializer");
@@ -193,7 +204,8 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
         {
             // The batch index names the contiguous full-width range starting at si. Value types
             // with a native pointer store write all lanes at once; gather lanes keep the scalar load path.
-            if (_initialFinishedMask == null && element.Index is SimdStraightLineName { Name: "index" })
+            if (_initialFinishedMask == null && element.Index is SimdStraightLineName
+                && ((SimdStraightLineName)element.Index).Name == _indexName)
             {
                 if (value is SimdStraightLineBroadcast
                     || (value is not SimdStraightLineGather && value.Type.IsVector
@@ -336,7 +348,8 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                 case SimdStraightLineGather gather:
                     // A full-width slice of the batch index is a contiguous vector load, not a per-lane gather.
                     if (_initialFinishedMask == null && gather.ActiveMask == null
-                        && gather.Index is SimdStraightLineName { Name: "index" }
+                && gather.Index is SimdStraightLineName
+                && ((SimdStraightLineName)gather.Index).Name == _indexName
                         && gather.Type.Base is SimdStraightLineBaseKind.Float or SimdStraightLineBaseKind.Int or SimdStraightLineBaseKind.Double)
                 return $"simd_value<{TypeName(new SimdStraightLineType(gather.Type.Base, SimdStraightLineLane.Scalar))}>::load({gather.Collection.Emitted} + autosimdOffset)";
                     var gatherIndex = Expression(gather.Index);

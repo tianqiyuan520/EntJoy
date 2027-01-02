@@ -40,7 +40,7 @@ namespace EntJoy.JobSystem
 
         /// <summary>
         /// 在派发暂停后，用新文件名载入并验证候选模块，再发布新句柄和注册表。
-        /// 已排空且无裸导出借用的模块在发布新模块后释放。
+        /// 排空并发布新模块后释放旧模块；裸 GetNativeExportPtr 指针不跨重载保持有效。
         /// </summary>
         /// <returns>成功 = `Swapped`；其余为带原因的拒绝，不抛异常。</returns>
         internal static NativeReloadResult ReloadNativeTranspiledCore(string path)
@@ -123,7 +123,10 @@ namespace EntJoy.JobSystem
                         JobSystem_BindBatchName(type.Name, pointer);
                     Volatile.Write(ref _module, candidate);
                     published = true;
-                    releaseCurrent = !current.Usage.HasUnscopedExports;
+                    // 未缩放的原始导出指针不是长期租约：热重载在 DrainAll 后换模块，
+                    // 调用方若缓存指针跨重载使用将悬垂（契约见 GetNativeExportPtr 文档）。
+                    // 旧行为用 HasUnscopedExports 永久钉住旧模块，工具一次探测就泄漏一个 DLL。
+                    releaseCurrent = true;
                 }
                 if (releaseCurrent) ReleaseTranspiledModule(current.Handle);
                 return new NativeReloadResult(NativeReloadOutcome.Swapped, "", true, candidate.Generation);
@@ -131,7 +134,7 @@ namespace EntJoy.JobSystem
             finally
             {
                 _candidateBatchNames = null;
-                if (!published && !candidate.Usage.HasUnscopedExports)
+                if (!published)
                     ReleaseTranspiledModule(candidate.Handle);
             }
         }
@@ -146,7 +149,6 @@ namespace EntJoy.JobSystem
             {
                 var module = CurrentModule;
                 var pointer = GetNativeExportPtr(module.Handle, entryPointName);
-                module.Usage.HasUnscopedExports = true;
                 return pointer;
             }
         }
@@ -173,12 +175,17 @@ namespace EntJoy.JobSystem
         }
 
         /// <summary>按名解析 NativeTranspiled 导出地址；模块不存在或导出缺失时返回 false。</summary>
-        internal static bool TryGetNativeTranspiledExport(string entryPointName, out IntPtr address)
+    internal static bool TryGetNativeTranspiledExport(string entryPointName, out IntPtr address)
+    {
+        address = IntPtr.Zero;
+        if (string.IsNullOrEmpty(entryPointName)) return false;
+        // 与热重载发布会话互斥：不能在模块已换/已释放后用它尝试取导出。
+        lock (ModuleGate)
         {
-            address = IntPtr.Zero;
             IntPtr handle = CurrentModule.Handle;
             return handle != IntPtr.Zero && NativeLibrary.TryGetExport(handle, entryPointName, out address);
         }
+    }
 
         internal static bool HasNativeTranspiledModule
             => CurrentModule.Handle != IntPtr.Zero;

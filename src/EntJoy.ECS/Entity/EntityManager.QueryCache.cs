@@ -20,8 +20,8 @@ namespace EntJoy.ECS
         {
             structuralVersion++;
             _structuralQueryVersion.Invalidate();
-            // 没有任何关系数据时关系查询结果不受影响，省掉一次令牌失效。
-            if (!_relationIndex.IsEmpty) _relationshipQueryVersion.Invalidate();
+            // 结构变化也可能释放/重建 Chunk；关系查询的视图同样失效，不能以索引是否为空跳过。
+            _relationshipQueryVersion.Invalidate();
         }
 
         private void InvalidateRelationshipQueries(int changes = 1)

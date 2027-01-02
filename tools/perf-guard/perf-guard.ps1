@@ -37,6 +37,26 @@ $loadBefore = [int]((Get-CimInstance Win32_Processor | Measure-Object -Property 
 $baselinePath = Join-Path $PSScriptRoot 'baseline.json'
 $baseline = Get-Content $baselinePath -Raw | ConvertFrom-Json
 
+# The gate and the baseline must describe the same arms; a missing key would silently skip
+# an arm and a stale extra key would make the recorded baseline look broader than it is.
+$expectedArms = @(
+    'ijob_ns_per_job',
+    'batch_single_ns_per_job',
+    'chunk_job_cpp_1024_us',
+    'query_foreach_100k_us',
+    'chunk_job_cpp_100k_us',
+    'chunk_job_csharp_100k_us',
+    'entity_job_cpp_100k_us',
+    'entity_job_empty_cpp_100k_us',
+    'entity_job_managed_100k_us'
+)
+$baselineArms = @($baseline.PSObject.Properties.Name | Where-Object { $_ -ne 'note' })
+$missingArms = @($expectedArms | Where-Object { $baselineArms -notcontains $_ })
+$extraArms = @($baselineArms | Where-Object { $expectedArms -notcontains $_ })
+if ($missingArms.Count -gt 0 -or $extraArms.Count -gt 0) {
+    throw ("baseline.json arms do not match perf-guard's 9 arms. Missing: [" + ($missingArms -join ', ') + "]; extra: [" + ($extraArms -join ', ') + "]")
+}
+
 $jobExe = Join-Path $Root 'tools\JobSubmitBench\bin\Release\net8.0\JobSubmitBench.dll'
 $ecsExe = Join-Path $Root 'tools\EcsComparison\bin\Release\net8.0\EcsComparison.dll'
 $fail = @()

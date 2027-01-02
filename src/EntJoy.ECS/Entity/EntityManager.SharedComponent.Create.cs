@@ -22,6 +22,8 @@ namespace EntJoy.ECS
             CompleteActiveJobs();
             using (EnterStructural())
             {
+                if (RequiredComponentRegistry.TryExpand(types, out ComponentType[] expanded))
+                    types = expanded;
                 var targetArch = GetOrCreateArchetype(types);
                 if (sharedValues == null || sharedValues.Length == 0)
                 {

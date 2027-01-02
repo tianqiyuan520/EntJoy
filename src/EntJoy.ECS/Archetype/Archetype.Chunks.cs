@@ -8,6 +8,9 @@ namespace EntJoy.ECS
     // Archetype Chunk 管理
     public unsafe sealed partial class Archetype : IDisposable
     {
+        // 测试用故障注入：仅在 Chunk 构造前消耗一次并抛出，用于验证失败回滚账本。
+        internal int ChunkConstructionFailureCount;
+
         public void AddEntity(Entity entity, out int chunkIndex, out int slotInChunk)
         {
             if (HasSharedColumns)
@@ -51,7 +54,15 @@ namespace EntJoy.ECS
             bool reusedHole = _freeChunks.Count > 0;
             nint chunkMem = AllocateFromSlab();
             Chunk newChunk;
-            try { newChunk = new Chunk(_sharedMetadata, chunkMem); }
+            try
+            {
+                if (ChunkConstructionFailureCount > 0)
+                {
+                    ChunkConstructionFailureCount--;
+                    throw new InvalidOperationException("Injected Chunk construction failure.");
+                }
+                newChunk = new Chunk(_sharedMetadata, chunkMem);
+            }
             catch
             {
                 // 块构造失败：把槽位还回去，否则这片 slab 的账本永远对不上。
@@ -71,6 +82,7 @@ namespace EntJoy.ECS
             if (reusedHole)
             {
                 _freeChunks.Add(chunkMem);
+                slab.ReleasedCount++;
                 return;
             }
             if (_currentSlab == slab)

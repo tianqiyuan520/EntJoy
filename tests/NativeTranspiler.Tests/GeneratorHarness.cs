@@ -98,6 +98,13 @@ namespace EntJoy.Collections
         public int Length => _length;
         public T this[int index] { get { return default; } set { } }
     }
+    public unsafe struct UnsafeList<T> where T : unmanaged
+    {
+        private void* _buffer;
+        private int _length;
+        public int Length => _length;
+        public T this[int index] { get { return default; } set { } }
+    }
     public struct NativeReference<T> where T : unmanaged
     {
         private NativeArray<T> _value;

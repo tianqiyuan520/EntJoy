@@ -54,6 +54,8 @@ namespace NativeTranspiler.Analyzer
             }
             string nativeAvailable = AppendIspcScope(sb, 3, facts.IsIspc);
             AppendAt(sb, 3, $"if (!{nativeAvailable}) return {fallback};");
+            // 生成绑定直传 _nativeHandle：必须先拒绝 Native/Managed 混用，避免托管依赖被静默丢弃。
+            AppendAt(sb, 3, "dependsOn.ValidateScheduleDependency(nativeBackend: true);");
             if (!facts.IsIspc) AppendAt(sb, 3, "using var __exports = NativeJobScheduler.EnterNativeExports();");
             AppendAt(sb, 3, "ApplyRegistrations();");
             string function = hasRange ? BindingsNames.BatchFuncPtr(jobStruct) : BindingsNames.JobFuncPtr(jobStruct);
@@ -355,6 +357,7 @@ namespace NativeTranspiler.Analyzer
             {
                 string nativeScheduleAvailable = AppendIspcScope(sb, 3, facts.IsIspc);
                 AppendAt(sb, 3, $"if (!{nativeScheduleAvailable}) return {scheduleFallback};");
+                AppendAt(sb, 3, "dependsOn.ValidateScheduleDependency(nativeBackend: true);");
                 if (!facts.IsIspc) AppendAt(sb, 3, "using var __exports = NativeJobScheduler.EnterNativeExports();");
                 AppendAt(sb, 3, "ApplyRegistrations();");
                 AppendAt(sb, 3, "return new JobHandle(ChunkJobScheduler.ScheduleEntityRangeRawWithWorkerCapAndRangeSize(");

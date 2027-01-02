@@ -13,6 +13,8 @@
 #   [2] #anchor                     -> must match a heading slug or an <a id="..."> in the same file
 #   [3] relative/path               -> must exist on disk
 #   [4] relative/path#anchor (.md)  -> path must exist and the target must contain that anchor
+#   [5] [text](x.md) section N      -> target must have a heading numbered N (e.g. "## 4." / "## 7 ")
+#                                      (guards plain-text section numbers that Markdown links do not carry)
 #
 # Exit code: 0 = all links resolve; 1 = at least one broken link.
 # ASCII only on purpose: Windows PowerShell 5.1 reads non-BOM UTF-8 as ANSI and mangles it.
@@ -48,7 +50,17 @@ function Get-Anchors([string]$path) {
         if ($line -match '^#{1,6}\s+(.*)$') { [void]$set.Add((Get-Slug $Matches[1])) }
         foreach ($m in [regex]::Matches($line, '<a\s+id="([^"]+)"')) { [void]$set.Add($m.Groups[1].Value.ToLowerInvariant()) }
     }
-    return $set
+    return ,$set
+}
+
+function Get-HeadingNumbers([string]$path) {
+    $set = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($line in [IO.File]::ReadAllLines($path, [Text.Encoding]::UTF8)) {
+        if ($line -match '^#{1,6}\s*(?:\u00A7\s*)?(\d+)(?:[\.、\)]|\s|$)') {
+            [void]$set.Add([int]$Matches[1])
+        }
+    }
+    return ,$set
 }
 
 # ---- file list: tracked markdown, minus frozen/historical and third-party trees ----
@@ -96,6 +108,30 @@ foreach ($f in $files) {
                 if (-not (Get-Anchors $full).Contains($anchor.ToLowerInvariant())) {
                     $broken.Add("${f}:${lineno} : $target  <- anchor missing in target")
                 }
+            }
+        }
+        # A local .md link followed by a section reference (U+00A7 + number) on the same line
+        # must point at a numbered heading in the target.
+        foreach ($m in [regex]::Matches($line, '\[[^\]]*\]\(([^)\s#]+\.md)(?:#[^)\s]*)?\)([^\[\r\n]*?)\u00A7\s*(\d+)')) {
+            $targetPath = $m.Groups[1].Value
+            $number = [int]$m.Groups[3].Value
+            $full = [IO.Path]::GetFullPath((Join-Path $dir $targetPath.Replace('/', [IO.Path]::DirectorySeparatorChar)))
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+            if (-not (Get-HeadingNumbers $full).Contains($number)) {
+                $broken.Add("${f}:${lineno} : $targetPath section $number  <- no numbered heading '$number' in target")
+            }
+        }
+        # Bare `file.md §N` references (not hidden inside a Markdown link) must resolve too.
+        foreach ($m in [regex]::Matches($line, '(?<!\]\()(?<![A-Za-z0-9_./\\-])([A-Za-z0-9_./\\-]+\.md)\s*\u00A7\s*(\d+)')) {
+            $targetPath = $m.Groups[1].Value
+            $number = [int]$m.Groups[2].Value
+            $full = [IO.Path]::GetFullPath((Join-Path $dir $targetPath.Replace('/', [IO.Path]::DirectorySeparatorChar)))
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                $broken.Add("${f}:${lineno} : $targetPath section $number  <- bare reference target missing")
+                continue
+            }
+            if (-not (Get-HeadingNumbers $full).Contains($number)) {
+                $broken.Add("${f}:${lineno} : $targetPath section $number  <- no numbered heading '$number' in target")
             }
         }
     }

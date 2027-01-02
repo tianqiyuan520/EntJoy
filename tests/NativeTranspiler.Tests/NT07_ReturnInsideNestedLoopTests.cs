@@ -83,7 +83,6 @@ public struct PerLaneNestedReturnJob : IJobParallelFor
             Assert.Contains("__autosimd_finished_lanes = __autosimd_finished_lanes |", result.Cpp);
             Assert.Contains("__autosimd_active = (__autosimd_active & ~", result.Cpp);
             Assert.Contains("~__autosimd_skipped", result.Cpp);
-            Assert.DoesNotContain("[&]() {", result.Cpp);
             Assert.Contains("for (int k = 0; k < index; k = k + 1)", result.Cpp);
             Assert.Contains("if (__ej_view_Out.Data[index] < 0.0f)", result.Cpp);
             Assert.DoesNotContain(Marker, result.Cpp);

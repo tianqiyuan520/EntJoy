@@ -59,6 +59,7 @@ namespace EntJoy.ECS
             CheckDisposed();
             if (RequiredComponentRegistry.TryExpand(types, out ComponentType[] expanded))
                 types = expanded;
+            for (int i = 0; i < types.Length; i++) ComponentTypeManager.ValidateLifecycleHooks(types[i]);
             using var mutation = BeginStructuralMutation();
             // 目标原型要在锁内取，所以有在飞 Job 时先等完。
             if (!JobBookkeepingIdle()) CompleteActiveJobs();
@@ -90,6 +91,7 @@ namespace EntJoy.ECS
             if (count <= 0 || output == null || outputCapacity <= 0 || types == null) return 0;
             if (RequiredComponentRegistry.TryExpand(types, out ComponentType[] expanded))
                 types = expanded;
+            for (int i = 0; i < types.Length; i++) ComponentTypeManager.ValidateLifecycleHooks(types[i]);
             using var mutation = BeginStructuralMutation();
             if (count > outputCapacity) count = outputCapacity;
             CompleteActiveJobs();
@@ -128,13 +130,18 @@ namespace EntJoy.ECS
             CheckDisposed();
             using var mutation = BeginStructuralMutation();
             var componentType = ComponentTypeManager.GetComponentType<T>();
-            CompleteRelationWriteJobs(entity, componentType);
+            if (!componentType.IsMultiRelation && RequiredComponentRegistry.GetDirectForAdd(componentType.Type).Length > 0)
+                CompleteActiveJobs();
+            else
+                CompleteRelationWriteJobs(entity, componentType);
             using var changes = BeginRelationChanges();
             using (EnterStructural())
             {
                 ValidateEntity(entity);
                 if (!GetEntityInfoRef(entity.Id).Archetype.Has(componentType.Type))
                     throw new InvalidOperationException($"Entity {entity} has no '{componentType.Type}' column.");
+                if (!componentType.IsMultiRelation)
+                    AddMissingRequiredComponents(entity, componentType);
                 SetSingleRelationCore(entity, componentType, (byte*)Unsafe.AsPointer(ref value), sizeof(T));
             }
         }
@@ -208,6 +215,7 @@ namespace EntJoy.ECS
                 }
                 if (compIdx < 0) continue;
                 byte* dst = (byte*)loc.ChunkMemory + loc.ChunkOffsets[compIdx] + loc.SlotInChunk * elemSize;
+                ComponentTypeManager.DestroyComponentValue(metadata, dst);
                 Buffer.MemoryCopy(srcValues + (long)i * elemSize, dst, elemSize, elemSize);
                 ref var info = ref GetEntityInfoRef(id);
                 arch.NotifyComponentChanged(info.ChunkIndex, info.SlotInChunk, compIdx);
@@ -234,6 +242,8 @@ namespace EntJoy.ECS
                     if (!GetEntityInfoRef(srcEntities[i].Id).Archetype.Has(metadata.Type))
                         throw new InvalidOperationException(
                             $"Entity {srcEntities[i].Id} has no {metadata.Type} column; add the component before writing it.");
+                    if (!metadata.IsMultiRelation)
+                        AddMissingRequiredComponents(srcEntities[i], metadata);
                     SetSingleRelationCore(srcEntities[i], metadata, srcValues + (long)i * elemSize, elemSize);
                     updated++;
                 }

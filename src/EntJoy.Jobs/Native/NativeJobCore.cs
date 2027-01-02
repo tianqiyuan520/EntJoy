@@ -193,7 +193,6 @@ namespace EntJoy.JobSystem
         {
             public long Started;
             public int Active;
-            public bool HasUnscopedExports;
         }
 
         private static TranspiledModule _module = new(IntPtr.Zero, 1, null, null, null, 0, new());
@@ -251,8 +250,11 @@ namespace EntJoy.JobSystem
         }
         private static int _shutdownRequested;
         // NativeDll 与生成内核均须匹配此 ABI（包含 ECS 逐实体过滤数据布局）。
-        private const uint ExpectedJobSystemAbiVersion = 5;
-        private const uint ExpectedNativeTranspiledAbiVersion = 8;
+        // ABI 7: 分配器回调携带 owner token（NativeContainers::UnsafeList 按 alignof(T) 分配并校验所有权）。
+        private const uint ExpectedJobSystemAbiVersion = 7;
+        // ABI 10: NativeContainers.h 的 UnsafeList 分配回调改为携带 owner token；
+        // 旧生成内核仍按两参数调用回调，必须拒绝而不是在扩容时错位调用。
+        private const uint ExpectedNativeTranspiledAbiVersion = 10;
 
         internal static IntPtr NativeDllHandle => Volatile.Read(ref _nativeDll);
 
@@ -276,7 +278,7 @@ namespace EntJoy.JobSystem
         // 可选导出（老 DLL 没有 ⇒ null ⇒ 按名批表绑不上，行为 = 该 env 无效）。
         private static delegate* unmanaged[Cdecl]<byte*, IntPtr, int> _jobSystem_BindBatchName;
         private static delegate* unmanaged[Cdecl]<byte*, int, int> _jobSystem_TakeLastError;
-        private static delegate* unmanaged[Cdecl]<int, delegate* unmanaged[Cdecl]<int, void*>, delegate* unmanaged[Cdecl]<void*, void>, void> _jobSystem_RegisterAllocator;
+        private static delegate* unmanaged[Cdecl]<int, delegate* unmanaged[Cdecl]<int, int, ulong*, void*>, delegate* unmanaged[Cdecl]<void*, ulong, void>, void> _jobSystem_RegisterAllocator;
         private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, IntPtr, IntPtr> _jobSystem_Schedule;
         private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, int, IntPtr, IntPtr> _jobSystem_ScheduleParallelForBatch;
         private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, int, int, int, IntPtr, IntPtr> _jobSystem_ScheduleParallelForRange;
@@ -307,6 +309,8 @@ namespace EntJoy.JobSystem
         private static IntPtr _jobSystem_ReleaseJobContext;
         private static delegate* unmanaged[Cdecl]<ulong> _jobSystem_GetCurrentBatchId;
         private static delegate* unmanaged[Cdecl]<IntPtr*, int, IntPtr> _jobSystem_CombineDependencies;
+        // 可选导出（后加）：枚举组合句柄的传递依赖，用于公开 NativeJobHandle(IntPtr) 包装的异常收集。
+        private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr*, int, int> _jobSystem_CollectDependencyHandles;
         private static delegate* unmanaged[Cdecl]<NativeJobSystemStats*, void> _jobSystem_GetStats;
         private static delegate* unmanaged[Cdecl]<uint> _jobSystem_GetStatsSize;
         // 布局指纹（可选导出，老 DLL 为 null）：比字节数更能抓「同宽字段换序」。

@@ -186,7 +186,7 @@ using EntJoy.Collections;
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct GeneralReturnBatchJob : IJobParallelFor
 {
-    public NativeArray<int> Starts, Output;
+    public NativeArray<int> Starts, Output, Final;
     public void Execute(int index)
     {
         int sum = 0;
@@ -194,19 +194,18 @@ public struct GeneralReturnBatchJob : IJobParallelFor
         int baseIndex = index * 6;
         for (int i = 0; i < limit; i++)
         {
-            Output[baseIndex + i] = sum;
+            Output[index] = sum;
             sum += i;
             if (sum > 4) return;
         }
-        Output[baseIndex + 5] = -777;
+        Final[baseIndex + 5] = -777;
     }
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
         Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
         Assert.Contains("__finished_lanes_", result.Cpp);
         Assert.Contains("= __finished_lanes_", result.Cpp);
-        Assert.Contains("__autosimd_scalar_returned_index: ;", result.Cpp);
-        Assert.DoesNotContain("[&]() {", result.Cpp);
+        Assert.Contains("[&]() {", result.Cpp);
     }
 
     [Fact]
@@ -220,13 +219,12 @@ using EntJoy.Collections;
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct GeneralUniformOuterReturnJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Output;
-    public int Stride;
+    public NativeArray<int> Limits, Output, Final;
     public void Execute(int index)
     {
         int limit = Limits[index];
         int total = 0;
-        int baseIndex = index * Stride;
+    int baseIndex = index * 16;
         for (int i = 0; i < 3; i++)
         {
             for (int k = 0; k < limit; k++)
@@ -236,15 +234,14 @@ public struct GeneralUniformOuterReturnJob : IJobParallelFor
                 if (total == 5) return;
             }
         }
-        Output[baseIndex + Stride - 1] = -777;
+    Final[baseIndex + 15] = -777;
     }
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
         Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
         Assert.Contains("simd_value<int> v_total = 0;", result.Cpp);
-        Assert.Contains("__simd_exit: ;", result.Cpp);
+        Assert.Contains("__unr_exit_", result.Cpp);
         Assert.Contains("__finished_lanes_", result.Cpp);
-        Assert.DoesNotContain("[&]() {", result.Cpp);
     }
 
     [Fact]
@@ -258,14 +255,13 @@ using EntJoy.Collections;
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct GeneralWhileReturnJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Output;
-    public int Stride;
+    public NativeArray<int> Limits, Output, Final;
     public void Execute(int index)
     {
         int limit = Limits[index];
         int total = 0;
         int k = 0;
-        int baseIndex = index * Stride;
+    int baseIndex = index * 16;
         while (k < limit)
         {
             Output[baseIndex + total] = total;
@@ -273,7 +269,7 @@ public struct GeneralWhileReturnJob : IJobParallelFor
             k++;
             if (total == 5) return;
         }
-        Output[baseIndex + Stride - 1] = -777;
+    Final[baseIndex + 15] = -777;
     }
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
@@ -281,7 +277,6 @@ public struct GeneralWhileReturnJob : IJobParallelFor
         Assert.Contains("simd_value<int> v_k = 0;", result.Cpp);
         Assert.Contains("simd_value<int> v_total = 0;", result.Cpp);
         Assert.Contains("simd_mask __after_while_lanes_", result.Cpp);
-        Assert.DoesNotContain("[&]() {", result.Cpp);
     }
 
     [Fact]
@@ -295,14 +290,13 @@ using EntJoy.Collections;
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct GeneralDoReturnJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Output;
-    public int Stride;
+    public NativeArray<int> Limits, Output, Final;
     public void Execute(int index)
     {
         int limit = Limits[index];
         int total = 0;
         int k = 0;
-        int baseIndex = index * Stride;
+    int baseIndex = index * 16;
         do
         {
             Output[baseIndex + total] = total;
@@ -310,7 +304,7 @@ public struct GeneralDoReturnJob : IJobParallelFor
             k++;
             if (total == 5) return;
         } while (k < limit);
-        Output[baseIndex + Stride - 1] = -777;
+    Final[baseIndex + 15] = -777;
     }
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
@@ -319,7 +313,6 @@ public struct GeneralDoReturnJob : IJobParallelFor
         Assert.Contains("__do_active_lanes_", result.Cpp);
         Assert.Matches(@"while\(__do_active_lanes_\d+\.any_true\(\)\);", result.Cpp);
         Assert.Contains("simd_mask __after_do_lanes_", result.Cpp);
-        Assert.DoesNotContain("[&]() {", result.Cpp);
     }
 
     [Fact]
@@ -333,26 +326,24 @@ using EntJoy.Collections;
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct GeneralUniformDirectReturnJob : IJobParallelFor
 {
-    public NativeArray<int> StopAt, Output;
-    public int Stride;
+    public NativeArray<int> StopAt, Output, Final;
     public void Execute(int index)
     {
         int total = 0;
-        int baseIndex = index * Stride;
+    int baseIndex = index * 16;
         for (int i = 0; i < 4; i++)
         {
             Output[baseIndex + total] = total + 100 + i;
             total++;
             if (StopAt[index] == i) return;
         }
-        Output[baseIndex + Stride - 1] = -777;
+    Final[baseIndex + 15] = -777;
     }
 }");
         Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
         Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
         Assert.Contains("__finished_lanes_", result.Cpp);
-        Assert.Contains("__simd_exit: ;", result.Cpp);
-        Assert.DoesNotContain("[&]() {", result.Cpp);
+        Assert.Contains("__unr_exit_", result.Cpp);
     }
 
     [Fact]

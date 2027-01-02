@@ -2,7 +2,7 @@
 
 > 适用对象：用 `[NativeTranspile]` 把 C# Job 转译为 C++/ISPC 并在原生调度器上运行的开发者。
 > 相关文档：[NativeTranspiler：边界、诊断与回归防线](NativeTranspiler-Boundaries-and-Diagnostics.md)（诊断清单与已知边界）、[EntJoy 运行时契约与已知限制](Runtime-Contracts-and-Known-Limitations.md)（运行时契约）。
-> 可运行参考：`tests/NuGetJobsConsumer`（Jobs-only，包消费）、`tests/NuGetConsumer`（ECS 侧，包消费）、`tools/NativeTranspilerFixture`（生成器回归夹具）、`samples/EntJoySample`（ISPC / AutoSIMD / 性能对比）。
+> 可运行参考：`tests/NuGetJobsConsumer`（Jobs-only，包消费）、`tests/NuGetConsumer`（ECS 侧，包消费）、`tools/NativeTranspilerFixture`（生成器回归夹具与 ISPC / AutoSIMD 对照）、`samples/EntJoySample`（18/25/26 号托管示例；其余编号目录为参考源码）。
 
 ---
 
@@ -19,7 +19,7 @@
 
 包从哪来：发布到 **nuget.org**（`dotnet add package EntJoy.ECS` / `EntJoy.Jobs`，可匿名还原）与 **GitHub Packages**
 （镜像源；该 feed 即使包公开也必须带 classic PAT，且建议配 `packageSourceMapping`）。发布由 `v*` tag 触发，
-详见[运行时契约与已知限制](Runtime-Contracts-and-Known-Limitations.md)与[边界、诊断与回归防线](NativeTranspiler-Boundaries-and-Diagnostics.md) §7。
+发布与还原凭据见[运行时契约与已知限制](Runtime-Contracts-and-Known-Limitations.md#nuget-contract)，诊断与边界见[边界、诊断与回归防线](NativeTranspiler-Boundaries-and-Diagnostics.md#diagnostics)。
 
 ---
 
@@ -51,7 +51,7 @@ new AddJob { Values = values, Delta = 1 }.Schedule(values.Length, 64).Complete()
 
 要点：
 
-- **只写 unmanaged 字段/参数/局部量**（组件是 `struct`，容器用 `NativeArray`/`NativeList`/裸指针）。
+- **只写 unmanaged 字段/参数/局部量**（组件是 `struct`，容器用 `NativeArray`/`NativeList`/裸指针；`UnsafeList<T>` 会被 NT051 拒绝）。
   托管类型（`string`、class、普通数组、委托、`switch` 表达式、`static readonly` 引用类型）会被**拦截并给出替代写法**（NT003/NT006），不会静默跳过。
 - **不要用 `checked { }` 等未支持构造**：生成器会写出 `__ENTJOY_UNSUPPORTED_*` 标记，`NativeCompileTask` **拒绝编译**（构建失败，报错含文件与行号），避免"编过但算了个寂寞"。
 - **调度 API 由生成器提供**：同一 job 在"托管执行"与"native 执行"下结果必须一致（`tests/NuGetConsumer` 里就有这种成对断言）。
@@ -73,6 +73,9 @@ new AddJob { Values = values, Delta = 1 }.Schedule(values.Length, 64).Complete()
   调度扩展方法位于命名空间 **`EntJoy.ECS.JobSystem`**，必须 `using`，否则会解析到不匹配的重载。
 - ECS 类的调度可显式指定 World（多 World 隔离）：`NativeTranspiler.Bindings.NativeExports.Schedule_<Job>(ref job, query, dependsOn, world)`；
   数组类 job **没有** World 概念（也就不存在 world 参数）。
+- **`innerBatchCount` 语义（`IJobFor` / `IJobParallelFor` / `IJobParallelForBatch`）**：`> 0` 为显式内批；`< 0` 强制以 `abs(innerBatchCount)` 作为内批（原生与托管回退一致）；`0` 由调度器自动选择内批（如 `ENTJOY_TILES_PER_WORKER`）。`int.MinValue` 在调度入口被拒绝。
+- **`SendEvent<T>` 仅支持 `IJobChunk`**：只有 Chunk Job 会生成事件缓冲写入并绑定所属 World；所有非 `IJobChunk` job（`IJob`、`IJobFor`、`IJobParallelFor`、`IJobParallelForBatch`、`IJobEntity`）与静态方法在生成期报 **NT050**（请改为主线程 `World.SendEvent` 或把工作移入 `IJobChunk`）。
+- **`UnsafeList<T>` 不接受为原生 job 字段/参数/局部**（**NT051**）：可写列表用 `NativeList<T>`，只读数组用 `NativeArray<T>`。`NativeList<T>` 的 `NT048` 仍覆盖仅托管成员（`Dispose`、Span/Array 视图、`GetListData` 等）。
 
 ### 2.3 属性选项（全部可选项，均有默认值）
 
@@ -103,9 +106,13 @@ public struct MyJob : IJobParallelFor { … }
 | `AutoSIMD = Enabled` + `IJobEntity` | 标量实体入口，应改用 `AutoSIMD.Disabled` | **NT031**（error） |
 | `AutoSIMD = Enabled` + `IJobChunk` | AutoSIMD 自动向量化普通 Chunk；显式访问 `ChunkEnabledMask` 时用 `AutoSIMD.Disabled` | 显式掩码时 **NT031**（error） |
 
-`MathPrecision` 作用于 AutoSIMD 向量体及标量余量，`Fastest` / `High` / `IEEE` 按 job 精度档选择。已接入 float 三角、双曲、指数/对数（含带底数 `Log`）、`Pow`/`Atan2`、`Sqrt`/`Abs`/`Round`/`Truncate`/`Floor`/`Ceiling`，以及 double 向量 `Sin`/`Cos`/`Tan`/`Exp`/`Log`/`Log10`/`Sqrt`/`Pow`/`Atan2`；`Sign`、`IEEERemainder`、double 取整/舍入及未后缀 double 字面量混合等仍回退标量。`float2`/`int2`/`uint2` pair 数组 gather、运算与构造写回、独立写入 overlap-tail、同数组读改写标量尾的安全边界见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)。
+`MathPrecision` 作用于 AutoSIMD 向量体及标量余量，`Fastest` / `High` / `IEEE` 按 job 精度档选择。已接入 float 三角、双曲、指数/对数（含带底数 `Log`）、`Pow`/`Atan2`、`Sqrt`/`Abs`/`Round`/`Truncate`/`Floor`/`Ceiling`，以及 double 向量 `Sin`/`Cos`/`Tan`/`Exp`/`Log`/`Log10`/`Sqrt`/`Pow`/`Atan2`。`Math.Sign` 的 int 向量已支持；float/double `Sign` 在静态 straight-line、批入口、IJob、Chunk 直接数组源上以 NaN 预扫描向量化；`IEEERemainder`（double/float）已支持；直接 `Math.Abs` 的 sbyte/short/int32 按 MinValue 预扫描支持。剩余回退边界包括部分 double 取整/舍入、部分未后缀 double 字面量混合、部分 pair 混合运算及未证明安全的形态，完整清单以 [AutoSIMD-Design](AutoSIMD-Design.md) 的「标量回退边界」为准。`float2`/`int2`/`uint2` pair 数组 gather、运算与构造写回、独立写入 overlap-tail、同数组读改写标量尾的安全边界见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)。
+
+`float2`/`int2`/`uint2` 的 C++ 数学镜像已补齐 C# `Mathematics` 的 `float2` `%`/`%=`/`++`/`--`、`int2` `/`/`%`/一元 `+`/标量与 pair 复合赋值/`++`/`--`、`uint2` `/`/`%`/复合赋值/`++`/`--`，以及 `math.asuint`（转译器已在 `NativeApiSurface` 映射 `EntJoy.Mathematics.math.asuint`）。`math.hash(float2/int2)` 也已由 `NativeApiSurface` 映射并由 `NativeMath.h` 提供 C++ 镜像（含 `hashFloatToUint` 对齐 .NET x64 float→uint 转换）；含 varying 实参调用按标量回退，不进入向量化。
 
 数值精度：`Fastest` / `High` 的向量数学使用平台近似内核，不保证与标量 libm 逐位一致；`IEEE` 使用逐 lane libm，仍可能因 FMA 融合、运算/归约顺序不同产生末位差异。整数、比较、掩码和整数求和按现有原生 fixture 做逐位对照；浮点数学和归约按 fixture 容差验证，不构成全局误差上界。若要求与标量逐位一致，使用 `AutoSIMD.Disabled` 或对关键计算做 bitwise 验证；需要严格数学精度时显式使用 `MathPrecision = SimdMathPrecision.IEEE`。
+
+整数 `/`、`%` 按宿主 C++ 算术语义执行，不建模托管 `DivideByZeroException` / `OverflowException`：除零与 `INT_MIN / -1` 在原生路径不保证抛异常，需要异常语义时在托管侧先校验或不对该段启用原生/AutoSIMD（详见 [运行时契约](Runtime-Contracts-and-Known-Limitations.md#已知设计限制不是实现性-bug)）。
 
 AutoSIMD 的归约、掩码分支与循环 lowering 见 [C++ 与 AutoSIMD 转译](Cpp-AutoSIMD-Translation.md)。所有入口共用一个 AutoSIMD 请求与统一 provenance（`// AutoSIMD: vectorized`），内部 lowering 策略由形态自动选择，不是版本。
 
@@ -127,13 +134,17 @@ AutoSIMD 的归约、掩码分支与循环 lowering 见 [C++ 与 AutoSIMD 转译
 | `EntJoyPrebuiltNativeDir` | **非空即进入 prebuilt-native 模式**：不编译 NativeDll，改为链接该目录下的 `NativeDll.lib` | 包模式由 props 设；源码模式留空 |
 | `EnableNativeCompile` | `false` 时跳过 CMake 原生编译（只生成 C++，不编 native） | 需要快速构建/CI 分阶段时手动传 |
 | `EntJoyConsumeMode` / `EntJoyIsPrebuiltNative` | 由 props 按文件位置自动判定（仓库内=Source，包内=Package） | 一般不用手设 |
+| `EntJoyLto` | `-p:EntJoyLto=1` 给 `NativeTranspiled` 开 LTO（默认关） | 需要时手动传 |
+| `EntJoyKernelO2` | `-p:EntJoyKernelO2=1` 关闭 ClangCL 的附加 `-O3`（默认追加） | 需要时手动传 |
+| `EntJoyMsvcExtraFlags` | `-p:EntJoyMsvcExtraFlags=<flags>` 追加额外编译参数（实验用；clang-cl 对 MSVC 专属开关可能静默忽略） | 需要时手动传 |
+| `EntJoyDumpBindings` | `-p:EntJoyDumpBindings=<path>` 把生成的绑定源码落盘（默认不写） | 需要时手动传 |
 
 > ⚠ **必须声明 `CompilerVisibleProperty`**：生成器通过 `build_property.*` 读上述属性，
 > 手写接线时要加 `<CompilerVisibleProperty Include="EntJoyNativeDllDir" />`（prebuilt 模式再加
 > `<CompilerVisibleProperty Include="EntJoyPrebuiltNativeDir" />`），否则属性对生成器不可见 —— 症状是
 > "生成的 CMakeLists 没变 / 走了仓库探测回退路径"。
 
-包内 `buildTransitive/EntJoy.Jobs.props|targets` 已经把这些全部接好：`UsingTask`、`CompilerVisibleProperty`、
+包内 `buildTransitive/EntJoy.Jobs.props|targets` 已经把这些全部接好（含上面四个原生构建属性）：`UsingTask`、`CompilerVisibleProperty`、
 CMake 编译目标、以及把 `NativeDll.dll`/`NativeTranspiled.dll` 复制到输出目录。
 
 ### 3.2 C# 侧安全宏（与 native 无关，但常一起配）
@@ -173,8 +184,10 @@ CMake 编译目标、以及把 `NativeDll.dll`/`NativeTranspiled.dll` 复制到�
 包模式下的对应位置（`EntJoy.Jobs` 包内）：
 
 ```
-runtimes/win-x64/native/NativeDll.dll     # 运行时（纯托管消费者零工具链）
-build/native/                             # 链接套件：NativeDll.lib + *.h + tasksys.cpp
+runtimes/win-x64/native/NativeDll.dll     # x64 运行时（纯托管消费者零工具链）
+runtimes/win-arm64/native/NativeDll.dll   # ARM64 运行时（发布时由 -PackArm64 打入）
+build/native/                             # 链接套件：x64 NativeDll.lib + *.h + tasksys.cpp
+build/native/arm64/NativeDll.lib          # ARM64 导入库（随 -PackArm64 打入）
 tools/NativeTranspiler.dll                # 分析器（由 props 显式 <Analyzer Include> 挂一次）
 tools/NativeTranspiler.Tasks.dll          # MSBuild 任务
 buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + DLL 复制
@@ -184,11 +197,13 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 
 | 场景 | 需要 |
 |---|---|
-| 纯 C#（不写 `[NativeTranspile]`） | .NET 8 SDK only |
+| 纯 C#（不写 `[NativeTranspile]`） | .NET 9 SDK（仓库根 `global.json` 固定；目标框架 `net8.0`） |
 | `[NativeTranspile(Target = Cpp)]` | + CMake、MSVC（或 VS 自带 ClangCL；缺 ClangCL 自动回退 MSVC） |
 | `[NativeTranspile(Target = Ispc)]` | + Intel ISPC 在 `PATH`；**缺 ISPC 时 ISPC 后端的 job 会链接失败**（不会静默降级） |
 
-平台：当前仅 **win-x64** 验证。
+平台：原生包与工具链当前支持 **win-x64** 与 **win-arm64**（ARM64 由 CI `nuget-consumer-arm64` 作业实测）；托管路径在 Windows / Linux 由 CI 覆盖。
+
+原生 ABI：`NativeDll` 调度器 ABI **7**、`NativeTranspiled` 内核 ABI **10**（ABI 7 的分配器回调携带 `alignment` 与 owner token，内核 ABI 10 与之配套）。混用旧 DLL/旧内核/旧托管程序集时加载器会拒绝；升级请整体替换。
 
 ---
 
@@ -246,7 +261,7 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 | job 标了 `[NativeTranspile]` 但性能像托管 | 看 stderr 有没有 `[NATIVEJOB] first native direct-dispatch: <Job>`：**没有**说明注册晚于首次调度（AOT/裁剪下常见）⇒ 在启动处显式调 `NativeExports.EnsureNativeJobRegistrations()`（§3.6） |
 | `netstandard2.x` / `net472` 消费者报 `CS0246: ModuleInitializer` | 生成器已做特性探测、不该出现；若出现说明版本不匹配（升级 `NativeTranspiler`），临时可在启动处改用手动注册（§3.6） |
 
-诊断编号全集与严重性见 [NativeTranspiler：边界、诊断与回归防线](NativeTranspiler-Boundaries-and-Diagnostics.md) §4。
+诊断编号全集与严重性见 [NativeTranspiler：边界、诊断与回归防线](NativeTranspiler-Boundaries-and-Diagnostics.md#diagnostics)。
 
 ---
 
@@ -257,8 +272,8 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 | 只写 native job，不引用 ECS | `tests/NuGetJobsConsumer`（`PackageReference EntJoy.Jobs`，4 种数组形态 parity） |
 | ECS + native（chunk / entity / 数组） | `tests/NuGetConsumer`（`PackageReference EntJoy.ECS`，原生 vs 托管成对断言） |
 | 生成器回归夹具（含负向门控） | `tools/NativeTranspilerFixture`（`dotnet run` + `negative-check.ps1`） |
-| ISPC / AutoSIMD / 性能对比 | `samples/EntJoySample/03_NativeTranspiler`、`02_IJobChunkECS/IJobChunkMoveCompareTest` |
-| 全部原生 Job 形态的调度与原生定位 | [调度示例](../../samples/EntJoySample/17_NativeJobScheduling/NativeJobSchedulingSample.cs) · [定位示例](../../samples/EntJoySample/10_EntityNativeLookup/EntityLookupExample.cs) |
+| ISPC / AutoSIMD 对照 | `tools/NativeTranspilerFixture`（`-p:FixtureIspc=true`，见 [ISPC 转译](ISPC-Translation.md)） |
+| 全部原生 Job 形态的调度与原生定位 | 参考源码：[调度示例](../../samples/EntJoySample/17_NativeJobScheduling/NativeJobSchedulingSample.cs) · [定位示例](../../samples/EntJoySample/10_EntityNativeLookup/EntityLookupExample.cs)（当前为注释状态，不参与样例构建） |
 | 一键验证包消费链路 | `powershell -File tests\NuGetConsumer\run.ps1` |
 
 ## 提交与执行的当前约定
@@ -271,4 +286,6 @@ buildTransitive/EntJoy.Jobs.props|targets # 接线：UsingTask + 编译目标 + 
 
 将宿主和待替换的 `NativeTranspiled` 构建输出放在不同目录。用 `NativeHotReloadWatcher.Start()` 监视构建目录，在上一批作业 `Complete()` 后调用 `TryProcessPending(...)`。通过 `NativeReloadResult.Outcome` 和 `Message` 显示换入结果，成功时 `Generation` 反映绑定缓存的代次。候选库须通过 ABI、组件布局和导出绑定校验。退出时释放 watcher。
 
-宿主与内核源码见 [热重载参考](../../samples/EntJoySample/12_HotReload)，自动验收见 [HotReload.Tests](../../tests/HotReload.Tests)。
+导出生命周期：成功换入后旧 `NativeTranspiled` 模块始终被释放。`NativeJobScheduler.GetNativeExportPtr`（或生成绑定内的裸入口指针）只在当前模块代次内有效，**不得跨重载缓存**；需要跨作用域使用时通过 `EnterNativeExports` / `NativeExportSlot.GetScoped` 获取作用域指针，仅探测导出是否存在用无副作用的 `TryGetNativeExportPtr`。
+
+宿主与内核参考源码见 [热重载参考](../../samples/EntJoySample/12_HotReload)（当前为注释状态），自动验收见 [HotReload.Tests](../../tests/HotReload.Tests)。

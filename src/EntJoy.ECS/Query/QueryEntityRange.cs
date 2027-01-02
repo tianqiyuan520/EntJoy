@@ -15,7 +15,8 @@ namespace EntJoy.ECS
             bool found = false;
             foreach (int column in componentColumns)
             {
-                if (column == -1) continue;
+                // 缺列表示配置的 Enabled/Disabled 类型不在该原型：与 QueryFilterMask 一致，整块不匹配。
+                if (column == -1) return 0;
                 bool disabled = column < -1;
                 int resolvedColumn = disabled ? -column - 2 : column;
                 ulong* bitmap = chunk.GetEnableBitMapPointer(resolvedColumn);

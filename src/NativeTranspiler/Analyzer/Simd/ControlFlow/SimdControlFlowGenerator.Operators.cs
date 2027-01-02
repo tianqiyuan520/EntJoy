@@ -22,11 +22,45 @@ namespace NativeTranspiler.Analyzer
             string left = TranslateExpression(binary.Left);
             string right = TranslateExpression(binary.Right);
             string op = binary.OperatorToken.Text;
+            SpecialType numericResultType = SymbolHelper.GetBoundType(_semanticModel, binary)?.SpecialType ?? SpecialType.None;
+            SpecialType leftNumericType = SymbolHelper.GetBoundType(_semanticModel, binary.Left)?.SpecialType ?? SpecialType.None;
+            SpecialType rightNumericType = SymbolHelper.GetBoundType(_semanticModel, binary.Right)?.SpecialType ?? SpecialType.None;
+            if (anyVarying && (Is64BitIntegral(numericResultType) || Is64BitIntegral(leftNumericType) || Is64BitIntegral(rightNumericType)))
+                return $"/*{UnsupportedMarkers.Expr}SIMD_Int64Operand*/ 0";
+            if (op == ">>>")
+            {
+                if (!IsInt32Type(binary))
+                    return $"/*{UnsupportedMarkers.Expr}SIMD_UnsignedRightShiftType*/ 0";
+                if (!anyVarying)
+                    return $"EntJoy::Mathematics::unsignedRightShift({left}, {right})";
+                string shiftLeft = leftKind >= VarKind.Varying
+                    ? left
+                    : $"simd_value<int>{{ static_cast<int>({left}) }}";
+                return $"logical_right_shift({shiftLeft}, {right})";
+            }
             if (IsDouble(binary.Left) || IsDouble(binary.Right))
             {
                 if (anyVarying)
                     return $"({ToDoubleVector(left, binary.Left)} {op} {ToDoubleVector(right, binary.Right)})";
-                if (op == "%") return $"std::fmod({left}, {right})";
+                if (op == "%")
+                    return $"std::fmod(static_cast<double>({left}), static_cast<double>({right}))";
+            }
+            if (op == "%" && numericResultType == SpecialType.System_Single)
+            {
+                if (anyVarying)
+                    return $"entjoy_simd_fmod(simd_value<float>{{ {ToFloatVec(left, binary.Left)} }}, simd_value<float>{{ {ToFloatVec(right, binary.Right)} }})";
+                return $"std::fmod(static_cast<float>({left}), static_cast<float>({right}))";
+            }
+            bool int64Promotion = op is "+" or "-" or "*" or "/" or "%" or "&" or "|" or "^"
+                && numericResultType is (SpecialType.System_Int64 or SpecialType.System_UInt64)
+                && !Is64BitIntegral(leftNumericType) && !Is64BitIntegral(rightNumericType);
+            if (int64Promotion)
+            {
+                if (anyVarying)
+                    return $"/*{UnsupportedMarkers.Expr}SIMD_Int64Arithmetic*/ 0";
+                string cast = numericResultType is (SpecialType.System_UInt64 or SpecialType.System_UIntPtr)
+                    ? "unsigned long long" : "long long";
+                return $"(({cast})({left}) {op} ({cast})({right}))";
             }
 
             bool booleanOperands = IsBooleanExpression(binary.Left) && IsBooleanExpression(binary.Right);
@@ -45,6 +79,23 @@ namespace NativeTranspiler.Analyzer
                 || binary.IsKind(SyntaxKind.EqualsExpression)
                 || binary.IsKind(SyntaxKind.NotEqualsExpression))
             {
+                bool leftUnsigned = IsUInt32Value(binary.Left);
+                bool rightUnsigned = IsUInt32Value(binary.Right);
+                bool leftSigned = leftNumericType is SpecialType.System_Int32 or SpecialType.System_Int16 or SpecialType.System_SByte;
+                bool rightSigned = rightNumericType is SpecialType.System_Int32 or SpecialType.System_Int16 or SpecialType.System_SByte;
+                if (!anyVarying && ((leftUnsigned && rightSigned) || (rightUnsigned && leftSigned)))
+                {
+                    string l = leftUnsigned ? $"(unsigned int)({left})" : left;
+                    string r = rightUnsigned ? $"(unsigned int)({right})" : right;
+                    return $"((long long)({l}) {op} (long long)({r}))";
+                }
+                if (anyVarying && leftUnsigned != rightUnsigned)
+                {
+                    bool unsignedConstant = (leftUnsigned && IsUInt32Constant(binary.Right))
+                        || (rightUnsigned && IsUInt32Constant(binary.Left));
+                    if (!unsignedConstant)
+                        return $"/*{UnsupportedMarkers.Expr}SIMD_MixedSignednessCompare*/ 0";
+                }
                 if (!anyVarying)
                 {
                     // Uniform comparison
@@ -153,6 +204,17 @@ namespace NativeTranspiler.Analyzer
             {
                 return $"({left} {op} {right})";
             }
+            if (SymbolHelper.GetBoundType(_semanticModel, binary)?.SpecialType == SpecialType.System_Single
+                && (IsUnsignedInteger(binary.Left) || IsUnsignedInteger(binary.Right)))
+            {
+                if (op is not ("+" or "-" or "*" or "/" or "%"))
+                    return $"/*{UnsupportedMarkers.Expr}SIMD_UnsignedFloatOperator*/ 0";
+                string convertedLeft = IsUnsignedInteger(binary.Left)
+                    ? ToUnsignedFloatVector(left, binary.Left) : left;
+                string convertedRight = IsUnsignedInteger(binary.Right)
+                    ? ToUnsignedFloatVector(right, binary.Right) : right;
+                return $"({convertedLeft} {op} {convertedRight})";
+            }
 
             // FMA detection: float a*b + c → n_fmadd_ps(a, b, c)
             //   显式生成 FMA 融合，回收 clang 因 int→float 转换（n_cvtepi32_ps）而
@@ -168,7 +230,8 @@ namespace NativeTranspiler.Analyzer
 
             // At least one varying — SIMD arithmetic
             // Type-specific optimization: constant modulo
-            if (anyVarying && op == "%" && binary.Right is LiteralExpressionSyntax lit
+            if (anyVarying && op == "%" && numericResultType == SpecialType.System_UInt32
+                && binary.Right is LiteralExpressionSyntax lit
                 && lit.Token.Value is uint modVal && modVal > 0)
             {
                 // Power of 2: x % (2^n) = x & (2^n - 1)
@@ -177,6 +240,35 @@ namespace NativeTranspiler.Analyzer
                 // General case: optimized magic number multiplication
                 if (modVal <= 10000)
                     return $"simd_mod_u32({left}, {modVal}u)";
+            }
+
+            // C# 整数二元提升按结果类型决定有/无符号；混合 uint + 有符号 int 会提升为 long，
+            // 不能落到 32 位有符号或无符号运算。
+            bool standardIntegerResult = numericResultType is (SpecialType.System_Int32 or SpecialType.System_UInt32);
+            if (anyVarying && standardIntegerResult && op is ("/" or "%" or ">>" or "<<"))
+            {
+                bool unsignedResult = numericResultType == SpecialType.System_UInt32;
+                bool rightVarying = rightKind >= VarKind.Varying;
+                string lhs = left;
+                if (leftKind < VarKind.Varying)
+                {
+                    lhs = unsignedResult
+                        ? $"simd_value<int>{{ static_cast<int>({left}) }}"
+                        : $"simd_value<int>::broadcast({left})";
+                }
+                if (op is "/" or "%")
+                {
+                    string rhs = GuardDivisor(right, rightVarying);
+                    if (!unsignedResult)
+                        return $"({lhs} {op} {rhs})";
+                    return op == "/" ? $"simd_div_u32({lhs}, {rhs})" : $"simd_mod_u32({lhs}, {rhs})";
+                }
+                if (op == ">>" && unsignedResult)
+                    return $"logical_right_shift({lhs}, {right})";
+                string shift = rightNumericType == SpecialType.System_UInt32 && !rightVarying
+                    ? $"static_cast<int>({right})"
+                    : right;
+                return $"({lhs} {op} {shift})";
             }
 
             // 无符号整数运算通解：C# 的 uint / uint2 的 / % >> 是无符号语义，C++ 的 int 运算是有符号的。
@@ -189,45 +281,22 @@ namespace NativeTranspiler.Analyzer
                 // 常量模数已有更优的 simd_mod_u32(x, const) 分支，这里处理运行时除数/模数。
                 return $"{helper}({left}, {right})";
             }
-            string simdOp = op switch
-            {
-                "+" => "+",
-                "-" => "-",
-                "*" => "*",
-                "/" => "/",
-                ">>" => ">>",
-                "<<" => "<<",
-                "&" => "&",
-                "|" => "|",
-                "^" => "^",
-                "%" => "%",
-                _ => "+"
-            };
-
-            // uint right shift: C# `uint >> n` is logical (zero-extended), but C++
-            //   `int >> n` is arithmetic (sign-extended). Detect uint left operand and
-            //   so we use the variable analyzer's CSharpType field instead.
-            if (op == ">>" && anyVarying)
-            {
-                bool leftIsUint = false;
-                // Check variable analyzer's CSharpType for the left operand
-                if (binary.Left is IdentifierNameSyntax id && _varAnalyzer.TryGetVariable(id, out var varInfo))
-                {
-                    if (varInfo.CSharpType == "uint")
-                        leftIsUint = true;
-                }
-                // Fallback: check SemanticModel
-                if (!leftIsUint)
-                    leftIsUint = SymbolHelper.GetBoundType(_semanticModel, binary.Left)?.SpecialType == SpecialType.System_UInt32;
-
-                if (leftIsUint)
-                {
-                    string leftV = leftKind >= VarKind.Varying ? $"{CppIntegerSemantics.MemberOperand(left)}.v" : left;
-                    return $"simd_value<int>{{ n_srli_epi32({leftV}, {right}) }}";
-                }
-            }
+            if (op is not ("+" or "-" or "*" or "/" or ">>" or "<<" or "&" or "|" or "^" or "%"))
+                return $"/*{UnsupportedMarkers.Expr}SIMD_Operator_{op}*/ 0";
+            string simdOp = op;
 
             return $"({left} {simdOp} {right})";
+        }
+
+        private static bool Is64BitIntegral(SpecialType type)
+            => type is (SpecialType.System_Int64 or SpecialType.System_UInt64
+                or SpecialType.System_IntPtr or SpecialType.System_UIntPtr);
+
+        private string GuardDivisor(string rhs, bool rhsVarying)
+        {
+            if (_currentMask.IsAllTrue) return rhs;
+            string value = rhsVarying ? rhs : $"simd_value<int>::broadcast({rhs})";
+            return $"blend(simd_value<int>::broadcast(1), {value}, {_currentMask})";
         }
 
         /// <summary>
@@ -237,6 +306,15 @@ namespace NativeTranspiler.Analyzer
         /// </summary>
         private string ToFloatVec(string translated, ExpressionSyntax expr)
         {
+            if (IsUnsignedInteger(expr))
+            {
+                if (IsHoistedBroadcast(expr))
+                    return $"simd_convert_u32_to_float(simd_value<int>{{ {CppIntegerSemantics.MemberOperand(translated)}.v }}).v";
+                VarKind unsignedKind = _varAnalyzer.ClassifyExpression(expr);
+                if (unsignedKind >= VarKind.Varying)
+                    return $"simd_convert_u32_to_float(simd_value<int>{{ {CppIntegerSemantics.MemberOperand(translated)}.v }}).v";
+                return $"n_set1_ps(static_cast<float>(static_cast<unsigned int>({translated})))";
+            }
             bool isInt = IsInt32Type(expr);
             if (IsHoistedBroadcast(expr))
                 return isInt ? $"n_cvtepi32_ps({CppIntegerSemantics.MemberOperand(translated)}.v)" : $"{CppIntegerSemantics.MemberOperand(translated)}.v";
@@ -244,6 +322,13 @@ namespace NativeTranspiler.Analyzer
             if (kind >= VarKind.Varying)
                 return isInt ? $"n_cvtepi32_ps({CppIntegerSemantics.MemberOperand(translated)}.v)" : $"{CppIntegerSemantics.MemberOperand(translated)}.v";
             return isInt ? $"n_cvtepi32_ps(n_set1_epi32({translated}))" : $"n_set1_ps({translated})";
+        }
+
+        private string ToUnsignedFloatVector(string translated, ExpressionSyntax expr)
+        {
+            if (_varAnalyzer.ClassifyExpression(expr) >= VarKind.Varying)
+                return $"simd_convert_u32_to_float(simd_value<int>{{ {CppIntegerSemantics.MemberOperand(translated)}.v }})";
+            return $"simd_value<float>(static_cast<float>(static_cast<unsigned int>({translated})))";
         }
 
         /// <summary>
@@ -271,6 +356,29 @@ namespace NativeTranspiler.Analyzer
             string leaf = SimdVectorTypes.LeafName(target.ToString().Replace('.', ':'));
             return leaf is "uint" or "uint2" or "ushort" or "byte";
         }
+
+        private bool IsUInt32Value(ExpressionSyntax expr)
+        {
+            if (expr is CastExpressionSyntax cast)
+                expr = cast.Type;
+            return SymbolHelper.GetBoundType(_semanticModel, expr)?.SpecialType == SpecialType.System_UInt32;
+        }
+
+        private bool IsUInt32Constant(ExpressionSyntax expr)
+        {
+            var constant = _semanticModel.GetConstantValue(expr);
+            if (!constant.HasValue) return false;
+            return constant.Value switch
+            {
+                int value => value >= 0,
+                uint _ => true,
+                ushort _ or byte _ => true,
+                sbyte value => value >= 0,
+                short value => value >= 0,
+                long value => value >= 0 && value <= uint.MaxValue,
+                _ => false
+            };
+        }
         private string TranslateCast(CastExpressionSyntax cast)
         {
             string inner = TranslateExpression(cast.Expression);
@@ -287,9 +395,15 @@ namespace NativeTranspiler.Analyzer
             bool targetIsInt = targetUnderlying?.SpecialType == SpecialType.System_Int32 || targetLeaf == "int" || targetLeaf == "Int32";
             bool targetIsUint = targetUnderlying?.SpecialType == SpecialType.System_UInt32
                 || targetLeaf == "uint" || targetLeaf == "UInt32" || targetLeaf == "unsigned int";
+            bool targetIsInt64 = targetSymbol?.SpecialType is (SpecialType.System_Int64 or SpecialType.System_UInt64)
+                || targetSymbol?.SpecialType is (SpecialType.System_IntPtr or SpecialType.System_UIntPtr)
+                || targetCppType is "long long" or "unsigned long long" or "long" or "unsigned long"
+                    or "intptr_t" or "uintptr_t";
 
             if (innerKind >= VarKind.Varying)
             {
+                if (targetIsInt64)
+                    return $"/*{UnsupportedMarkers.Expr}SIMD_Int64Cast*/ 0";
                 if (targetLeaf is "double" or "Double")
                     return ToDoubleVector(inner, cast.Expression);
                 if (IsDouble(cast.Expression))
@@ -302,7 +416,13 @@ namespace NativeTranspiler.Analyzer
                     return $"/*{UnsupportedMarkers.Expr}SIMD_DoubleCast*/ 0";
                 }
                 if (targetLeaf is "float" or "Single")
+                {
+                    if (IsUnsignedInteger(cast.Expression))
+                        return innerKind >= VarKind.Varying
+                            ? $"simd_convert_u32_to_float(simd_value<int>{{ {CppIntegerSemantics.MemberOperand(inner)}.v }})"
+                            : $"static_cast<float>(static_cast<unsigned int>({inner}))";
                     return $"static_cast<simd_value<float>>({inner})";
+                }
             }
 
             // Hoisted broadcasts are already the correct SIMD type — skip cast entirely

@@ -1,5 +1,4 @@
-﻿using System;
-using EntJoy.Collections;
+﻿using EntJoy.Collections;
 using EntJoy.ECS;
 
 namespace EntJoySample.MultiComponentBatch

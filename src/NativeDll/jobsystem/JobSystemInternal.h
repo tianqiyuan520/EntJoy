@@ -965,6 +965,8 @@ namespace JobSystem
 #ifdef ENTJOY_TESTING
     // Test-only allocation fault injection. Production builds do not expose this hook.
     void FailNextBatchStorageAcquireForTests(int count) noexcept;
+    // Test-only handle-slot exhaustion injection: BindHandleSlot fails while true.
+    extern bool g_failHandleSlotBindForTests;
 #endif
     void ClearBatchStoragePool() noexcept;
     void FlushBatchContextCacheToSharedPool();

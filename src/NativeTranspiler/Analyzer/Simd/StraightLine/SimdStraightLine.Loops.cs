@@ -117,6 +117,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
 
             var savedLocals = new Dictionary<ILocalSymbol, SimdStraightLineType>(_locals, SymbolEqualityComparer.Default);
             var savedSites = new Dictionary<ILocalSymbol, (List<SimdStraightLineStmt> List, int Index)>(_declarationSites, SymbolEqualityComparer.Default);
+            var savedIdentities = new Dictionary<ILocalSymbol, string>(_nameIdentities, SymbolEqualityComparer.Default);
             var savedLaneGuard = _laneGuard;
             var savedBreakMask = _unrollBreakMaskName;
             var breakMaskName = HasDirectLoopBreak(forLoop.Statement) ? $"__autosimd_break_lanes_{_laneGuardCounter++}" : null;
@@ -170,7 +171,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             RestoreLocals(savedLocals);
             _declarationSites.Clear();
             foreach (var pair in savedSites) _declarationSites[pair.Key] = pair.Value;
-            return new SimdStraightLineBlock(statements.ToArray(), $"Unrolled loop: {iterationValues.Count} iterations");
+            return new SimdStraightLineBlock(statements.ToArray(), $"Unrolled loop: {iterationValues.Count} iterations", isScope: true);
         }
 
         private static bool HasDirectLoopBreak(StatementSyntax statement)
@@ -224,6 +225,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                 return RejectStatement("uniform runtime loop requires a bound counter symbol");
             var savedLocals = new Dictionary<ILocalSymbol, SimdStraightLineType>(_locals, SymbolEqualityComparer.Default);
             var savedSites = new Dictionary<ILocalSymbol, (List<SimdStraightLineStmt> List, int Index)>(_declarationSites, SymbolEqualityComparer.Default);
+            var savedIdentities = new Dictionary<ILocalSymbol, string>(_nameIdentities, SymbolEqualityComparer.Default);
             var initialValue = LowerExpression(initializer.Value, false);
             if (initialValue == null) { RestoreLocals(savedLocals); return null; }
             if (!initialValue.Type.IsScalar || initialValue.Type.Base != SimdStraightLineBaseKind.Int)
@@ -232,6 +234,8 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                 return RejectStatement("uniform runtime loop initializer must be scalar int");
             }
             _locals[uniformLoopSymbol] = SimdStraightLineType.Int;
+            int serial = ++_loopCounterSerial;
+            var counterIdentity = $"loop_counter:{name}#{serial}";
             var left = LowerExpression(condition.Left, false);
             var right = left == null ? null : LowerExpression(condition.Right, false);
             if (left == null || right == null) { RestoreLocals(savedLocals); return null; }
@@ -292,6 +296,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                         && TryGetLocal(identifier, out var headerType) && headerType.IsScalar)
                         if (BoundLocal(_model, identifier) is { } headerReadLocal)
                             _localUsedBeforePromotion.Add(headerReadLocal);
+            _nameIdentities[uniformLoopSymbol] = counterIdentity;
             _uniformLoopDepth++;
             if (forLoop.Statement.DescendantNodesAndSelf().OfType<ReturnStatementSyntax>()
                 .Any(returnStatement => returnStatement.Expression == null))
@@ -305,12 +310,14 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                     && previousType != pair.Value && pair.Value.IsVector)
                     promotedOuterLocals[pair.Key] = pair.Value;
             RestoreLocals(savedLocals);
+            _nameIdentities.Clear();
+            foreach (var pair in savedIdentities) _nameIdentities[pair.Key] = pair.Value;
             if (body != null)
                 foreach (var pair in promotedOuterLocals) _locals[pair.Key] = pair.Value;
             _declarationSites.Clear();
             foreach (var pair in savedSites) _declarationSites[pair.Key] = pair.Value;
             if (body == null) return null;
-            return new SimdStraightLineUniformForLoop(name, initialValue, loweredCondition, updateOperator, updateOperand, body);
+            return new SimdStraightLineUniformForLoop(name, initialValue, loweredCondition, updateOperator, updateOperand, body, counterIdentity);
         }
 
         private SimdStraightLineExpr? CurrentValidLanes()
@@ -348,6 +355,10 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
         private string EmittedName(IdentifierNameSyntax identifier)
             => BoundLocal(_model, identifier) is { } local && _nameAliases.TryGetValue(local, out var emitted)
                 ? emitted : identifier.Identifier.Text;
+
+        private string EmittedIdentity(IdentifierNameSyntax identifier)
+            => BoundLocal(_model, identifier) is { } local && _nameIdentities.TryGetValue(local, out var identity)
+                ? identity : EmittedName(identifier);
 
         /// <summary>Lowers a per-lane varying-bound loop into a masked while-loop with a predicate guard.</summary>
         private SimdStraightLineStmt? LowerMaskedForLoop(ForStatementSyntax forLoop)
@@ -428,16 +439,21 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
         {
             var savedLocals = new Dictionary<ILocalSymbol, SimdStraightLineType>(_locals, SymbolEqualityComparer.Default);
             var savedAliases = new Dictionary<ILocalSymbol, string>(_nameAliases, SymbolEqualityComparer.Default);
+            var savedIdentities = new Dictionary<ILocalSymbol, string>(_nameIdentities, SymbolEqualityComparer.Default);
             var savedSites = new Dictionary<ILocalSymbol, (List<SimdStraightLineStmt> List, int Index)>(_declarationSites, SymbolEqualityComparer.Default);
             var savedLanes = _maskedLoopLanesName;
             var savedIterationExit = _iterationExitMaskName;
             var savedLaneGuard = _laneGuard;
             var counterName = $"simd_{counter}";
             var endName = $"simd_end_{counter}";
+            int serial = ++_loopCounterSerial;
+            var counterIdentity = $"loop_counter:{counter}#{serial}";
+            var endIdentity = $"loop_end:{counter}#{serial}";
             if (DeclaredLocal(_model, forLoop.Declaration.Variables[0]) is { } generalCounterSymbol)
             {
                 _locals[generalCounterSymbol] = SimdStraightLineType.Int.ToVector();
                 _nameAliases[generalCounterSymbol] = counterName;
+                _nameIdentities[generalCounterSymbol] = counterIdentity;
             }
             _maskedLoopLanesName = "__autosimd_lanes";
             _iterationExitMaskName = "__autosimd_skipped";
@@ -447,6 +463,8 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
                 RestoreLocals(savedLocals);
                 _nameAliases.Clear();
                 foreach (var pair in savedAliases) _nameAliases[pair.Key] = pair.Value;
+                _nameIdentities.Clear();
+                foreach (var pair in savedIdentities) _nameIdentities[pair.Key] = pair.Value;
                 _declarationSites.Clear();
                 foreach (var pair in savedSites) _declarationSites[pair.Key] = pair.Value;
                 _maskedLoopLanesName = savedLanes;
@@ -468,12 +486,13 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
             foreach (var pair in promotedOuterLocals) _locals[pair.Key] = pair.Value;
             var entryMask = CurrentValidLanes();
             return new SimdStraightLineMaskLoop(counterName, endName, startValue, endValue, comparison, step,
-                entryMask, loweredBody);
+                entryMask, loweredBody, counterIdentity, endIdentity);
         }
 
         private SimdStraightLineCollection ResolveCollection(IdentifierNameSyntax collection)
         {
             var name = collection.Identifier.Text;
+            if (TryGetPointerAlias(collection, out var pointerAlias)) return pointerAlias.Collection;
             var symbol = _model == null ? null : SymbolHelper.GetBoundSymbol(_model, collection);
             if (_model?.GetTypeInfo(collection).Type is INamedTypeSymbol named
                 && named.OriginalDefinition.Name == "NativeList") return new SimdStraightLineCollection(symbol, name + ".Ptr");

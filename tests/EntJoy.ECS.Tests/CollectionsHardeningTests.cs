@@ -247,7 +247,7 @@ namespace EntJoy.ECS.Tests
             Assert.Equal(123, writableList[1].GetElement(15));
 
             using var blob = SharedBlobBuilder.Create(value);
-            Assert.Equal(0L, (long)Unsafe.AsPointer(ref blob.Value) % alignment);
+            Assert.Equal(0L, (long)blob.GetUnsafePtr() % alignment);
             Assert.Equal(123, blob.Value.GetElement(15));
         }
 

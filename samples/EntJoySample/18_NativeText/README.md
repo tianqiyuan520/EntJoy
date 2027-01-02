@@ -4,6 +4,15 @@
 
 本示例通过 `-p:EntJoySampleEntry=EntJoySample.NativeText.NativeTextSample` 选择入口；只需托管路径时追加 `-p:EnableNativeCompile=false`。
 
+## 运行
+
+从仓库根目录：
+
+```powershell
+dotnet build samples/EntJoySample/EntJoySample.csproj -c Release -p:EnableNativeCompile=false -p:EntJoySampleEntry=EntJoySample.NativeText.NativeTextSample -o artifacts/entjoy-sample/native-text
+dotnet artifacts/entjoy-sample/native-text/EntJoySample.dll
+```
+
 ## 演示内容
 
 - `world.Strings.GetOrAdd("伤害")` 在 World 字符串表中保存文本身份并返回 `StringId`，`Get` 取回原文。

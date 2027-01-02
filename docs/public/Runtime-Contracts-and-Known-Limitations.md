@@ -13,6 +13,7 @@
 - `Initialize`、`Shutdown`、调度、`Complete` 和资源销毁不得并发交错。关闭期间不得提交新 Job，也不得在另一个线程继续调用调度器 API。
 - 与 `Shutdown` 竞态（gate 读到开、提交时后端已停）的任务按「取消」收尾：cleanup 照常执行，句柄按完成结束，`Complete()` 不抛异常。调用时后端本就停着属可观测拒绝，异常仍在 `Complete()` 抛出。这是容错行为，不是支持的调用方式。
 - `DrainAll()` 等批任务与 work/direct 任务全部结束；热重载换模块前用它确认「旧 adapter 已无人执行」。`Complete()` / `DrainAll()` 不得在 worker 线程调用（会在 worker 上等自己相关任务）。
+- 热重载换入成功后旧 `NativeTranspiled` 模块始终被释放（不再因曾探测导出而保留）。`GetNativeExportPtr` 返回的裸指针只在当前模块代次内有效，不得跨 `ReloadNativeLibrary`/换入缓存；需要跨作用域使用时经 `EnterNativeExports`/`NativeExportSlot.GetScoped` 获取作用域指针；只做存在性探测用无副作用的 `TryGetNativeExportPtr`。
 - 原生导出层同样拒绝执行 Job 内的 `Complete()`、`DrainAll()`、`GetStats()` 和 `ResetStats()` 重入。`GetStats()` 在该场景返回全零快照，`ResetStats()` 与 `DrainAll()` 安全返回，避免原生调用方自等待死锁。
 - 统计结构体在 `Initialize` 时按字段指纹校验（名字/偏移/大小）；不匹配会告警并回退 managed 后端，不会带着错位布局继续读。
 - `Shutdown` 必须由初始化线程（通常是主线程）调用。worker 线程或其他线程调用关闭会被拒绝。
@@ -30,9 +31,10 @@
 - `JobHandle` / `NativeJobHandle` 的相等性及哈希描述稳定身份，完成或释放改变有效性，不把历史副本变成默认身份；槽位复用使用代次区分。
 - Native 句柄须显式完成或释放。槽位页作为进程高水位缓存保留地址，关闭时释放剩余任务所有权；代次校验隔离槽位复用和调度器重启。
 - `CombineDependencies` 只跳过 `default` 句柄。带槽位但代次已失效的句柄会显式失败，绝不会静默变成无依赖组合。
-- 原生句柄是对外不透明的编码值（槽位 + 代次，ABI 5），不能解引用或参与指针运算。代次在回收时推进，因此释放后继续使用、二次释放、以及槽位被新作业复用后的旧句柄都会被识别为失效句柄，并计入 `JobSystem_GetHandleGenCounters`（解析失败、释放陈旧句柄、代次耗尽的退役槽位）。这些调用按空操作处理，不会破坏其它作业的状态。
+- 原生句柄是对外不透明的编码值（槽位 + 代次），不能解引用或参与指针运算。代次在回收时推进，因此释放后继续使用、二次释放、以及槽位被新作业复用后的旧句柄都会被识别为失效句柄，并计入 `JobSystem_GetHandleGenCounters`（解析失败、释放陈旧句柄、代次耗尽的退役槽位）。这些调用按空操作处理，不会破坏其它作业的状态。
 - 原生 C ABI 调度入口遇到陈旧依赖句柄、空回调、负长度或非空数量配空数组时显式拒绝；拒绝时上下文仍由调用方负责清理，成功提交后由调度器清理。同步回调和批回调都处于“执行中”保护域，不能在回调内等待包含自己的批次。
-- 加载器分别检查 `NativeDll` 的调度器 ABI（5）和 `NativeTranspiled` 的内核 ABI（8）。部署时用同次构建的托管程序集、原生运行时和生成内核。
+- 数组 Job（`IJobFor` / `IJobParallelFor` / `IJobParallelForBatch`）的 `innerBatchCount`：`> 0` 为显式内批；`< 0` 强制以 `abs(innerBatchCount)` 作为内批（原生与托管回退一致，每个索引仍恰好执行一次）；`0` 由调度器自动选择内批。`int.MinValue` 在调度入口被拒绝。
+- 加载器分别检查 `NativeDll` 的调度器 ABI（7）和 `NativeTranspiled` 的内核 ABI（10）。ABI 7 把原生分配器回调扩展为 `(size, alignment, outOwnerToken)` / `(ptr, ownerToken)`（`UnsafeList` 扩容按 `alignof(T)` 对齐并校验所有权），内核 ABI 10 与之配套；混用旧 DLL/旧内核或旧托管程序集会在加载期被拒绝。部署时用同次构建的托管程序集、原生运行时和生成内核。
 - 每次 `NativeDll` 装载调用尝试加载选定文件一次，装载失败时输出原始错误，并由初始化策略决定回退或拒绝启动。
 - 预热后的转译数组 Job 调度、依赖合并和完成路径使用非托管所有权与上下文池。作业执行和上下文回收在原生层进行，异常与调试需要的批次标识按需读取原生线程局部值；含托管字段的回调 Job、Managed 回退、初始化及诊断路径具有各自的托管分配。
 - Job 执行期间不得直接进行 ECS 结构变更。请使用 `DeferredCommandBuffer`，并在主线程 Playback。`World.BeginDeferred()` 只排队有对应命令的操作（创建/销毁实体、增删组件、关系目标）；其余结构变更在作用域内直接拒绝，不做部分立即执行。作用域回放失败会作废整批，命令不会留到下一个作用域。
@@ -42,7 +44,7 @@
 - 系统内 `job.Schedule(query)` 未显式传 `dependsOn` 时，继承系统已累积的依赖。显式依赖控制本次作业的启动顺序，各调度分支统一发布给后续系统。空查询保留当前系统依赖。
 - `SystemRunner` 按系统的 `[Read]`/`[Write]` 声明合并冲突依赖：读等写、写等写；**读读不互相等待**。依赖按组件类型传播，两张表：`lastWrite[X]`（写系统写回，读写系统都入站合并）与 `lastRead[X]`（读系统写回，多读系统 **merge**；**只有写系统**入站合并；写系统完成后清空）⇒ `[Read(X)]` 的 Job 仍在飞时后续 `[Write(X)]` 必须等它，而读读仍并行。无冲突系统不串行；开关 `ENTJOY_SYSTEM_READ_WRITE_ORDER=0` 可回到"只传播写依赖"的旧行为。
 - `ISystemWithState.OnUpdate(ref SystemState)` 可显式读写 `state.Dependency`、调用 `state.CompleteDependency()` 同步等待本系统所有 Job。
-- `World.DefaultWorld` 为 `[ThreadStatic]`（每线程独立）；Job worker 线程由调度器绑定所属 World，`SystemAPI.SendEvent` 写入正确 World。
+- `World.DefaultWorld` 为 `[ThreadStatic]`（每线程独立）。原生转译的 `SendEvent<T>` 只支持 `IJobChunk`（事件缓冲由 Chunk Job 绑定所属 World；所有非 `IJobChunk` job——`IJob`、`IJobFor`、`IJobParallelFor`、`IJobParallelForBatch`、`IJobEntity`——以及静态方法在生成期报 **NT050**）；主线程用 `World.SendEvent`，托管 `SystemAPI.SendEvent` 写当前线程的 `DefaultWorld`。
 
 ## ECS 线程模型
 
@@ -60,13 +62,14 @@
 - 目标列表保持插入顺序，超过 32 个目标时在准备阶段建立成员索引；批量删除同一大列表的多个目标使用一次保序压缩。目标列表是正向数据，成员索引随提交、复制与恢复同步维护。
 - 关系类型是 sequential unmanaged struct，首字段为偏移 0 的 `RelationSlot Target`，可以附带业务数据。Shared、Enableable、资源所有权 hook 及矛盾的关系属性组合在注册时拒绝；多槽字段数量、类型、偏移与总宽度必须匹配声明。
 - 空列使用 `RelationSlot.Default`，不能用全零槽表示无边。`HasComponent<TRel>` 只检查列存在；`TryGetRelationship<TRel>` 与 `HasRelationship` 检查两端完整 ID/Version。`GetRelationship` 无边时返回 default Entity，调用方需要区分实体 0 时使用 TryGet。
-- `AddRelationship` 建立或重绑目标并保留已有业务数据，相同目标重复 Add 是 no-op。普通 Add/Set/RemoveComponent、SetRaw、ECB 和 ParallelWriter 的组件写入走同一单目标关系维护逻辑；目标重绑不改变 Archetype，但更新变更标记。
+- `AddRelationship` 建立或重绑目标并保留已有业务数据，相同目标重复 Add 是 no-op。普通 Add/Set/RemoveComponent、SetRaw、ECB 和 ParallelWriter 的组件写入走同一单目标关系维护逻辑；目标重绑不改变 Archetype，但更新变更标记。单值关系的 `SetComponent<T>` 与延迟回放路径在重绑前补齐缺失的 Required Components；定长/列表多目标关系仍走 `AddRelationship` 路径。
 - 目标删除默认解除存活 source 的关系并移除对应关系列；`RelationshipComponent(DeleteWithTarget = true)` 将 source 纳入销毁闭包。单删、批删、Archetype 清空与 ECB 使用相同规则；批量返回数包含级联销毁。显式 `DestroyEntityCascade` 沿全部关系类型级联，迭代防环。
 - 关系图删除先准备目的存储、共享头、通知和回收容量，再提交解除与销毁；同一存活 source 的多列解除合并为一次迁移，多目标仅解除命中的边。迁移保留其他组件的共享分组、Enabled 位和资源所有权。准备阶段失败保持原图；空准备 Chunk 可复用。普通无关系批删与任意进程级内存耗尽不提供整批回滚保证。
 - 多目标 Observer 以边为单位提供 Added、Removed、Destroyed，TRel.Target 标识该边，其他定长槽为规范空值；Clear 对每条有效边发送 Removed。普通 RemoveComponent 清除多目标正反状态并移除存在的列。source 销毁不重复发送 Removed，回调看到完整提交后的图。
 - 关系 Observer 在完整提交后、结构锁外通知：空边变有效边为 Added，重绑/整体替换为 Set，解除为 Removed，source 销毁只发 Destroyed。预建空列与重复 Add 不发关系事件；值快照使用完整 TRel。Observer 与组件 Dispose 中的同步 ECS 变更会拒绝，请记录 ECB。销毁中的 Dispose 异常会记录并继续清理已提交状态。
+- 组件 Observer 对 Disposable 组件也会触发 Removed/Destroyed 通知，但为避免订阅者读取已释放的资源句柄，回调收到的组件值为清零值；`Removed` 仅由显式 Remove 触发，`DestroyEntity` 走 `Destroyed`。需要观察业务数据时请在非资源字段或业务层记录。
 - 托管安全入口拒绝关系列的可写 ref、Span 和 NativeArray 视图，包括 ComponentLookup、QueryResult 与 Chunk/Archetype；普通组件继续可写。关系值使用 `GetComponentReadOnly`、`GetReadOnlyComponentLookup`、`ReadOnlyCompN`、`GetComponentReadOnlyDataSpan/NativeArray` 或 Chunk 查询的 `GetReadOnlySpanN` 读取，更新使用 EntityManager 或 ECB。
-- 关系写入递增 RelationshipVersion；重复 Add 相同目标不改变它。带关系的查询与 lookup 在重绑、结构变化、恢复或释放后检查过期，调用方重新获取后继续使用。已取出的 ref readonly、Span、NativeArray.ReadOnly 和原始指针仍是借用，不能跨这些边界保留；原始 Chunk/独立 Archetype 的寿命由调用方保证。
+- 关系写入递增 RelationshipVersion；重复 Add 相同目标不改变它。带关系的查询与 lookup 在重绑、结构变化、恢复或释放后检查过期，调用方重新获取后继续使用；即使关系索引为空或关系列为空，任何结构变更也一律使关系借用令牌失效（持有的旧 `ChunkResult` / `ReadOnlyComponentLookup` 随即失败）。已取出的 ref readonly、Span、NativeArray.ReadOnly 和原始指针仍是借用，不能跨这些边界保留；原始 Chunk/独立 Archetype 的寿命由调用方保证。
 - 已登记 Job 的 Chunk 借用由调度依赖保护；无关 Archetype 的结构变更不会仅因全局版本变化中断这个 Job。主线程检查型视图与只读 lookup 按其捕获版本校验，lookup 不作为跨线程的通用读句柄。
 - `NativeArray<T>.AsSpan()` 返回可写 Span 并登记**写**声明（与索引器写入同等对待）；只读用途用 `AsReadOnlySpan()`，它登记读声明、可与其它读者并行。用 `AsSpan()` 做只读会让两个并行读者互报冲突，用 `AsReadOnlySpan()` 做写入则该写不受检测。
 - `EntityQuery.CalculateEntityCount` 和 `ToComponentDataArray` 逐实体应用关系与 Enabled 条件；MatchingArchetypes/Chunks 是候选集合。复制的组件数组与反向 NativeList 归调用方所有；`GetRelationsOf(target, Span)` 返回所需总数并写入可容纳前缀，`GetRelationsOfAll` 跨类型去重。
@@ -74,13 +77,13 @@
 - 掩码只有两种状态，用 `ChunkEnabledMask.HasFilter` 区分：无过滤时 `Length` 为 0、`Bits` 为空，`TryGetNextRange` 给出覆盖整块的一个区间、`IsEnabled` 恒为真；有过滤时按位图逐实体判定。不要把"长度为 0"当作有无过滤的唯一判据（空块同样没有位图），新代码用 `HasFilter`；原生 `EntityMatchMask` 遵循同一语义。
 - C++/ISPC 内核支持只读关系列；IJobEntity 关系参数接受值或 in，值参数使用局部副本，ref/out 在编译期拒绝（EJ2021/NT036）。IJobChunk 使用只读 Span/NativeArray getter，原生转译拒绝可写关系 getter。
 - 原生关系筛选在 Chunk、Range 和紧凑 EntityBatch 入口按实体匹配，并与 Enabled 条件取交集。关系位图在调度时复制，Enabled 位图在依赖完成后读取；本次过滤缓冲保留到 Job 完成。零匹配 Chunk 不执行，IJobChunk 每个非空物理 Chunk 调用一次并读取传入掩码，IJobEntity 自动过滤。含关系的原生查询保守登记生命周期依赖；重绑后重新构建过滤数据。
-- 托管列表也支持 WithRelationship 的精确筛选，位图在调度时按旁表生成；原生内核不访问托管列表。列表类型不能作为 Execute 的关系列参数；单组件关系查询的 ReadOnlyComp1 对列表明确拒绝，业务组件仍可枚举。定长列提供只读参数及 Chunk 访问。
+- 托管列表也支持 WithRelationship 的精确筛选，位图在调度时按旁表生成；原生内核不访问托管列表。托管列表（`Multiple = true` 且 `MaxTargets = 0`）不能作为 `IJobEntity.Execute` 的关系列参数，编译期由 **EJ2026** 拒绝；`MaxTargets ≥ 2` 的定长槽关系参数仍会生成。单组件关系查询的 ReadOnlyComp1 对列表明确拒绝，业务组件仍可枚举。定长列提供只读参数及 Chunk 访问。
 - `GetRelationships(source, Span)`、`CopyRelationships(source, NativeList)` 提供正向目标副本，与反向复制使用相同拥有关系。NativeArray.ReadOnly 字段支持 C++/ISPC 数组 Job，只读借用保留到 Job 完成；GetUnsafeReadOnlyPtr 的调用方负责寿命、同步与只读约定。
 - 手写原生 IJobChunk 支持 Length/IsEnabled/位图读取，C++ 支持范围遍历，ISPC 使用受支持的实体循环。显式掩码访问与 AutoSIMD.Enabled 的组合报 NT031；C++ 标量路径使用 `AutoSIMD.Disabled`。
 - ECB 提供 SetRelationshipTarget/RemoveRelationship，主线程及托管 Job 可记录；ParallelWriter 版本要求 sortKey。目标设置保留已有业务数据，解除移除列；回放重新校验端点及约束，已失效的 source 跳过。普通并行命令的 key 为 0；同 writer、同 key 保持记录顺序，相同 key 的跨 writer 冲突不承诺胜者。C++/ISPC 内核的 ParallelWriter 方法不做自动转译。
 - ECB 的 AddRelationship 对单目标建立/重绑，对多目标追加；带 target 的 RemoveRelationship 删除一条多目标边，ClearRelationships 清空全部多目标边。无 target 的 RemoveRelationship 对多目标清空边、保留定长列。ParallelWriter 提供对应的 sortKey 重载，沿用每命令提交和失败批次消费规则。
 - Playback/PlaybackParallel 先在记录锁外等待 EntityManager 已跟踪的 Job，再捕获并消费一批记录；外部 Task 或独立记录 Job 由调用方先完成。命令失败抛 CommandPlaybackException，报告失败下标、writer 下标及后续未执行数；已提交前缀不隐式重放。Observer 新记录的命令留到下一次回放；禁止嵌套回放、在回放中释放 ECB 或移动 writer 表。
-- `SpawnFrom(prefab, count)` 与 `CloneEntities(sources)` 共用复制核心，结果去除 Prefab 标记并保留共享值、启用状态及业务数据。源集合须有效且无重复；单目标、定长槽和托管列表中的内部目标映射到副本，外部普通目标保持不变，外部已占用的 ExclusiveTarget 在复制前拒绝。其他业务字段中的 Entity 值按值复制；含所有权 hook 的共享组件不支持复制。
+- `SpawnFrom(prefab, count)` 与 `CloneEntities(sources)` 共用复制核心，结果去除 Prefab 标记并保留共享值、启用状态及业务数据。源集合须有效且无重复；单目标、定长槽和托管列表中的内部目标映射到副本，外部普通目标保持不变，外部已占用的 ExclusiveTarget 在复制前拒绝。其他业务字段中的 Entity 值按值复制；含所有权 hook 的共享组件不支持复制。复制 Shared 列时同样标记该列变更位（克隆实体可被 `WithChanged<Shared>()` 检出）。
 - 复制的资源组件须注册 ICopyable 与 IDisposable hook；OnCopy 接收空目标值，抛异常时目标须可安全析构。钩子中拒绝同步 ECS 变更和可写组件借用，准备失败回收本次资源。整组实体与索引发布后才通知 Added；存储准备导致地址或布局变化时，失败也会保守使旧视图失效。
 - 每条关联独立的等级、冷却等可由边实体承载：两个单目标关系指向端点，普通组件保存边数据。两个端点关系声明 DeleteWithTarget 时删除任一端点销毁边、保留另一端点。组复制显式包含边和需要重映射的端点；多条业务调用不是整批事务，同端点边的业务唯一性由应用决定。
 - 当前成本基线覆盖 1万/10万/100万 source。百万规模整组复制与宽目标删除存在较高的临时托管分配；随机图与长稳通过不表示这些操作适合每帧执行。基线只描述本机构建，不构成跨框架性能对比。
@@ -88,13 +91,16 @@
 ## ECS 查询和组件布局
 
 - 查询缓存以完整条件区分身份，哈希相同仍比较条件及所需组件的有序列表。缓存项保存条件数组快照；缓存命中的查找借用调用参数，不复制数组。
+- 直接给 `QueryBuilder.Disabled` 赋值时，只有原型确实包含对应组件类型的 Chunk 才匹配（`WithDisabled<T>()` 同义）；缺列原型被排除且不抛错，`CalculateEntityCount` 与遍历结果一致。
+- `ArchetypeChunk` 的组件 Span、指针、实体 Span 与 `Chunk` 的逐实体访问入口在返回前校验 Chunk 视图租约、查询借用与 Archetype 可读状态；Chunk 被释放、压缩或 Archetype 销毁后，保留的 `ArchetypeChunk`/`Chunk` 视图访问抛 `ObjectDisposedException`（默认/未初始化抛 `InvalidOperationException`）。`Chunk.GetEntity`、`IsEntityChanged`、`MarkEntityChanged` 对越界索引（含 `-1` 与 `EntityCount`）抛 `IndexOutOfRangeException`。
 - 原生作业写入的列在进入块体时置列级变更位：`IJobChunk` 由块访问是否只读决定，`IJobEntity` 由参数是 `ref`/`out`（写）还是 `in`（只读）决定。链路是 `ChunkJobData.requiredColumnIndices` + `changedColumnMask`，每块一次 OR，不逐实体记账。只读访问不置位。
 
 - 带变更过滤的查询按当前帧变更位重新筛选，数据变更或清除变更位后，调度缓存会重新收集匹配 chunk。`WithChanged()` 的粒度是 chunk 内任意实体的帧级标记，`WithChanged<T>()` 收敛到 T 那一列的块级标记（每列一位，8 字节/64 列）。
 
 - `ChangedSince(int)` 匹配最后变更世代不小于参数的 Chunk，世代 `0` 表示从未变更。用 `EntityManager.ChangeVersion` 取当前世代。`ClearAllChangedBitMasks()` 清除帧级标记并推进世代。生成的原生内核登记帧级列变更位，查询这些写入使用 `WithChanged<T>()`。
-- 组件列、共享值、泛型指针访问和原生转译使用 C# 无托管引用值类型的实际内存布局；`bool` / `char` 保持其 C# 大小。普通组件包含托管引用时注册失败；managed shared 仍存独立旁表索引。
-- `SetComponent<T>` 等待相关已登记作业，覆盖前销毁旧值，并更新变更位及版本。内部批量写入按实体代次检查，跳过已回收 ID 的旧引用。
+- 组件列、共享值、泛型指针访问和原生转译使用 C# 无托管引用值类型的实际内存布局；`bool` / `char` 保持其 C# 大小。普通组件包含托管引用时注册失败；managed shared 仍存独立旁表索引。未实现 `IDisposable` 的普通组件若（递归）含资源字段（实现 `IDisposable` 的字段或嵌套 struct），SourceGen 报 `EJ2036` 编译错误，组件类型注册/首次使用时也抛 `InvalidOperationException`；`[ECSComponentLifecycle]` 生成 `IDisposable` 或手写 `IDisposable` + 快照/复制钩子的组件仍可注册。
+- `SetComponent<T>` 等待相关已登记作业，覆盖前销毁旧值，并更新变更位及版本。`Archetype.Set<T>` 同样先校验槽位/关系并析构旧值后写入，拒绝 shared 与 copy-hook 写；`Archetype.SetRaw`/`SetStorageRaw` 也析构旧值并校验槽位。`Archetype.Set<T>`/`Archetype.SetRaw`/`Archetype.SetStorageRaw` 在写入后派发 Set Observer（使用已写入槽位值）；`Chunk.GetComponent<T>` 与 `Archetype.GetComponent<T>` 返回 `ref readonly T`；可写访问只能经 `Archetype.Set<T>`/`SetRaw`/`SetStorageRaw` 或 `EntityManager` 受控入口。内部批量写入按实体代次检查，跳过已回收 ID 的旧引用。
+- `ComponentLookup<T>.SetEnabled` 在实体有活动 Job 时先等待相关 Job，再写启用位；`threadSafe` World 下与结构变更共用 `_structuralOperationLock` 并在写入时持 `_structuralLock`，因此等待+写入期间不会被并发结构变更穿插。它不调用 `BeginStructuralMutation`、不占用查询迭代租约，因此仍可在遍历回调内切换启用位；`ComponentLookup<T>` 仅限主线程，调用方不得与跨线程新作业调度并发。`ComponentLookup<T>` 的可写索引器仍返回 `ref T`，不等待 Job、不持结构锁，调用方须保证无活动 Job 时使用。
 - 原生事件缓冲使用相同的 C# 元素大小，当前元素大小须为 4 的整数倍。
 
 ### 实体定位和视图生命周期
@@ -107,6 +113,7 @@
 
 - `TakeSnapshot` 等待已登记作业，保存普通值组件、blittable 共享组件值、可启用状态、单目标、定长多目标、托管目标列表及 World 字符串表。托管共享组件（引用类型值存于 EntityManager 值表）仍报 `NotSupportedException`。
 - 拥有原生资源的组件（`IDisposable` / `ICopyable<T>`）必须实现 `IComponentSnapshot<T>`；实现被 SourceGen 自动注册，手写实现可调用 `ComponentTypeManager.RegisterSnapshot<T>()`。快照只写逻辑状态，恢复时由 `ReadSnapshot` 重建资源；裸字节含宿主指针，不落盘。未注册钩子时报 `NotSupportedException`。
+- `ReadComponentSnapshot` 的 `value` 必须指向 `default`（新槽位已清零）或已完成销毁的值：框架不再在调用手写 `ReadSnapshot` 前预清零，以便钩子观察并释放旧资源；in-tree 的新槽位与共享 scratch 已满足该前置条件，直接调用该内部入口的新增调用方必须自行保证。
 - 实体快照字节为 `EJSNAP06`。组件签名记录类型 ID、大小、程序集类型名、模块标识和载荷编码（原始值或钩子负载）。组件行、启用位图和托管关系端点随快照保存。恢复时校验布局、编码和端点，按共享值组合选块。读取 `EJSNAP05` 时由已注册钩子选择非共享列的载荷编码，仍要求模块和组件布局匹配。World 字符串表随 `WorldSnapshot` 对象保存，不写入 `EJSNAP06` 字节流；恢复实体字节快照时字符串表为空。
 - 创建和恢复都验证关系端点完整身份、规范空值、1:1 唯一性及声明的无环约束；普通关系环保留。恢复先装载独立临时存储并构建索引，校验成功后切换；拒绝非法输入时保留当前实体、资源、索引和视图版本。
 - Restore 不逐边重放 Observer；成功后推进结构、关系和 Archetype 集合版本。旧存储在切换后释放，析构错误记录后继续清理。World 释放在改变自身状态前等待读者，并拒绝复制/析构钩子内的同步释放。
@@ -129,6 +136,7 @@
 - `EventStream.Dispose()` 后不得再发送、读取或 drain 事件。
 - `World.SendEvent` 返回 bool，满容量（默认 1024）返回 false；累计丢弃数通过 `EventStream<T>.OverflowCount` 观测（丢弃是显式、可观测的，不是静默行为）。
 - `[RunWhen(typeof(T))]` 系统在「上一帧有 T 事件」时运行（一帧事件延迟）；事件计数由 `World.SendEvent` 在帧末自动统计，无需手动 `EventCounter.Increment`。
+- 原生转译的 job 里，`SendEvent<T>`（`SystemAPI.SendEvent`）只在 `IJobChunk` 中生成事件缓冲写入；所有非 `IJobChunk` job（`IJob`、`IJobFor`、`IJobParallelFor`、`IJobParallelForBatch`、`IJobEntity`）与静态方法调用报 **NT050**。这些形态请把事件写入移到主线程 `World.SendEvent`，或把工作放进 `IJobChunk`。
 
 ## 原生内存和容器
 
@@ -139,9 +147,13 @@ Chunk 列对齐和间隔依据硬件缓存参数确定，信息不可用时默�
 - `NativeList<T>` / `UnsafeList<T>` 托管操作与原生 `UnsafeList<T>` 使用同一扩容公式 `min(maxCapacity, max(4, max(min, 2 * Capacity)))`、`maxCapacity = Int32.MaxValue / sizeof(T)` 和 BufferVersion 规则：新缓冲区分配、SetCapacity、TrimExcess 实际收缩或 Dispose 递增版本；原地 Add/Insert/RemoveAt/RemoveAtSwapBack、Resize 缩小、Clear 和容量足够时的 EnsureCapacity 不改变版本。原生写入直接更新共享控制块，因此托管持有的旧 `AsArray` 视图在原生扩容或收缩后同样失效；Clear 仅将 Length 置 0，不释放容量、不清零旧缓冲区且不失效视图。
 - `NativeList<T>` 的 C++ 原生操作白名单为 `Add`、`Insert`、`RemoveAt`、`RemoveAtSwapBack`、`Clear`、`Resize`、`EnsureCapacity`、`TrimExcess`、`GetUnsafePtr`、`Length`、`Capacity` 与索引器；任务中调用 `Dispose`、`AsArray`、`AsSpan`、`AsReadOnlySpan`、`GetListData` 或 `IsCreated` 报 NT048。C++ 与托管 C# 异常不能跨 ABI 传播：原生方法遇到非法索引、负长度、容量溢出、分配器回调缺失或分配返回空指针时立即 fail-fast 终止进程，不静默返回或提交部分变更；托管方法抛对应异常并保持列表原状。原生写绕过 C# 安全句柄，只允许单一写者且宿主在任务期间不并发访问同一列表；跨 Job 写必须显式依赖排序。
 - `NativeList<T>` 只使用 `Persistent` 分配器。`Clone()` 与 `OnCopy(in src, ref dst)` 分配独立缓冲区并保留源容量；未创建或已释放的源得到 `default`。`WriteSnapshot` 写入 magic、版本、逻辑长度与逐元素原始字节；`ReadSnapshot` 在临时独立列表中完整校验并解码，分配容量等于恢复长度，全部成功后才释放旧状态并替换目标，旧别名和旧视图随旧句柄失效；头错误、长度越界或截断保持目标不变。快照不包含容量、指针、安全句柄或 BufferVersion；普通结构体赋值仍共享底层列表。这些生命周期 API 不依赖 ECS 组件接口，ECS 生成器按公开钩子识别资源字段。
+- `NativeList<T>.Length` / `Capacity` 的托管 getter 参与作业冲突检查：有活动写者时主线程读取会抛冲突。`GetListData()` / `GetUnsafePtr()` 是调度绑定入口，明确豁免运行时冲突检查（生成绑定在依赖作业仍可能写入时调用它们）；应用代码调用时须自行保证同步，不要用它们绕过冲突检测。
+- 容器快照解码先校验分配预算再分配：`NativeSnapshotLimits.MaxAllocationBytes`（默认 `256 MiB`，进程级可调）限制单次分配；可定位流还校验 `count * elementBytes <= remaining`。超预算抛 `InvalidDataException`、截断抛 `EndOfStreamException`，目标保持不变；不可定位流只应用预算上限。调度器/ECS 的 World 级快照不经过这些上限（只涉及组件钩子内嵌的容器快照）。
+- 原生转译的 job 字段、参数与局部不接受 `UnsafeList<T>`：生成期报 **NT051**，可写列表请用 `NativeList<T>`（只读数组用 `NativeArray<T>`）。**NT048** 仅针对 `NativeList<T>` 使用了仅托管成员的情况（`Dispose`、Span/Array 视图、`GetListData` 等）。
 - 托管容器的安全槽按系统页大小与槽位尺寸推导的页宽按需增长，已分配页保留供复用。释放、Temp 重置和作业声明清理均核对索引和代次。槽位代次耗尽后退役。
-- `PersistentAllocator.Free` 只应接收 `PersistentAllocator.Alloc` 返回的 payload 指针。其他 allocator、CRT 或第三方 DLL 的指针必须使用其对应的释放函数。
-- Persistent 分配记录保存在独立表中，未登记的指针不会被释放。原生容器按标签调用 `NativeDll` 注册的分配和释放回调，同一标签的回调只能以相同函数重复注册；缺少回调或注册不同回调会终止进程。
+- `PersistentAllocator.Free` 只应接收 `PersistentAllocator.Alloc` 返回的 payload 指针。其他 allocator、CRT 或第三方 DLL 的指针必须使用其对应的释放函数。裸 `Free(void*)` 无法区分「陈旧指针」与「当前拥有者」：未知/已释放指针计入 `Stats.Foreign` 后返回，不释放内存。
+- 需要二次释放/同址复用防护时使用带代次的凭据：`var handle = PersistentAllocator.AllocTracked(size)`，释放时调用 `PersistentAllocator.FreeTracked(in handle)`。payload 存活但代次不匹配（陈旧凭据或同址复用）计入 `Stats.Stale` 并返回 false，不释放当前拥有者；payload 不在表中计入 `Stats.Foreign` 并返回 false。池化同时受每类 64 块与 `PoolBudgetBytes`（默认 64 MiB）限制，超预算或超大块直接归还 OS；`TrimPooledMemory()` 清空全部池缓存并返回释放字节数，`PooledBytes` 为当前池内常驻字节。
+- Persistent 分配记录保存在独立表中，未登记的指针不会被释放。原生容器按标签调用 `NativeDll` 注册的分配和释放回调，同一标签的回调只能以相同函数重复注册；缺少回调或注册不同回调会终止进程。原生分配回调签名为 `(size, alignment, outOwnerToken)`，释放回调签名为 `(ptr, ownerToken)`；`alignment` 为 2 的幂（≤4096），不满足对齐时 fail-fast；`UnsafeList` 扩容按 `alignof(T)` 申请、保存返回的 owner token 并在释放/扩容旧缓冲区时回传；token 不匹配不会释放当前拥有者。
 - `Temp` 和 `TempJob` 共用 `TempAllocator`。最后一个活动 World 帧退出时先等候 World 已登记作业，再回收临时内存。直接由 `JobScheduler` 提交、使用 Temp 内存的作业不归 World 记账，调用方须在手动 `Reset()` 前完成这些作业；手动重置只在帧间由非作业线程调用。C# `NativeList` 使用 `Allocator.Persistent`。
 - 原生回调调用托管分配器，分配时抛出的异常不能跨原生调用边界传播，内存不足可能终止进程。部署时须使用同版本的托管程序集、`NativeDll`、原生头文件和 `NativeTranspiled`。
 - `NativeArray.FromExternalPtr` 创建的视图不拥有外部内存；调用方必须保证该指针在所有读写和 Job 完成前保持有效。
@@ -153,6 +165,11 @@ Chunk 列对齐和间隔依据硬件缓存参数确定，信息不可用时默�
 - NativeTranspiler 队列互操作支持 Cpp 后端与 ISPC 后端的只读访问；`AutoSIMD.Enabled` 保留 C++ 后端并可用。`NativeQueueReadOnlyView<T>` / `NativeRingQueueReadOnlyView<T>` 均为 32 字节，首字段是 C# `_header` 对应的 NativeArray 头；控制块为 48 字节（Queue: Buffer@0、Head@32、Tail@36、Count@40；Ring: Buffer@0、另存 64 位 Head@32 / Tail@40）。视图直接读取托管队列当前控制块，不拷贝元素、不拥有存储、不执行扩容或释放。
 - C++ 与 ISPC Job 及 C++/ISPC 静态方法可读的成员仅为 `Count`、`Capacity`、`IsCreated`、`IsEmpty`、`NativeRingQueue.IsFull` 与 `TryPeek(out existingLocal)`（已有局部变量或参数，不支持内联 out 声明）；C++ 翻译为 `Count()` / `Capacity()` / `IsCreated()` / `IsEmpty()` / `IsFull()` / `TryPeek(T&)`。ISPC 函数接收 `uniform int32* uniform <字段>_handle`，wrapper 传入上下文只读视图地址或静态参数对应的只读视图地址，并定义按 Job/方法与字段唯一的 `extern "C" uniform` 只读 helper；ISPC 成员与 `TryPeek` 调用对应 `count` / `capacity` / 状态 / `peek` helper。C++/ISPC 静态方法通过 `MakeNativeQueueViewFromManaged` / `MakeNativeRingQueueViewFromManaged` 从值或 `in` 的托管队列参数构造局部只读视图。入队、出队、Peek 抛异常版本、Clear、Dispose、Clone、快照、复制或任何其他实例调用均报 NT047，不生成静默不兼容代码。视图不允许作为原生队列 ABI 写入端点。
 - 原生读取要求宿主在对应 Job 执行期间不并发修改队列；RingQueue 的 SPSC 写入语义仍只在托管线程按生产者/消费者分工使用。原生夹具在真实 C++/ISPC 作业与 ISPC 静态方法中验证了非空/空状态、容量、Peek 首元素与 Ring 满状态；第 4 项“原生队列写入 / SPSC 互操作”本轮不实施，仅保留此文档边界，不能据此推断原生并发 Enqueue/TryDequeue 已受支持。
+- `NativeRingQueue<T>` 在默认 Debug/Release 构建（定义 `ENTJOY_SAFETY` 或 `ENTJOY_SAFETY_BOUNDS`）下把 SPSC 约定变成运行时断言：`TryEnqueue` 绑定/校验生产者线程，`TryDequeue`/`TryPeek` 绑定消费者线程；同一角色被另一线程并发占用或同线程重入抛 `InvalidOperationException`。`Clear`、`Dispose`、`OnCopy`、`WriteSnapshot`、`ReadSnapshot` 要求队列静止（没有进行中的生产者/消费者调用），否则抛错。角色在调用结束时清除；无安全宏的基准构建保持空实现。
+- `NativeQueue<T>.WriteSnapshot(null)`、`NativeQueue<T>.ReadSnapshot(null)`、`NativeRingQueue<T>.WriteSnapshot(null)`、`NativeRingQueue<T>.ReadSnapshot(null)` 均抛 `ArgumentNullException`。
+- `NativeHashMap<K,V>` / `NativeHashSet<T>` 的键按**位模式**比较与哈希：`-0.0` 与 `+0.0` 是不同键，不同 payload 的 NaN 不等，结构体 padding 字节参与比较（含 `bool`/枚举字段、嵌套 struct 时尤其注意）。键类型优先选择无填充布局并用 `default` 初始化；Debug 构建对含 `float`/`double` 字段的键类型输出一次 `Debug.WriteLine` 提示（Release 不产生调用）。
+- 五个资源容器（`NativeReference`、`NativeHashMap`、`NativeHashSet`、`NativeQueue`、`NativeRingQueue`）的 `OnCopy` 与 `ReadSnapshot` 一律使用 `Allocator.Persistent` 重建副本，与源容器的分配器无关；从 Temp/TempJob 宿主复制的副本在 Temp 回收后仍然有效。`NativeList<T>` 同样只使用 Persistent。
+- `NativeArray<T>.Borrow(..., NativeArrayAccess.Read)` 得到的只读借用（`BorrowedRead`）经 `GetSubArray()` / `Reinterpret()` 派生的子视图保持只读（写入抛 `InvalidOperationException`）；`NativeArrayAccess.ReadWrite` 借用（`BorrowedWrite`）的子视图可写。只读限制不受安全宏影响。
 
 ## 并行读写冲突检测
 
@@ -294,7 +311,8 @@ Enabled、关系过滤、多 Archetype、复杂计算和调度依赖不在此矩
 
 ## SharedBlob 和调试 pin
 
-- `SharedBlob<T>` 是带显式引用计数的值类型。复制其值不会自动增加引用计数；需要共享副本时必须调用 `Clone()`，每个成功的 `Clone()` 对应一次 `Dispose()`。
+- `SharedBlob<T>` 是带显式引用计数的不可变共享数据值类型，所有访问都在锁内完成：`Value` 在锁内拷贝后**按值返回**（不再返回内部 `ref`）；`TryGetValue(out T)` 无异常读取（已释放/未创建返回 false）；`GetUnsafePtr()` 借用地址，仅在至少一个持有者存活且未 `Dispose` 期间有效；`Retain()` 给当前副本增加一次释放额度并返回自身（`var alias = blob.Retain()`）；`Clone()` 创建独立持有者（各自 `Dispose`）；`AddRef()` 等价于 `Retain()` 的 void 版本。
+- 普通结构体赋值（`var alias = blob;`）只复制 owner 标识、不增加释放额度：别名与原持有者共享一次释放，任一别名 `Dispose` 后其余别名失效（`IsCreated=false`，读取抛 `ObjectDisposedException`，再次 `Dispose` 抛 `InvalidOperationException`）；需要独立释放时使用 `Retain()`/`Clone()`。旧代码中的 `ref blob.Value` 需迁移到 `GetUnsafePtr()`（借用）或 `Value`（拷贝）。
 - 固定对象只经 `NativeArray.FromExternalPtr` 显式声明；该 API 不拥有外部内存，调用方自行保证生命周期，无需额外释放调用。
 
 ## 已知设计限制（不是实现性 bug）
@@ -303,9 +321,9 @@ Enabled、关系过滤、多 Archetype、复杂计算和调度依赖不在此矩
 
 - 依赖图须保持无环。直接使用 C++ 调度器时，调用方负责保持同步等待关系无环。
 - ECS 结构性 API 仍是主线程模型；并发调用属于未定义的应用层行为，即使底层容器本身具备部分线程安全能力。
-- `SharedBlob<T>` 的值复制不增加引用计数，跨系统共享必须使用 `Clone()`。
-- 重复 `JobSystem_ReleaseHandle` 属未定义行为：C ABI 的句柄是不带代次的裸指针，无法区分「已释放」与「已被复用」；托管层用槽位 + 代次拦截，裸 C/C++ 调用方需自行保证只释放一次。
-- 隐式批收集层已移除；成批提交请用 `BatchScope`（显式 Add/Submit/CompleteAll），语义在两个后端一致。一个批归创建它的线程独占（跨线程调用 Add/Submit/CompleteAll/Dispose 抛异常），后端在构造期冻结，批内不切换；`Submit` 失败会让这批 context 就地回滚并重抛，已提交前缀不受影响。
+- `SharedBlob<T>` 的值复制不增加引用计数；需要共享副本时使用 `Retain()`（共享释放额度）或 `Clone()`（独立持有者）。直接拷贝后的别名在任一 `Dispose` 后全部失效。
+- `JobSystem_ReleaseHandle` 对已释放/陈旧句柄按空操作处理：C ABI 句柄是编码的槽位 + 代次，释放陈旧句柄/槽位复用后的旧句柄会被识别并计入 `JobSystem_GetHandleGenCounters`，不会破坏其它作业状态；托管层同样按槽位 + 代次拦截。
+- 隐式批收集层已移除；成批提交请用 `BatchScope`（显式 Add/Submit/CompleteAll），语义在两个后端一致。一个批归创建它的线程独占（跨线程调用 Add/Submit/CompleteAll/Dispose 抛异常，已密封批上的幂等 `Submit` 也先校验 owner），后端在构造期冻结，批内不切换；原生 `Submit` 部分拒绝时等待已受理句柄、回收未受理 context 并抛异常（不把默认句柄当作成功），已提交前缀不受影响。
 - `BatchScope.Add` 的分工随后端不同：原生后端只登记描述符，提交前没有任何作业运行；托管后端没有延迟提交，`Add` 即调度。因此未 `Submit` 就 `Dispose` 时，托管后端会等这批已调度的作业结束再返回（异常在 `Dispose` 处重抛），原生后端则逐块归还 context。依赖「Dispose 后立刻释放被作业引用的容器」的代码在两个后端都成立。
 - 丢弃未完成、未释放的 `JobHandle` 会泄漏槽位与原生所有权（结构体无终结器，框架无法判定「确定不要了」）；`Shutdown` 的 `ReleaseAll` 只兜底清理仍登记的句柄。
 - 调试 pin 地址只在对象保持存活且未释放 pin 时有效；不得缓存到业务生命周期。
@@ -317,30 +335,32 @@ Enabled、关系过滤、多 Archetype、复杂计算和调度依赖不在此矩
   （ISPC job 使用它会得到 ISPC/C++ 编译错误，不会静默错值）。
 - **AutoSIMD 与 `IJobChunk` / `IJobEntity`**：普通 C++ `IJobChunk` 在 `AutoSIMD.Enabled` 时可由完整 AutoSIMD 引擎向量化；显式读取 `ChunkEnabledMask` 时使用 `AutoSIMD.Disabled`，两者组合报 NT031。`IJobEntity` 启用 AutoSIMD 报 NT031；ISPC 后端不读取 AutoSIMD。
 
+<a id="nuget-contract"></a>
+
 ## 通过 NuGet 包消费时的运行时契约
 
-包的组成（`EntJoy.ECS` / `EntJoy.Jobs` / `EntJoy.Collections` / `EntJoy.Mathematics`，lockstep 版本，**仅 win-x64**）：
+包的组成（`EntJoy.ECS` / `EntJoy.Jobs` / `EntJoy.Collections` / `EntJoy.Mathematics`，lockstep 版本，原生资产覆盖 **win-x64 与 win-arm64**）：
 
-- `EntJoy.Jobs` 携带运行时 `runtimes/win-x64/native/NativeDll.dll`、原生链接套件（`build/native/`：`NativeDll.lib` + 头 + `tasksys.cpp`）、
+- `EntJoy.Jobs` 携带运行时 `runtimes/win-x64/native/NativeDll.dll` 与 `runtimes/win-arm64/native/NativeDll.dll`、原生链接套件（`build/native/` 的 x64 与 `build/native/arm64/` 的 ARM64 `NativeDll.lib` + 头 + `tasksys.cpp`）、
   `NativeTranspiler` 分析器与 MSBuild 任务（`tools/`）、以及 `buildTransitive/` 接线。`EntJoy.ECS` 依赖它，因此**只写一条 `PackageReference EntJoy.ECS` 即可**。
 - 包模式下 `NativeDll.dll` 由 props 复制到 `$(OutDir)` / `$(PublishDir)`；消费者**不重编 NativeDll**（也不编 imgui）。
   用 `[NativeTranspile]` 时，本地只编出 `NativeTranspiled.dll` 并链接包内 `NativeDll.lib`。
 - **发布渠道与还原凭据**：包发布到 **nuget.org**（可匿名还原）与 **GitHub Packages**（`nuget.pkg.github.com/tianqiyuan520`）。
   后者对**公开包也不支持匿名还原**（实测 `401 (Unauthorized)` / `NU1301`），消费方必须配 classic PAT（`read:packages`，
   fine-grained 不支持），并建议加 `packageSourceMapping`——否则该源的鉴权偶发失败会连累整个 restore（连它上面根本没有的
-  公共包也失败）。发布由 `v*` tag 触发，见 [NativeTranspiler：边界、诊断与回归防线](NativeTranspiler-Boundaries-and-Diagnostics.md) §7。
+  公共包也失败）。发布由 `v*` tag 触发，流程见 [publish-nuget.yml](../../.github/workflows/publish-nuget.yml) 与 [Native-Jobs-Guide](Native-Jobs-Guide.md)。
 
 必须遵守的契约：
 
 - 原生部署把 `NativeTranspiled.dll` 和 `NativeDll.dll` 放在同一输出目录。缺少生成内核时，有托管适配器的入口仍可执行。缺少核心库时，统一 `JobScheduler` 选择托管调度器。
 - **头文件/布局必须与预编译 DLL 同版本**：包内头与 `NativeDll.lib`、`NativeDll.dll` 来自同一次打包 ⇒ 消费者**不得**
   混用不同版本的包（例如把 `EntJoy.Jobs` 1.0.0 的头与该包 1.0.1 的 DLL 拼在一起）；升级请整体升级四个包（lockstep）。
-- 通过 `JobSystem_GetAbiVersion` 和 `NativeTranspiled_GetAbiVersion` 分别校验运行时及内核版本。运行时还校验统计结构布局，生成器为传给原生内核的上下文生成布局断言。改动跨 ABI 的类型或调用契约时同步更新对应版本。
+- 通过 `JobSystem_GetAbiVersion` 和 `NativeTranspiled_GetAbiVersion` 分别校验运行时及内核版本（当前分别为 **ABI 7** 与 **ABI 10**）。运行时还校验统计结构布局，生成器为传给原生内核的上下文生成布局断言。改动跨 ABI 的类型或调用契约（例如分配器回调签名）时同步更新对应版本。
 - **写 native job 需要本机 C++ 工具链**：CMake + MSVC（或 VS 自带 ClangCL；缺 ClangCL 自动回退 MSVC）；
   `Target = Ispc` 还要求 `ispc` 在 `PATH`。**纯 C#（不写 `[NativeTranspile]`）不需要任何工具链**。
 - **独立消费 `EntJoy.Jobs` 时**：只有数组类 job（`IJob`/`IJobFor`/`IJobParallelFor`/`IJobParallelForBatch`）可转译；
-  `IJobChunk`/`IJobEntity`/`SendEvent` 的类型定义在 `EntJoy.ECS` 内，无该引用时无法表达。
-  生成器会在"生成物与是否引用 ECS"不一致时报 **NT029/NT030**（见边界文档 §4）。
+  `IJobChunk`/`IJobEntity`/`SendEvent` 的类型定义在 `EntJoy.ECS` 内，无该引用时无法表达；原生转译中 `SendEvent` 仅 `IJobChunk` 支持（其它形态 NT050）。
+  生成器会在"生成物与是否引用 ECS"不一致时报 **NT029/NT030**（见[边界文档诊断表](NativeTranspiler-Boundaries-and-Diagnostics.md#diagnostics)）。
 
 CI 全绿证明已覆盖路径通过；发布前仍应在目标平台运行 sanitizer、压力和长稳测试。
 
@@ -359,6 +379,9 @@ CI 全绿证明已覆盖路径通过；发布前仍应在目标平台运行 sani
 因此：AVX512 与 NEON 的**正确性**有证据，**性能**没有。发布前若要依赖它们的吞吐，需要真机复测。
 
 `tan`/`sin`/`cos` 在 `|x| > 1e7` 时按 lane 走 libm：Cody-Waite 归约在该量级不可靠，内联路径会给出错误的周期性结果。这是有意的精度换性能取舍，不是缺陷。
+
+- `MathF.Round(float, int[, mode])` 与 `Math.Round(double, int[, mode])` 的缩放与舍入模式按 .NET 8 口径实现：float 路径使用 float 表与 `1e8` 上限（digits 0..6），double 路径使用 double 表与 `1e16` 上限（digits 0..15），覆盖 ToEven / AwayFromZero / ToZero / Floor / Ceiling；跨语言精确边界夹具仍待补齐。
+- 原生整数 `%`、`/`（AutoSIMD 向量体、标量回退与 C++ 静态翻译）按宿主 C++ 算术语义执行：不模拟托管 `DivideByZeroException` / `OverflowException`，除零与 `INT_MIN / -1` 的结果由平台/编译器决定。非活动 lane 的除数会被替换为安全非零值，仅避免无意义的访存/陷入；需要托管异常语义时请在托管侧先校验，或不对该段启用原生/AutoSIMD。
 
 ## 调度与命令缓冲的错误边界
 

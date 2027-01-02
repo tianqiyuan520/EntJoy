@@ -65,6 +65,23 @@ namespace NativeTranspiler.Analyzer
                         return TranslateIncrementExpression(prefix.Operand, prefix.IsKind(SyntaxKind.PreIncrementExpression) ? "+=" : "-=",
                             prefix.Parent is not ExpressionStatementSyntax, postfix: false);
                     if (prefix.IsKind(SyntaxKind.UnaryPlusExpression)) return TranslateExpression(prefix.Operand);
+                    // Synthetic nodes from loop lowering are not part of the semantic model's
+                    // syntax tree; semantic queries on them throw ArgumentException. Only query
+                    // constants/types for source nodes, and leave synthetic literals to the
+                    // ordinary scalar translation below.
+                    bool sourceNode = prefix.SyntaxTree == _semanticModel.SyntaxTree
+                        && prefix.Operand.SyntaxTree == _semanticModel.SyntaxTree;
+                    var foldedOperand = sourceNode ? _semanticModel.GetConstantValue(prefix.Operand) : default;
+                    bool uintOperand = sourceNode && prefix.IsKind(SyntaxKind.UnaryMinusExpression)
+                        && (SymbolHelper.GetBoundType(_semanticModel, prefix.Operand)?.SpecialType == SpecialType.System_UInt32
+                            || foldedOperand.HasValue && foldedOperand.Value is uint);
+                    if (uintOperand)
+                    {
+                        var folded = _semanticModel.GetConstantValue(prefix);
+                        if (folded.HasValue && folded.Value != null)
+                            return CppNumericLiteral.FormatConstant(folded.Value);
+                        return $"(-(long long)({TranslateExpression(prefix.Operand)}))";
+                    }
                     if (SymbolHelper.GetBoundType(_semanticModel, prefix)?.SpecialType is SpecialType.System_Single or SpecialType.System_Double)
                         return $"({prefix.OperatorToken.Text}({TranslateExpression(prefix.Operand)}))";
                     return $"(0 - ({TranslateExpression(prefix.Operand)}))";

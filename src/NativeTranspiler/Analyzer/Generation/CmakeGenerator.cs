@@ -153,8 +153,8 @@ namespace NativeTranspiler.Analyzer
                 : "target_link_libraries(NativeTranspiled PRIVATE NativeDll)");
             // 生成物使用 C# unchecked 语义：普通 signed 运算按回绕处理，不在界面上写转换。
             sb.AppendLine("target_compile_options(NativeTranspiled PRIVATE");
-            AppendAt(sb, 1, "$<$<CXX_COMPILER_ID:Clang>:/clang:-fwrapv>");
-            AppendAt(sb, 1, "$<$<NOT:$<CXX_COMPILER_ID:MSVC,Clang>>:-fwrapv>");
+            AppendAt(sb, 1, "$<$<AND:$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/clang:-fwrapv>");
+            AppendAt(sb, 1, "$<$<NOT:$<BOOL:${MSVC}>>:-fwrapv>");
             sb.AppendLine(")");
             sb.AppendLine();
 
@@ -166,13 +166,14 @@ namespace NativeTranspiler.Analyzer
                     AppendAt(sb, 1, $"{file}");
                 sb.AppendLine(")");
                 sb.AppendLine("add_library(NativeTranspiledPrecise OBJECT ${PRECISE_CPP_SOURCES})");
+                sb.AppendLine("set_target_properties(NativeTranspiledPrecise PROPERTIES POSITION_INDEPENDENT_CODE ON)");
                 sb.AppendLine("target_compile_options(NativeTranspiledPrecise PRIVATE");
                 AppendAt(sb, 1, "$<$<CXX_COMPILER_ID:MSVC>:/utf-8 /EHs /O2 /Ob2 /Oi /Ot /Qpar /MP /fp:precise>");
                 // ClangCL: 禁用自动 FMA 融合（clang: 前缀是 clang-cl 正确语法；裸 -ffp-contract 被忽略）。
                 // 自动融合 a*a-3 → fmsub 单次舍入 vs C# 两次舍入，差异经除法放大可达 13 ULP
                 // 生成器显式 n_fmadd_ps（增量 9）是 intrinsic 调用，不受 fp-contract 影响，性能保留。
-                AppendAt(sb, 1, "$<$<CXX_COMPILER_ID:Clang>:/utf-8 /EHs /O2 /Ob2 /Oi /Ot /Qpar /MP /fp:precise /clang:-ffp-contract=off /clang:-fwrapv>");
-                AppendAt(sb, 1, "$<$<NOT:$<CXX_COMPILER_ID:MSVC,Clang>>:-O3 -march=native -mtune=native -ffp-contract=off -fno-trapping-math -funroll-loops -fstrict-aliasing -fomit-frame-pointer -fwrapv>");
+                AppendAt(sb, 1, "$<$<AND:$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/utf-8 /EHs /O2 /Ob2 /Oi /Ot /Qpar /MP /fp:precise /clang:-ffp-contract=off /clang:-fwrapv>");
+                AppendAt(sb, 1, "$<$<NOT:$<BOOL:${MSVC}>>:-O3 -march=native -mtune=native -ffp-contract=off -fno-trapping-math -funroll-loops -fstrict-aliasing -fomit-frame-pointer -fwrapv>");
                 sb.AppendLine(")");
                 sb.AppendLine("target_compile_definitions(NativeTranspiledPrecise PRIVATE NDEBUG NOMINMAX GENERATED_EXPORTS)");
                 sb.AppendLine("target_link_libraries(NativeTranspiled PRIVATE NativeTranspiledPrecise)");

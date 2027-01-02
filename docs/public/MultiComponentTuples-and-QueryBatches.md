@@ -51,7 +51,8 @@ foreach (var (pos, vel, hp) in rows)
 ```
 
 - 返回独立 `NativeArray<(T0…Tn)>`，调用方负责 `Dispose`；不是原列别名。
-- 应用查询完整规则：普通类型、Shared、关系目标、Enabled/Disabled、Added/Removed、Change 等统一进入实体掩码。
+- 应用查询完整规则：普通类型、Shared、关系目标、Enabled/Disabled、Added/Removed、Change 等统一进入实体掩码。直接设置 `QueryBuilder.Disabled` 时只有原型确实包含对应启用组件的 Chunk 才匹配，缺列原型被排除且不抛错（与 `WithDisabled<T>()` 同义）。
+- 托管列表关系（`Multiple = true` 且 `MaxTargets = 0`）不能作为 `IJobEntity.Execute` 的关系列参数，编译期由 **EJ2026** 拒绝；`MaxTargets ≥ 2` 的定长槽关系参数仍可用。
 - 只返回所在原型拥有全部请求列的实体。任一请求列缺失的整套 Chunk 被跳过，不产生含默认半截字段的行；因此行数可能小于 `query.CalculateEntityCount()` 或 `ToEntityArray()` 长度。
 - 请求类型必须互不相同、非共享且 `unmanaged`；重复抛 `ArgumentException`，共享类型抛 `NotSupportedException`。
 - 多个查询批次之间没有额外事务；取得快照后修改 World 不会回写该独立数组。

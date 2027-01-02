@@ -135,6 +135,22 @@ namespace EntJoy.ECS.SourceGenerator
             return true;
         }
 
+        /// <summary>托管列表关系没有 Chunk 列，不能作为 IJobEntity Execute 的组件列参数。</summary>
+        internal static bool IsManagedListRelationship(ITypeSymbol type)
+        {
+            var attribute = type.GetAttributes().FirstOrDefault(a =>
+                a.AttributeClass?.ToDisplayString() == "EntJoy.ECS.RelationshipComponentAttribute");
+            if (attribute == null) return false;
+            bool multiple = false;
+            int maxTargets = 0;
+            foreach (var argument in attribute.NamedArguments)
+            {
+                if (argument.Key == "Multiple" && argument.Value.Value is bool multipleValue) multiple = multipleValue;
+                else if (argument.Key == "MaxTargets" && argument.Value.Value is int maxTargetsValue) maxTargets = maxTargetsValue;
+            }
+            return multiple && maxTargets == 0;
+        }
+
         private static void AddDistinct(List<ITypeSymbol> list, ITypeSymbol type)
         {
             if (!list.Any(t => SymbolEqualityComparer.Default.Equals(t, type))) list.Add(type);

@@ -48,6 +48,9 @@ namespace EntJoy.Collections
             public nint LastReader;
             public int Readers;
             public bool Exempt;
+            // SPSC 环形队列共享状态：bit63=管理操作关闭标志，bits32..62=生产者线程，bits0..30=消费者线程。
+            // 角色进入与管理操作都在同一个 CAS 字上切换，使"管理操作检查+释放"与"SPSC 取得角色+使用"互斥。
+            public ulong RingState;
 #endif
         }
 
@@ -138,6 +141,7 @@ namespace EntJoy.Collections
                 slot.Readers = 0;
                 slot.LastReader = 0;
                 slot.Exempt = false;
+                slot.RingState = 0;
 #endif
 #if DEBUG
                 DisposeSentinel.Unregister(handle.Index);
@@ -201,8 +205,10 @@ namespace EntJoy.Collections
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void CheckAccess(AtomicSafetyHandle handle, uint bufferVersion, bool write)
         {
-#if ENTJOY_SAFETY || ENTJOY_SAFETY_BOUNDS
+            // 只读句柄（Borrow(Read)/AsReadOnly）始终拒绝写入：不随安全宏裁剪，
+            // 否则清空安全定义的基准构建会把只读借用当成可写。
             if (write && handle.IsReadOnly) throw new InvalidOperationException("Cannot write to a read-only NativeContainer.");
+#if ENTJOY_SAFETY || ENTJOY_SAFETY_BOUNDS
             ref var slot = ref RequireLive(handle);
 #endif
             if (bufferVersion != 0 && !IsBufferVersionCurrent(handle, bufferVersion))
@@ -322,6 +328,115 @@ namespace EntJoy.Collections
             lock (Gate) RequireLive(handle).Exempt = true;
 #endif
         }
+
+#if ENTJOY_SAFETY || ENTJOY_SAFETY_BOUNDS
+        // 环形队列状态字：bit63 关闭/管理标志；生产者线程放 bits32..62，消费者线程放 bits0..30。
+        // 托管线程 ID 为正 int，31 位可完整容纳；两种角色互不覆盖，管理操作只从 0 切到关闭标志。
+        private const ulong RingClosingFlag = 1UL << 63;
+        private const ulong RingProducerMask = 0x7FFF_FFFF_0000_0000UL;
+        private const ulong RingConsumerMask = 0x0000_0000_7FFF_FFFFUL;
+
+        private static ref Slot RequireRingSlot(AtomicSafetyHandle handle)
+        {
+            ref var slot = ref FindSlot(handle.Index);
+            if (!IsLive(ref slot, handle.Version))
+                throw new InvalidOperationException("NativeRingQueue has not been created or has been disposed.");
+            return ref slot;
+        }
+
+        internal static void EnterRingProducer(AtomicSafetyHandle handle) => EnterRingRole(handle, producer: true);
+        internal static void ExitRingProducer(AtomicSafetyHandle handle) => ExitRingRole(handle, producer: true);
+        internal static void EnterRingConsumer(AtomicSafetyHandle handle) => EnterRingRole(handle, producer: false);
+        internal static void ExitRingConsumer(AtomicSafetyHandle handle) => ExitRingRole(handle, producer: false);
+
+        private static void EnterRingRole(AtomicSafetyHandle handle, bool producer)
+        {
+            ref var slot = ref RequireRingSlot(handle);
+            int thread = Environment.CurrentManagedThreadId;
+            ulong roleBits = producer ? (ulong)(uint)thread << 32 : (ulong)(uint)thread;
+            ulong roleMask = producer ? RingProducerMask : RingConsumerMask;
+            while (true)
+            {
+                ulong state = Volatile.Read(ref slot.RingState);
+                if ((state & RingClosingFlag) != 0)
+                    throw new InvalidOperationException(
+                        "NativeRingQueue is being modified by a management operation; producer/consumer access is not allowed until it completes.");
+                int owner = producer ? (int)((state & roleMask) >> 32) : (int)(state & roleMask);
+                if (owner != 0)
+                    throw new InvalidOperationException(owner == thread
+                        ? "NativeRingQueue producer/consumer role re-entered on the same thread; enqueue/dequeue cannot be nested."
+                        : $"NativeRingQueue supports a single {(producer ? "producer" : "consumer")} thread; concurrent access from another thread is not allowed.");
+                ulong desired = state | roleBits;
+                if (Interlocked.CompareExchange(ref slot.RingState, desired, state) != state) continue;
+                // 角色位一旦写入同一状态字，管理操作就无法再从 0 切到关闭标志；此处只补槽位被释放/复用的代次复核。
+                if (!IsLive(ref slot, handle.Version))
+                {
+                    ClearRingRole(ref slot, producer, thread);
+                    throw new InvalidOperationException("NativeRingQueue has not been created or has been disposed.");
+                }
+                return;
+            }
+        }
+
+        private static void ExitRingRole(AtomicSafetyHandle handle, bool producer)
+        {
+            ref var slot = ref FindSlot(handle.Index);
+            if (Unsafe.IsNullRef(ref slot) || !IsLive(ref slot, handle.Version)) return;
+            ClearRingRole(ref slot, producer, Environment.CurrentManagedThreadId);
+        }
+
+        private static void ClearRingRole(ref Slot slot, bool producer, int thread)
+        {
+            ulong owned = producer ? ((ulong)(uint)thread << 32) & RingProducerMask : (ulong)(uint)thread;
+            ulong mask = producer ? RingProducerMask : RingConsumerMask;
+            while (true)
+            {
+                ulong state = Volatile.Read(ref slot.RingState);
+                if ((state & mask) != owned) return;
+                ulong desired = state & ~mask;
+                if (Interlocked.CompareExchange(ref slot.RingState, desired, state) == state) return;
+            }
+        }
+
+        /// <summary>
+        /// 管理操作（Clear/Dispose/快照/复制）独占队列：取得关闭标志后不再有 SPSC 角色能进入；
+        /// 若已有角色或另一管理操作活跃则抛异常且不留下关闭标志。
+        /// </summary>
+        internal static void EnterRingManagement(AtomicSafetyHandle handle)
+        {
+            ref var slot = ref RequireRingSlot(handle);
+            ulong previous = (ulong)Interlocked.CompareExchange(ref slot.RingState, RingClosingFlag, 0UL);
+            if (previous != 0)
+            {
+                if ((previous & RingClosingFlag) != 0)
+                    throw new InvalidOperationException(
+                        "NativeRingQueue is already being modified by another management operation; Clear/Dispose/snapshot/copy cannot overlap.");
+                throw new InvalidOperationException(
+                    "NativeRingQueue is being used by a producer/consumer thread; Clear/Dispose/snapshot/copy require the queue to be quiescent.");
+            }
+            if (!IsLive(ref slot, handle.Version))
+            {
+                // 取得关闭标志前槽位被释放/复用：撤回关闭标志并失败。
+                Interlocked.CompareExchange(ref slot.RingState, 0UL, RingClosingFlag);
+                throw new InvalidOperationException("NativeRingQueue has not been created or has been disposed.");
+            }
+        }
+
+        internal static void ExitRingManagement(AtomicSafetyHandle handle)
+        {
+            ref var slot = ref FindSlot(handle.Index);
+            if (Unsafe.IsNullRef(ref slot) || !IsLive(ref slot, handle.Version)) return;
+            // 角色无法在关闭标志存在时进入，正常状态下这里只有关闭标志；释放过的槽位已由 Release 清零。
+            Interlocked.CompareExchange(ref slot.RingState, 0UL, RingClosingFlag);
+        }
+#else
+        internal static void EnterRingProducer(AtomicSafetyHandle handle) { }
+        internal static void ExitRingProducer(AtomicSafetyHandle handle) { }
+        internal static void EnterRingConsumer(AtomicSafetyHandle handle) { }
+        internal static void ExitRingConsumer(AtomicSafetyHandle handle) { }
+        internal static void EnterRingManagement(AtomicSafetyHandle handle) { }
+        internal static void ExitRingManagement(AtomicSafetyHandle handle) { }
+#endif
 
         public static AtomicSafetyHandle ToReadOnly(AtomicSafetyHandle handle)
         {

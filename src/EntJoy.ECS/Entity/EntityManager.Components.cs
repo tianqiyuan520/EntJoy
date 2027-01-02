@@ -218,12 +218,34 @@ namespace EntJoy.ECS
         }
 
         /// <summary>
+        /// Adds all direct requirements missing from the entity. Called before any destination
+        /// archetype is prepared, so relation and ordinary component adds share one requirement path.
+        /// </summary>
+        private unsafe bool AddMissingRequiredComponents(Entity entity, ComponentType metadata)
+        {
+            ComponentType[] required = RequiredComponentRegistry.GetDirectForAdd(metadata.Type);
+            if (required.Length == 0) return false;
+            bool added = false;
+            for (int i = 0; i < required.Length; i++)
+            {
+                ref var current = ref GetAliveInfoRef(entity);
+                if (current.Archetype.HasComponent(required[i])) continue;
+                byte[] defaults = new byte[required[i].Size];
+                fixed (byte* defaultPtr = defaults)
+                    AddComponentRawCore(entity, required[i], null, defaultPtr, defaults.Length);
+                added = true;
+            }
+            return added;
+        }
+
+        /// <summary>
         /// 添加组件核心（调用方必须已持有 _structuralLock）。
         /// <paramref name="rawValue"/> 非 null 时走原始字节写入（值以字节为准，忽略 <paramref name="value"/>）。
         /// </summary>
         private unsafe void AddComponentRawCore(Entity entity, ComponentType metadata, object value, byte* rawValue = null, int rawSize = 0,
             bool relationStorageOnly = false, PreparedChunk preparedChunk = default, Archetype knownTarget = null)
         {
+            ComponentTypeManager.ValidateLifecycleHooks(metadata);
             if (metadata.IsShared)
                 throw new NotSupportedException(
                     $"Shared component '{metadata.Type.FullName}' cannot be added through AddComponent; create the entity with its shared value or update it through SetSharedComponent<T>.");
@@ -231,22 +253,10 @@ namespace EntJoy.ECS
                 throw new ArgumentException(
                     $"Raw component value size {rawSize} does not match component '{metadata.Type.FullName}' size {metadata.Size}.",
                     nameof(rawSize));
-            if (!metadata.IsRelation && !relationStorageOnly)
+            if (!relationStorageOnly)
             {
-                ComponentType[] required = RequiredComponentRegistry.GetDirectForAdd(metadata.Type);
-                if (required.Length != 0)
-                {
-                    for (int i = 0; i < required.Length; i++)
-                    {
-                        ref var current = ref GetAliveInfoRef(entity);
-                        if (!current.Archetype.HasComponent(required[i]))
-                        {
-                            byte[] defaults = new byte[required[i].Size];
-                            fixed (byte* defaultPtr = defaults)
-                                AddComponentRawCore(entity, required[i], null, defaultPtr, defaults.Length);
-                        }
-                    }
-                }
+                if (AddMissingRequiredComponents(entity, metadata))
+                    knownTarget = null;
             }
             if (metadata.IsRelation && !relationStorageOnly)
             {
@@ -419,20 +429,25 @@ namespace EntJoy.ECS
             if (hasColumn) RemoveComponentRawCore(entity, metadata, relationStorageOnly: true, preparedChunk: destination);
         }
 
-        // 迁移前拷贝一份旧值给 Removed 观察者；IDisposable 组件的快照在移除后悬垂，因此跳过。
+        // 迁移前拷贝一份旧值给 Removed 观察者；IDisposable 组件改为交付清零值，避免暴露悬垂句柄。
         private unsafe byte* SnapshotRemovedValue(ComponentType metadata, Archetype oldArch, in EntityIndexInWorld info)
         {
-            if (metadata.IsRelation || metadata.IsDisposable || _observerCount == 0 || _observers == null) return null;
+            if (metadata.IsRelation || _observerCount == 0 || _observers == null) return null;
             if (metadata.IsManagedShared) return null;
             if (!_observers.TryGetValue(metadata.Id, out var registry) || registry.Removed.Count == 0) return null;
+            int alignment = Math.Max(IntPtr.Size, ManagedValueLayout.AlignmentOf(metadata.Type));
+            var snapshot = (byte*)NativeMemory.AlignedAlloc(
+                (nuint)ManagedValueLayout.Align(Math.Max(1, metadata.Size), alignment), (nuint)alignment);
+            if (metadata.IsDisposable)
+            {
+                Unsafe.InitBlock(snapshot, 0, (uint)metadata.Size);
+                return snapshot;
+            }
             int compIdx = oldArch.GetComponentTypeIndex(metadata);
             var chunk = oldArch.ChunkListInternal[info.ChunkIndex];
             void* srcPtr = metadata.IsShared
                 ? (void*)chunk.GetSharedValuePointer(compIdx)
                 : (void*)(chunk.GetComponentArrayPointer(compIdx) + info.SlotInChunk * metadata.Size);
-            int alignment = Math.Max(IntPtr.Size, ManagedValueLayout.AlignmentOf(metadata.Type));
-            var snapshot = (byte*)NativeMemory.AlignedAlloc(
-                (nuint)ManagedValueLayout.Align(Math.Max(1, metadata.Size), alignment), (nuint)alignment);
             Unsafe.CopyBlock(snapshot, srcPtr, (uint)metadata.Size);
             return snapshot;
         }

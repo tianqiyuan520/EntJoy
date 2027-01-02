@@ -25,6 +25,9 @@ on:
         type: boolean
         default: false
   schedule:
+    # 周期性运行会执行整套 Release Gate（各作业短规模 bench@100000）+ extended-stress 压力作业；
+    # 百万边关系档默认不启用（relationship-extended 为 false）；基线已覆盖 bench@1000000，
+    # 需要时可手动 workflow_dispatch 勾选 relationship-extended。
     - cron: '17 18 * * 0'
 
 permissions:
@@ -76,11 +79,15 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '9.0.x'
+
+      - name: Record .NET SDK info
+        run: dotnet --info
 
       - name: Build solution
-        # EntJoySample 里有多个非注释 Main ⇒ 入口由 EntJoySample.csproj 的**缺省 StartupObject** 提供
-        # （需要别的入口时用 -p:ENTJOY_STARTUP=<全限定类型名> 覆盖）。
+        # EntJoySample 里有多个活动 Main ⇒ 入口由 EntJoySample.csproj 的缺省 StartupObject 提供
+        # （缺省为 26 号 MultiComponentBatchSample；需要别的入口时用
+        #  -p:EntJoySampleEntry=<全限定类型名> 覆盖）。
         run: dotnet build EntJoy.sln -c ${{ matrix.configuration }} -p:EnableNativeCompile=false
 
       - name: Jobs-only transpiler guard
@@ -88,6 +95,19 @@ jobs:
         # 断言与自证逻辑见 tests/JobsOnlyTranspilerCheck/check.ps1。
         shell: pwsh
         run: ./tests/JobsOnlyTranspilerCheck/check.ps1 -Configuration ${{ matrix.configuration }}
+
+      - name: Cross-assembly query surface check
+        # 验证 QuerySelection/ChunkEnumerable 由 EntJoy.ECS 提供，不在消费方程序集里重复生成。
+        shell: pwsh
+        run: ./tests/QueryCrossAssembly/check.ps1 -Configuration ${{ matrix.configuration }}
+
+      - name: Sample smoke (managed entries)
+        # 托管可运行入口：26（默认）、18、25。构建后实际运行并断言退出码与关键输出行，
+        # 避免样例源码被整体注释或入口选择失效时 CI 仍然全绿。
+        # Debug/Release 的 sln 构建都会编译样例；这里只在 Release 腿逐个切换入口运行以控制耗时。
+        if: matrix.configuration == 'Release'
+        shell: pwsh
+        run: ./samples/EntJoySample/check-sample.ps1 -Configuration ${{ matrix.configuration }}
 
       - name: Build ECS tests
         run: dotnet build tests/EntJoy.ECS.Tests/EntJoy.ECS.Tests.csproj -c ${{ matrix.configuration }}
@@ -129,12 +149,18 @@ jobs:
           cmake --build tools/NativeDllCore/build-ci --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item tools/NativeDllCore/build-ci/Release/NativeDll.dll tests/EntJoy.ECS.Tests/bin/${{ matrix.configuration }}/net8.0/ -Force
+          # 分配器路由 fixture：AllocatorRoutingTests 在 native 腿要求 ENTJOY_ALLOCATOR_FIXTURE。
+          cmake -S tests/NativeDll.Tests/AllocatorFixture -B tools/NativeDllCore/build-allocator-ci -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build tools/NativeDllCore/build-allocator-ci --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run ECS tests (Native backend, assist off/on)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           ENTJOY_TEST_BACKEND: native
+          ENTJOY_ALLOCATOR_FIXTURE: ${{ github.workspace }}\tools\NativeDllCore\build-allocator-ci\Release\AllocatorFixture.dll
         run: |
           foreach ($assist in 0, 1) {
             $env:ENTJOY_TEST_MAIN_ASSIST = "$assist"
@@ -166,7 +192,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '9.0.x'
       - name: Build relationship validation
         run: dotnet build tools/RelationshipValidation/RelationshipValidation.csproj -c Release
       - name: Stage NativeDll for relationship validation
@@ -224,7 +250,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '9.0.x'
 
       - name: Build ABI fixture stubs
         run: |
@@ -237,6 +263,11 @@ jobs:
           cmake -S tools/NativeDllCore -B tools/NativeDllCore/build -A x64
           cmake --build tools/NativeDllCore/build --config Release
         shell: bash
+
+      - name: JobConfigPrecedence contract
+        # 配置优先级契约：JobConfig 预设 / NativeSettings 覆盖 / 默认档忽略进程环境变量。
+        shell: pwsh
+        run: ./tests/JobConfigPrecedence/check.ps1 -Configuration Release
 
       - name: Build C# JobSystem regressions
         run: |
@@ -376,7 +407,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '9.0.x'
 
       - name: Install ISPC
         shell: pwsh
@@ -391,6 +422,18 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force ci-reports | Out-Null
           dotnet build tools/NativeTranspilerFixture/NativeTranspilerFixture.csproj -c ${{ matrix.configuration }} -p:FixtureIspc=true 2>&1 | Tee-Object ci-reports/build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Hot-reload native module unload probe
+        shell: pwsh
+        run: |
+          $fixtureDir = (Resolve-Path "./tools/NativeTranspilerFixture/bin/${{ matrix.configuration }}/net8.0").Path
+          dotnet build tests/HotReload.Tests/HotReload.Tests.csproj -c ${{ matrix.configuration }} --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testDir = (Resolve-Path "./tests/HotReload.Tests/bin/${{ matrix.configuration }}/net8.0").Path
+          Copy-Item (Join-Path $fixtureDir "NativeDll.dll") $testDir -Force
+          $env:ENTJOY_HOTRELOAD_FIXTURE_DIR = $fixtureDir
+          dotnet test tests/HotReload.Tests/HotReload.Tests.csproj -c ${{ matrix.configuration }} --no-build --nologo --filter "FullyQualifiedName~HotReloadUnloadTests"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generated semantics across worker and assist configurations
@@ -465,6 +508,11 @@ jobs:
         shell: pwsh
         run: ./tools/NativeTranspilerFixture/negative-check.ps1 -Configuration ${{ matrix.configuration }}
 
+      - name: AutoSIMD coverage baseline
+        if: matrix.configuration == 'Release'
+        shell: pwsh
+        run: pwsh -NoProfile -File ./tools/NativeTranspilerFixture/simd-ir-stats.ps1 -Configuration Release -CheckBaseline
+
       - name: Save generator execution reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -485,6 +533,73 @@ jobs:
             tools/NativeTranspilerFixture/NativeTranspiler_Generated/CMakeLists.txt
           retention-days: 14
 
+  godot-sample:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Build NativeDll for Godot sample
+        shell: pwsh
+        run: |
+          cmake -S tools/NativeDllCore -B tools/NativeDllCore/build-godot-ci -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build tools/NativeDllCore/build-godot-ci --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force samples/Godot/bin | Out-Null
+          Copy-Item tools/NativeDllCore/build-godot-ci/Release/NativeDll.dll samples/Godot/bin/ -Force
+
+      - name: Build Godot sample (C# + generated native)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ci-reports | Out-Null
+          dotnet build samples/Godot/Godot.csproj -c Debug --nologo 2>&1 | Tee-Object -FilePath ci-reports/build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download Godot 4.4.1 .NET
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'godot-4.4.1-mono.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'godot-4.4.1-mono'
+          curl.exe -fsSL 'https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_mono_win64.zip' -o $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          $godot = Get-ChildItem -LiteralPath $dir -Recurse -Filter 'Godot_v4.4.1-stable_mono_win64_console.exe' | Select-Object -First 1
+          if ($null -eq $godot) { throw 'Godot console executable was not found in the release archive.' }
+          "GODOT_EXE=$($godot.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Godot import and headless smoke
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ci-reports | Out-Null
+          & $env:GODOT_EXE --headless --editor --path samples/Godot --quit 2>&1 | Tee-Object -FilePath ci-reports/godot-import.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:GODOT_EXE --headless --path samples/Godot --quit-after 10 2>&1 | Tee-Object -FilePath ci-reports/godot-smoke.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Godot 4.4.1 can log this internal headless EditorSettings probe as ERROR before exiting 0.
+          $errors = Select-String -Path ci-reports/godot-import.log,ci-reports/godot-smoke.log -Pattern 'ERROR:' -SimpleMatch |
+            Where-Object { $_.Line -notmatch 'Condition "!EditorSettings::get_singleton\(\) \|\| !EditorSettings::get_singleton\(\)->has_setting\(p_setting\)"' }
+          if ($errors) {
+            throw 'Godot reported an error during import or headless smoke.'
+          }
+
+      - name: Save Godot sample reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-sample-${{ github.run_attempt }}
+          path: ci-reports/
+          retention-days: 14
+
   # NuGet 包消费回归：pack 四个包 → 从本地 feed 还原 → 两个 PackageReference-only 消费者构建并运行。
   #   tests/NuGetConsumer     ：ECS 侧（托管 ECS + 原生 JobSystem + 转译的 IJobParallelFor/IJobChunk/IJobEntity）
   #   tests/NuGetJobsConsumer ：Jobs-only 侧（只装 EntJoy.Jobs，无 EntJoy.ECS，四种数组 job 形态转译为 native）
@@ -498,7 +613,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '9.0.x'
 
       - name: Stage native artifacts, pack, and run NuGet consumers
         shell: pwsh
@@ -518,7 +633,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '9.0.x'
       - uses: actions/download-artifact@v4
         with:
           name: entjoy-nuget-consumer-packages
@@ -613,6 +728,64 @@ jobs:
             build-tsan/Testing/
           retention-days: 14
 
+  linux-generated-sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Ensure clang
+        run: |
+          if command -v clang++ >/dev/null 2>&1; then
+            clang++ --version | head -n1
+          else
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+
+      - name: Generate fixture native sources
+        run: >
+          dotnet build tools/NativeTranspilerFixture/NativeTranspilerFixture.csproj
+          -c Release
+          -p:EnableNativeCompile=false
+          -p:EntJoyNativeCodeGenDir=${{ github.workspace }}/tools/NativeTranspilerFixture/NativeTranspiler_Generated
+
+      - name: Configure generated ASAN+UBSAN
+        run: >
+          cmake -S tools/NativeTranspilerFixture/NativeTranspiler_Generated
+          -B build-generated-asan
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          -DISPC_EXECUTABLE=OFF
+
+      - name: Build generated kernels with ASAN+UBSAN
+        run: cmake --build build-generated-asan --target NativeTranspiled -j
+
+      - name: Run generated kernels with ASAN+UBSAN
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -euo pipefail
+          fixture_dir="$PWD/tools/NativeTranspilerFixture/bin/Release/net8.0"
+          ln -sf "$PWD/build-generated-asan/libNativeDll.so" "$fixture_dir/NativeDll.dll"
+          ln -sf "$PWD/build-generated-asan/libNativeTranspiled.so" "$fixture_dir/NativeTranspiled.dll"
+          export LD_LIBRARY_PATH="$PWD/build-generated-asan${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          asan_runtime="$(clang++ -print-file-name=libclang_rt.asan-x86_64.so)"
+          if [ ! -f "$asan_runtime" ]; then
+            echo "ASan runtime not found: $asan_runtime" >&2
+            exit 1
+          fi
+          export LD_PRELOAD="$asan_runtime"
+          cd "$fixture_dir"
+          dotnet ./NativeTranspilerFixture.dll autosimd-sanitizer
+
   # Core scheduler portability check on real weak-memory hardware.
   arm64-native:
     if: github.event.repository.private == false
@@ -662,7 +835,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '9.0.x'
       - name: Build stress executables and native runtime
         shell: bash
         run: |
@@ -671,8 +844,7 @@ jobs:
           cmake --build build-stress --config Release --parallel 4
           cmake -S tools/NativeDllCore -B build-core -A x64
           cmake --build build-core --config Release --parallel 4
-          dotnet build tools/JobSystemStressTest.CSharp -c Release
-          cp build-core/Release/NativeDll.dll tools/JobSystemStressTest.CSharp/bin/Release/net8.0/
+          dotnet build tools/JobSystemStressTest.CSharp -c Release -p:EntJoyNativeDllDir=build-core/Release
       - name: Run repeated native long stress
         shell: bash
         run: |
@@ -696,7 +868,7 @@ jobs:
 
   release-gate:
     if: always()
-    needs: [workflow-validation, framework-test, relationship-test, windows-test, linux-debug, math-gate, nuget-consumer-test, nuget-consumer-arm64, ispc-width-test, linux-sanitizers, native-transpiler-regression, arm64-native, extended-stress]
+    needs: [workflow-validation, framework-test, relationship-test, windows-test, linux-debug, math-gate, nuget-consumer-test, nuget-consumer-arm64, ispc-width-test, linux-sanitizers, linux-generated-sanitizers, native-transpiler-regression, arm64-native, extended-stress, godot-sample]
     runs-on: ubuntu-latest
     steps:
       - name: Summarize release checks

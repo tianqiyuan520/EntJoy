@@ -260,6 +260,13 @@ namespace EntJoy.ECS.Tests
             Assert.Equal(0, allocated);
         }
 
+        [Fact]
+        public void SnapshotStringTable_RejectsUnpairedUtf16Surrogate()
+        {
+            Assert.Throws<InvalidDataException>(() =>
+                StringTable.FromEntries(new[] { "ok", "\uD800" }));
+        }
+
         private static int CountTitle(World world, EntityQuery query, StringId target)
         {
             int count = 0;

@@ -32,6 +32,9 @@ namespace NativeTranspiler.Analyzer
 
             foreach (var p in method.Parameters)
             {
+                if (NativeTranspiler.IsEntJoyContainerNamed(p.Type, Config.UnsafeList))
+                    diagnostics.Add(Diagnostic.Create(UnsafeListNotSupportedError, p.Locations.FirstOrDefault(),
+                        method.Name, p.Name));
                 if (!IsUnmanagedType(p.Type))
                     diagnostics.Add(Diagnostic.Create(InvalidParameterTypeError, p.Locations.FirstOrDefault(), method.Name, p.Name, p.Type.ToDisplayString()));
                 if ((p.RefKind == RefKind.Ref || p.RefKind == RefKind.Out) && IsUnsupportedContainerRefAbi(p.Type))
@@ -62,6 +65,10 @@ namespace NativeTranspiler.Analyzer
                             break;
                         }
                         var localType = ResolveLocalType(semanticModel, localDecl);
+                        if (localType != null && NativeTranspiler.IsEntJoyContainerNamed(localType, Config.UnsafeList))
+                            foreach (var v in localDecl.Declaration.Variables)
+                                diagnostics.Add(Diagnostic.Create(UnsafeListNotSupportedError, v.GetLocation(),
+                                    method.Name, v.Identifier.Text));
                         if (localType != null && !IsUnmanagedType(localType))
                             foreach (var v in localDecl.Declaration.Variables)
                                 diagnostics.Add(Diagnostic.Create(InvalidLocalVariableTypeError, v.GetLocation(), method.Name, v.Identifier.Text, localType.ToDisplayString()));
@@ -86,6 +93,12 @@ namespace NativeTranspiler.Analyzer
                         }
                         if (symbolInfo.Symbol is IMethodSymbol calledMethod)
                         {
+                            if (NativeApiSurface.IsSendEvent(calledMethod))
+                            {
+                                diagnostics.Add(Diagnostic.Create(SendEventRequiresChunkJobError,
+                                    invocation.GetLocation(), method.Name));
+                                continue;
+                            }
                             if (NativeTranspiler.IsNativeHashMap(calledMethod.ContainingType))
                             {
                                 bool supported = calledMethod.Name == Config.ContainsKey

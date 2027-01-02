@@ -80,13 +80,31 @@ namespace EntJoy.ECS.SourceGenerator
 
             sb.AppendLine(bodyIndent + "public void ReadSnapshot(global::System.IO.BinaryReader reader)");
             sb.AppendLine(bodyIndent + "{");
-            sb.AppendLine(bodyIndent + "    this = default;");
+            sb.AppendLine(bodyIndent + $"    {fullName} __ej_restored = default;");
+            sb.AppendLine(bodyIndent + "    try");
+            sb.AppendLine(bodyIndent + "    {");
             foreach (LifecycleField field in fields)
             {
                 sb.AppendLine(field.Resource
-                    ? bodyIndent + $"    @{field.Name}.ReadSnapshot(reader);"
-                    : bodyIndent + $"    global::EntJoy.ECS.ComponentLifecycleSnapshot.Read(reader, ref @{field.Name});");
+                    ? bodyIndent + $"        __ej_restored.@{field.Name}.ReadSnapshot(reader);"
+                    : bodyIndent + $"        global::EntJoy.ECS.ComponentLifecycleSnapshot.Read(reader, ref __ej_restored.@{field.Name});");
             }
+            sb.AppendLine(bodyIndent + "    }");
+            sb.AppendLine(bodyIndent + "    catch");
+            sb.AppendLine(bodyIndent + "    {");
+            sb.AppendLine(bodyIndent + "        __ej_restored.Dispose();");
+            sb.AppendLine(bodyIndent + "        throw;");
+            sb.AppendLine(bodyIndent + "    }");
+            sb.AppendLine(bodyIndent + "    try");
+            sb.AppendLine(bodyIndent + "    {");
+            sb.AppendLine(bodyIndent + "        Dispose();");
+            sb.AppendLine(bodyIndent + "    }");
+            sb.AppendLine(bodyIndent + "    catch");
+            sb.AppendLine(bodyIndent + "    {");
+            sb.AppendLine(bodyIndent + "        __ej_restored.Dispose();");
+            sb.AppendLine(bodyIndent + "        throw;");
+            sb.AppendLine(bodyIndent + "    }");
+            sb.AppendLine(bodyIndent + "    this = __ej_restored;");
             sb.AppendLine(bodyIndent + "}");
             sb.AppendLine(indent + "}");
             if (ns.Length != 0) sb.AppendLine("}");

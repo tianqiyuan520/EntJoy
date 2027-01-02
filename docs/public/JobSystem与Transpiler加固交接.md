@@ -5,23 +5,27 @@
 每次改动后必须四项全绿，缺一项都不算验证过：
 
 ```powershell
-dotnet test tests\NativeTranspiler.Tests\NativeTranspiler.Tests.csproj   # 448
-dotnet test tests\EntJoy.ECS.Tests\EntJoy.ECS.Tests.csproj               # 675
+dotnet test tests\NativeTranspiler.Tests\NativeTranspiler.Tests.csproj   # 首轮全量 847（修复前基线）；最终树全量 860/860
+dotnet test tests\EntJoy.ECS.Tests\EntJoy.ECS.Tests.csproj               # ECS Debug 全量 1111（managed / native 各一遍）
+dotnet test tests\HotReload.Tests\HotReload.Tests.csproj                 # 热重载契约
+pwsh tests\QueryCrossAssembly\check.ps1 -Configuration Release           # 跨程序集查询面
+pwsh samples\EntJoySample\check-sample.ps1 -Configuration Release        # 样例冒烟：26/18/25
 dotnet build samples\EntJoySample\EntJoySample.csproj --no-incremental   # 0 错误
-# 原生套件：cmake -S tests\NativeDll.Tests -B <tmp> && cmake --build <tmp> --config Release，16 个 exe 退出码全 0
+# 原生套件：cmake -S tests\NativeDll.Tests -B <tmp> && cmake --build <tmp> --config Release，Windows 18 个 exe 退出码全 0（Linux 16 个）
+# 配置优先级契约：先构建 NativeDll，再运行 tests\JobConfigPrecedence\check.ps1
 ```
+
+验证口径（2026-12-31）：ECS Debug 全量 **1111/1111**（managed `verify-ecs-managed-6.log` 21:04、native `verify-ecs-native-2.log` 21:05，早于 21:26 之后的 Collections/AutoSIMD 改动）；ECS Release 全量 **1109/1109**（`verify-ecs-release-managed.log`/`verify-ecs-release-native.log`，20:27 较早快照，最终树未重跑）。最终树重跑的是定向：Collections **18/18**（`verify-collections-targeted-2.log`，22:04；`targeted-1.log` 的 `PersistentAllocator_ConcurrentFree_RespectsMaxPerClass` 失败已由 CA-8 原子槽位修复，见 `artifacts/fix-20261231/collections.md`）、AutoSIMD Debug 全量 **860/860**（`verify-nt-full-5.log`，含 `AutoSimdAuditFixTests` 等）。NativeTranspiler 全量 **847/847**（`verify-nt-3.log`/`verify-nt-release.log`）与 Release fixture `PASS`（`verify-fixture-1.log`，20:20）均为首轮/修复前基线，最终树未重跑；样例冒烟输出见 `verify-sample-smoke.log`（20:21）。
 
 样例基线（本机 8 物理核 / 4 worker）：GridSearch `BuildCore-Cold` ≈ 0.46–0.66 ms，
 查询结果固定为 `74945 21160 15114 75587 37949 80702 88467 19643 11454 87386`。
 结果变了就是错的，先查生成物再查调度器。
 
-`EntJoy.sln` 里的 `NativeDll.vcxproj` 只作导航、不参与生成配置（无 `Build.0` 映射）：
-`dotnet build EntJoy.sln` 在没有 C++ 工具链的机器上会因 `Microsoft.Cpp.Default.props` 缺失而失败。
-原生库用 cmake 构建（见上面的原生套件命令），或在该工程上单独生成。
+`EntJoy.sln` 只聚合 C# 库、`EntJoySample` 与 `HotReload.Tests`，不包含原生工程；`src/NativeDll/NativeDll.vcxproj` 是遗留的 VS 工程文件，已不在任何解决方案中，不参与构建。
+原生库用 CMake 构建（`tools/NativeDllCore` 或上面的原生套件命令）；`samples/Godot` 使用自己的 `samples/Godot/Godot.sln`，构建它需要还原 `Godot.NET.Sdk`，与框架核心构建相互独立。`samples/Godot` 不在根 `EntJoy.sln` 中，由 `godot-sample` CI 作业构建，并在 Godot 4.4.1 .NET 下执行 headless 导入与冒烟。
 
 构建与测试不要并发：`NativeDll.dll` 正在被重写时测试会退到托管调度器，产生假失败。
-装载器已按此加固：候选路径缺失时重扫（3 次退避）、初始化前补一次装载、文件在却装不上时显式抛错；
-只有本机确实没有原生库才回退托管。回退不再是静默路径。
+装载器当前行为（`NativeJobCore.Loader` / `NativeJobCore.Reload`）：`FindNativeDll` 按 `BaseDirectory` → 入口程序集目录 → 自身程序集目录查找 `NativeDll.dll`（Windows 还会看 `runtimes/win-<arch>/native/`），取第一个存在的候选并单次 `NativeLibrary.Load`；没有多候选哈希等价校验，也没有 3 次退避重试。程序集 `ModuleInitializer` 与调度器初始化各尝试一次（`TryReloadNative`）。装载失败或 `JobSystem_GetAbiVersion` 不匹配（没有放行开关）只向 stderr 打印一行，随后：`JobScheduler.Initialize` 走 `AllowFallback` 回退托管并打印 `[EntJoy][WARN]`；`NativeJobScheduler.Initialize` 默认 `RequireNativeIfPresent`，文件存在却装载/初始化失败时抛 `InvalidOperationException`（文件不存在才回退）。测试中 `ENTJOY_TEST_BACKEND=native` 会断言实际后端，不允许静默降级。
 
 性能读数与配置见 `Performance-Baseline-20261130.md`：11 个任务框架横向、EntJoy 对 Arch（10 万 / 100 万）、
 GridSearch 分阶段、EcsComparison 各模式、Unity BatchMode 对照，以及完整战场的百万单位分工段。
@@ -50,6 +54,15 @@ GridSearch 分阶段、EcsComparison 各模式、Unity BatchMode 对照，以及
 | IJobEntity 位推进前移 | `IJobEntitySourceGenerator` | 早退改写的 `continue` 不会跳过清位（否则死循环） |
 | EJ2022 / EJ2023 / EJ2024 | ECS 源生成器 | 写 `in` 参数、泛型 job、lambda 参数与 `Execute` 参数同名都在编译期报错 |
 | ISPC 语义对齐 | `IspcStatementTranslator*` | `int.MinValue` 带括号、`Math.Round`→`rint`（银行家舍入）、非有限常量走 `NAN/INFINITY` |
+| 槽锁内解析并取引用 | `ResolveHandleAndAcquire` / `BindHandleSlot` | `Resolve → Acquire` 窗口有引用保护；槽字段清零移入临界区，避免锁外竞争 |
+| 关停清扫保留竞态句柄 | `NativeHandleStorage.ReleaseAll` + `PreserveOnShutdown` | 准入关闭与 `Create/Duplicate/Combine` 串行；竞态返回给调用方的句柄不被关停清扫吞掉，`Duplicate/Combine` 不再因 `_accepting=false` 抛错 |
+| 长批 barrier 由非执行线程消费 | `ConsumeLongBatchBarriers` | worker/执行中线程不等待 barrier，避免内嵌调度阻塞；barrier 由引用保活延后到安全点释放 |
+| 槽耗尽先失败再发布 | `BindHandleSlot` / `CreateState` | 句柄槽分配失败不产生已发布的空句柄；TLS 槽随线程退出归还 |
+| 分配器回调对齐与所有权 | `PersistentAllocCallback(size, alignment, outOwnerToken)` / `PersistentFreeCallback(ptr, ownerToken)`（ABI 7） | `UnsafeList` 按 `alignof(T)` 申请、保存并回传 owner token；对齐不满足 fail-fast，token 不匹配不释放当前拥有者 |
+| 原生组合句柄异常收集 | `JobSystem_CollectDependencyHandles` + `CollectCombinedFailures` | 公开 `NativeJobHandle(raw)` 包装的原生组合句柄 `Complete` 会重抛子作业异常（旧 DLL 缺导出时回退旧行为） |
+| 热重载导出生命周期 | `TryGetNativeExportPtr` / `ReleaseNativeTranspiled` | 探测导出不钉住旧模块；成功换入后旧模块始终释放；`GetNativeExportPtr` 裸指针不跨重载有效 |
+| 批部分拒绝回收 | `BatchScope.Submit` | 原生部分拒绝时等待已受理项、回收未受理 context 并抛错，不把默认句柄当成功 |
+| 成员诊断补充 | NT050 / NT051 / EJ2026 | `SendEvent` 仅 `IJobChunk`（所有非 `IJobChunk` job：`IJob`/`IJobFor`/`IJobParallelFor`/`IJobParallelForBatch`/`IJobEntity` 与静态方法报 NT050）；`UnsafeList` 不进原生 job；托管列表关系不能作为 `IJobEntity.Execute` 参数 |
 
 ## 小尺寸字节搬运的定长分支
 
@@ -95,7 +108,7 @@ src/NativeDll/
 每个 job 的成员集中成一块：入口指针槽位 → `[DllImport]` 原生入口声明 → `public static JobHandle Schedule_<Job>(...)`；
 调度体直接写在公开方法里，不再有只做转发的 `ScheduleNative_*`（生成物 731 → 677 行）。`NativeExports` 的成员按 job 归拢：入口槽位、`[DllImport]` 声明与 `Schedule_*` 相邻。
 入口指针经 `__NativeExportSlot` 按代次缓存；解析失败由 `NativeJobCore.GetNativeExportPtr` 显式抛错
-（名字不存在由 `GetExport` 抛，返回空指针另行抛），不静默返回 0。
+（名字不存在由 `GetExport` 抛，返回空指针另行抛），不静默返回 0。`GetNativeExportPtr` 返回的裸指针只在当前模块代次内有效：不跨 `ReloadNativeLibrary`/换入缓存，跨作用域使用经 `EnterNativeExports`/`NativeExportSlot.GetScoped`；仅探测存在性用无副作用的 `TryGetNativeExportPtr`。成功换入后旧 `NativeTranspiled` 模块始终释放。
 
 不按 job 嵌静态类：外部 166 处引用（含各测试/样例仓库里的 `BINDINGS.g.cs`）都指向 `NativeExports.Schedule_*`，
 嵌套必须保留顶层转发方法，会把刚删掉的薄包装按 job 再加回来。

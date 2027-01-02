@@ -52,7 +52,7 @@ namespace NativeTranspiler.Analyzer
             var generator = new SimdControlFlowGenerator(semanticModel, jobStruct, variables, analyzer,
                 indexParamName: indexParamName, simdIndexVar: lanes,
                 simdMathPrecision: numeric.SimdMathPrecision, batchOffsetVar: offset, batchLoopVar: offset,
-                useNativeArrayViews: true);
+                useNativeArrayViews: true, rejectUnsupportedCalls: true);
             var vectorBody = generator.Generate(methodSyntax.Body);
             if (string.IsNullOrWhiteSpace(vectorBody))
             { rejectionReason = "control-flow lowering produced no vector body"; return false; }
@@ -75,12 +75,15 @@ namespace NativeTranspiler.Analyzer
             AppendAt(sb, 1, "}");
             AppendAt(sb, 1, $"for (int {indexParamName} = {simdEnd}; {indexParamName} < __startIndex + __count; ++{indexParamName})");
             AppendAt(sb, 1, "{");
+            bool hasReturn = methodSyntax.Body.DescendantNodes().OfType<ReturnStatementSyntax>()
+                .Any(statement => statement.Expression == null);
+            if (hasReturn) AppendAt(sb, 2, "[&]() {");
 foreach (var line in scalarBody.Split('\n'))
 {
 if (string.IsNullOrWhiteSpace(line)) continue;
-AppendAt(sb, 2, line.TrimEnd());
+AppendAt(sb, hasReturn ? 3 : 2, line.TrimEnd());
 }
-AppendAt(sb, 2, "__autosimd_scalar_returned_index: ;");
+            if (hasReturn) AppendAt(sb, 2, "}();");
 AppendAt(sb, 1, "}");
             return true;
         }

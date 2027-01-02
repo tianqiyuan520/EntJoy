@@ -192,6 +192,7 @@ namespace EntJoy.ECS
                         if (column.UsesHook)
                         {
                             if (sharedScratch.Length < column.Type.Size) Array.Resize(ref sharedScratch, column.Type.Size);
+                            Array.Clear(sharedScratch, 0, column.Type.Size);
                             fixed (byte* bytes = sharedScratch)
                             {
                                 ReadSnapshotValue(column, data, offset, length, bytes);

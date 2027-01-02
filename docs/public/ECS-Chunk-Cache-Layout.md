@@ -59,6 +59,6 @@ slab 起点按 64 KiB 对齐。Chunk stride 覆盖 `ChunkMetadata.TotalSize` 并
 
 ## 适用边界
 
-普通 `IJobChunk` 通过 `ArchetypeChunk.GetComponentDataNativeArray<T>()` 访问当前块组件列。按 Entity 随机访问使用组件 Lookup；固定槽位跨块访问由应用持有自己的非拥有视图，并通过同程序集静态寻址函数用于 C++ 原生 Job。此类视图要求固定块容量及稳定地址、块顺序和槽位编号，结构变化后由应用重建，不代表一般 ECS 查询的全局实体数组。
+普通 `IJobChunk` 通过 `ArchetypeChunk.GetComponentDataNativeArray<T>()` 访问当前块组件列。`ArchetypeChunk` 的组件 Span、指针与实体 Span 入口在返回前校验 Chunk 视图租约、查询借用与 Archetype 可读状态；Chunk 被释放、压缩或 Archetype 销毁后，保留的视图访问抛 `ObjectDisposedException`（默认/未初始化抛 `InvalidOperationException`）。按 Entity 随机访问使用组件 Lookup；固定槽位跨块访问由应用持有自己的非拥有视图，并通过同程序集静态寻址函数用于 C++ 原生 Job。此类视图要求固定块容量及稳定地址、块顺序和槽位编号，结构变化后由应用重建，不代表一般 ECS 查询的全局实体数组。
 
 规则只分散相邻非空列的起点。非相邻列、不同组件大小造成的后续访问，以及其他活跃数据仍可能争用缓存组。物理地址参与索引且检测周期超出页内偏移范围时，虚拟地址取余也无法精确推断实际缓存组。实际收益取决于访问顺序、活跃缓存行数量、预取、替换策略与 CPU 索引方式。64/4096 是信息不足时的默认策略；硬件参数驱动的布局仍需要在目标负载上验证收益。

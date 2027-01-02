@@ -55,11 +55,11 @@ namespace NativeTranspiler.Analyzer
 
             if (isNativeArray)
             {
-                string fieldName = SimpleMemberName(memberAccess.Expression);
+                string? fieldName = NativeArrayStorageName(memberAccess.Expression);
 
                 if (memberName == "Length")
                 {
-                    if (fieldName != null && IsNativeArrayMember(memberAccess.Expression))
+                    if (fieldName != null)
                         _builder.Append(NativeArrayLength(fieldName));
                     else
                     {
@@ -72,7 +72,7 @@ namespace NativeTranspiler.Analyzer
                 if (memberName == Config.GetUnsafePtr)
                 {
                     // 不会进入这里，因为调用是 InvocationExpression，但以防万一
-                    if (fieldName != null && IsNativeArrayMember(memberAccess.Expression))
+                    if (fieldName != null)
                         _builder.Append(NativeArrayData(fieldName));
                     else
                     {
@@ -107,9 +107,9 @@ namespace NativeTranspiler.Analyzer
             var exprType = _semanticModel.GetTypeInfo(elementAccess.Expression).Type;
             if (exprType != null && NativeTranspiler.IsEntJoyContainerNamed(exprType, Config.NativeArray))
             {
-                string fieldName = SimpleMemberName(elementAccess.Expression);
+                string? fieldName = NativeArrayStorageName(elementAccess.Expression);
 
-                if (fieldName != null && IsNativeArrayMember(elementAccess.Expression))
+                if (fieldName != null)
                     _builder.Append(NativeArrayData(fieldName));
                 else
                     TranslateExpression(elementAccess.Expression);
@@ -142,8 +142,8 @@ namespace NativeTranspiler.Analyzer
                     {
                         // 获取调用目标，例如 Counts.GetUnsafePtr() 中的 Counts（也支持 this.Counts）
                         var targetExpr = (invocation.Expression as MemberAccessExpressionSyntax)?.Expression;
-                        string targetField = SimpleMemberName(targetExpr);
-                        if (targetField != null && IsNativeArrayMember(targetExpr))
+                        string? targetField = NativeArrayStorageName(targetExpr);
+                        if (targetField != null)
                         {
                             _builder.Append(NativeArrayData(targetField));
                         }
@@ -231,8 +231,7 @@ namespace NativeTranspiler.Analyzer
                 || _semanticModel.GetSymbolInfo(invocation).Symbol is not IMethodSymbol method
                 || method.Name != Config.GetUnsafePtr
                 || !NativeTranspiler.IsEntJoyContainerNamed(method.ContainingType, Config.NativeArray)
-                || SimpleMemberName(memberAccess.Expression) is not string name
-                || !IsNativeArrayMember(memberAccess.Expression)
+                || NativeArrayStorageName(memberAccess.Expression) is not string name
                 || method.ContainingType is not INamedTypeSymbol arrayType
                 || arrayType.TypeArguments.Length != 1
                 || !SymbolEqualityComparer.Default.Equals(arrayType.TypeArguments[0], elementType))
@@ -242,9 +241,7 @@ namespace NativeTranspiler.Analyzer
         }
 
         private bool IsNativeArrayMember(ExpressionSyntax? expression)
-            => expression != null
-                && SymbolHelper.GetBoundSymbol(_semanticModel, expression) is { } symbol
-                && _nativeArrayListSymbols.Contains(symbol);
+            => NativeArrayStorageName(expression) != null;
 
         private void TranslateNativeListMethodCall(IMethodSymbol method, InvocationExpressionSyntax invocation)
         {
@@ -324,14 +321,55 @@ namespace NativeTranspiler.Analyzer
         protected override void TranslateBinaryExpression(BinaryExpressionSyntax binary)
         {
             string op = binary.OperatorToken.Text;
-            if ((op is "+" or "-" or "*")
-                && GetExpressionSpecialType(binary) == SpecialType.System_Int64
-                && GetExpressionSpecialType(binary.Left) != SpecialType.System_Int64
-                && GetExpressionSpecialType(binary.Right) != SpecialType.System_Int64)
+            if (op == ">>>")
             {
-                _builder.Append("(long long)(");
+                _builder.Append("EntJoy::Mathematics::unsignedRightShift(");
                 TranslateExpression(binary.Left);
-                _builder.Append(") ").Append(op).Append(" (long long)(");
+                _builder.Append(", ");
+                TranslateExpression(binary.Right);
+                _builder.Append(')');
+                return;
+            }
+            SpecialType resultType = GetExpressionSpecialType(binary);
+            if (op == "%" && resultType is (SpecialType.System_Single or SpecialType.System_Double))
+            {
+                string cast = resultType == SpecialType.System_Single ? "float" : "double";
+                _builder.Append("std::fmod(static_cast<").Append(cast).Append(">(");
+                TranslateExpression(binary.Left);
+                _builder.Append("), static_cast<").Append(cast).Append(">(");
+                TranslateExpression(binary.Right);
+                _builder.Append("))");
+                return;
+            }
+            if (op is "==" or "!=" or "<" or ">" or "<=" or ">=")
+            {
+                var leftType = SymbolHelper.GetBoundType(_semanticModel, binary.Left)?.SpecialType;
+                var rightType = SymbolHelper.GetBoundType(_semanticModel, binary.Right)?.SpecialType;
+                bool leftUnsigned = leftType == SpecialType.System_UInt32;
+                bool rightUnsigned = rightType == SpecialType.System_UInt32;
+                bool leftSigned = leftType is SpecialType.System_Int32 or SpecialType.System_Int16 or SpecialType.System_SByte;
+                bool rightSigned = rightType is SpecialType.System_Int32 or SpecialType.System_Int16 or SpecialType.System_SByte;
+                if ((leftUnsigned && rightSigned) || (rightUnsigned && leftSigned))
+                {
+                    _builder.Append("((long long)");
+                    if (leftUnsigned) _builder.Append("(unsigned int)");
+                    TranslateExpression(binary.Left);
+                    _builder.Append(") ").Append(op).Append(" ((long long)");
+                    if (rightUnsigned) _builder.Append("(unsigned int)");
+                    TranslateExpression(binary.Right);
+                    _builder.Append(')');
+                    return;
+                }
+            }
+            if ((op is "+" or "-" or "*" or "/" or "%" or "&" or "|" or "^")
+                && resultType is (SpecialType.System_Int64 or SpecialType.System_UInt64)
+                && GetExpressionSpecialType(binary.Left) is not (SpecialType.System_Int64 or SpecialType.System_UInt64)
+                && GetExpressionSpecialType(binary.Right) is not (SpecialType.System_Int64 or SpecialType.System_UInt64))
+            {
+                string cast = resultType == SpecialType.System_UInt64 ? "unsigned long long" : "long long";
+                _builder.Append("(").Append(cast).Append(")(");
+                TranslateExpression(binary.Left);
+                _builder.Append(") ").Append(op).Append(" (").Append(cast).Append(")(");
                 TranslateExpression(binary.Right);
                 _builder.Append(')');
                 return;

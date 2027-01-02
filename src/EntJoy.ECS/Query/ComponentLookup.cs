@@ -73,6 +73,8 @@ namespace EntJoy.ECS
             get
             {
                 ComponentTypeManager.CheckWritableAccess<T>();
+                if (_em == null) throw new InvalidOperationException("Component lookup is not initialized.");
+                _em.PrepareComponentLookupWrite(entity);
                 return ref Resolve(entity, validate: true);
             }
         }
@@ -82,6 +84,8 @@ namespace EntJoy.ECS
         public ref T UnsafeRef(Entity entity)
         {
             ComponentTypeManager.CheckWritableAccess<T>();
+            if (_em == null) throw new InvalidOperationException("Component lookup is not initialized.");
+            _em.PrepareComponentLookupWrite(entity);
             return ref Resolve(entity, validate: false);
         }
 
@@ -99,10 +103,8 @@ namespace EntJoy.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SetEnabled(Entity entity, bool enabled)
         {
-            _em.ValidateEntity(entity);
-            ref var info = ref _em.GetEntityInfoRef(entity.Id);
-            EnsureResolved(info.Archetype, info.ChunkIndex);
-            _chunk.SetComponentEnabled(_componentIndex, info.SlotInChunk, enabled);
+            if (_em == null) throw new InvalidOperationException("Component lookup is not initialized.");
+            _em.SetComponentEnabledForLookup(entity, ComponentTypeManager.GetComponentType(typeof(T)), enabled);
         }
     }
 }

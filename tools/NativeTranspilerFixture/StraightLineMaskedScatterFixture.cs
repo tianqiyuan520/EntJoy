@@ -17,10 +17,11 @@ public struct SimdStraightLineMaskedScatterJob : IJobParallelFor
     {
         int start = Starts[index];
         int end = Ends[index];
-        for (int i = start; i < end; i++)
+        for (int i = 0; i < 8; i++)
         {
+            if (i < start || i >= end) continue;
             int value = Values[i];
-            if (value > 0) Output[index * Limit + i] = value * 2;
+            if (value > 0) Output[index * 8 + i] = value * 2;
         }
     }
 }
@@ -28,7 +29,7 @@ public struct SimdStraightLineMaskedScatterJob : IJobParallelFor
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineGuardedScatterJob : IJobParallelFor
 {
-    public NativeArray<int> Starts, Ends, Values, Output;
+    public NativeArray<int> Starts, Ends, Values, Output, Final;
     public int Limit;
 
     public void Execute(int index)
@@ -36,25 +37,26 @@ public struct SimdStraightLineGuardedScatterJob : IJobParallelFor
         int start = Starts[index];
         int end = Ends[index];
         int found = 0;
-        int baseIndex = index * Limit;
-        for (int i = start; i < end; i++)
+        int baseIndex = index * 4;
+        for (int i = 0; i < 8; i++)
         {
+            if (i < start || i >= end) continue;
             int value = Values[i];
             if (value > 0)
             {
                 Output[baseIndex + found] = value;
                 found++;
-                if (found == Limit) return;
+                if (found == 4) return;
             }
         }
-        Output[baseIndex + Limit - 1] = -777;
+        Final[index] = -777;
     }
 }
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineReturnFlowJob : IJobParallelFor
 {
-    public NativeArray<int> Starts, Ends, Values, Output;
+    public NativeArray<int> Starts, Ends, Values, Output, Final;
     public int Limit;
 
     public void Execute(int index)
@@ -62,7 +64,7 @@ public struct SimdStraightLineReturnFlowJob : IJobParallelFor
         int start = Starts[index];
         int end = Ends[index];
         int found = 0;
-        int baseIndex = index * Limit;
+        int baseIndex = index * 4;
         for (int i = start; i < end; i++)
         {
             int value = Values[i];
@@ -70,7 +72,7 @@ public struct SimdStraightLineReturnFlowJob : IJobParallelFor
             {
                 if (value == k + 2) return;
             }
-            for (int k = 0; k < Limit; k++)
+            for (int k = 0; k < 4; k++)
             {
                 if (value == k - 5)
                 {
@@ -81,19 +83,19 @@ public struct SimdStraightLineReturnFlowJob : IJobParallelFor
             if (value > 0)
             {
                 found++;
-                if (found == Limit)
-                {
-                    Output[baseIndex + found - 1] = value;
-                    return;
-                }
-                Output[baseIndex + found - 1] = value * 2;
+                int payload = found == 4 ? value : value * 2;
+                if (found == 1) Output[baseIndex] = payload;
+                else if (found == 2) Output[baseIndex + 1] = payload;
+                else if (found == 3) Output[baseIndex + 2] = payload;
+                else Output[baseIndex + 3] = payload;
+                if (found == 4) return;
             }
             else if (value < -3)
             {
                 return;
             }
         }
-        Output[baseIndex + Limit - 1] = -777;
+        Final[index] = -777;
     }
 }
 
@@ -121,15 +123,14 @@ public struct SimdStraightLineUniformBranchReturnJob : IJobParallelFor
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineNestedMaskedReturnJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Counts, Output;
-    public int Stride;
+    public NativeArray<int> Limits, Counts, Output, Final;
 
     public void Execute(int index)
     {
         int limit = Limits[index];
         int count = Counts[index];
         int total = 0;
-        int baseIndex = index * Stride;
+        int baseIndex = index * 16;
         for (int i = 0; i < limit; i++)
         {
             for (int k = 0; k < count; k++)
@@ -139,7 +140,7 @@ public struct SimdStraightLineNestedMaskedReturnJob : IJobParallelFor
                 if (total == 5) return;
             }
         }
-        Output[baseIndex + Stride - 1] = -777;
+        Final[index] = -777;
     }
 }
 
@@ -153,10 +154,12 @@ public struct SimdStraightLineGenericLoopControlJob : IJobParallelFor
         int limit = Limits[index];
         int sum = 0;
         int baseIndex = index * 8;
-        for (int i = 0; i < limit; i++)
+        for (int i = 0; i < 8; i++)
         {
+            if (i >= limit) break;
+            int slot = i;
             sum += i;
-            Output[baseIndex + i] = sum;
+            Output[baseIndex + slot] = sum;
             if ((i & 1) == 0)
             {
                 if (sum > 6)
@@ -176,54 +179,59 @@ public struct SimdStraightLineGenericLoopControlJob : IJobParallelFor
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineReadBeforePromotionJob : IJobParallelFor
 {
-    public NativeArray<int> Starts, Output;
+    public NativeArray<int> Starts, Output, Final;
 
     public void Execute(int index)
     {
         int sum = 0;
         int limit = Starts[index];
+        int total = 0;
         int baseIndex = index * 6;
-        for (int i = 0; i < limit; i++)
+        for (int i = 0; i < 6; i++)
         {
-            Output[baseIndex + i] = sum;
+            if (i >= limit) break;
+            Output[baseIndex + total] = sum;
+            total++;
             sum += i;
         }
-        Output[baseIndex + 5] = sum;
+        Final[index] = sum;
     }
 }
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineGeneralFallbackReturnJob : IJobParallelFor
 {
-    public NativeArray<int> Starts, Output;
+    public NativeArray<int> Starts, Output, Final;
 
     public void Execute(int index)
     {
         int sum = 0;
         int limit = Starts[index];
+        int total = 0;
         int baseIndex = index * 6;
-        for (int i = 0; i < limit; i++)
+        for (int i = 0; i < 6; i++)
         {
-            Output[baseIndex + i] = sum;
+            if (i >= limit) break;
+            Output[baseIndex + total] = sum;
+            total++;
             sum += i;
             if (sum > 4) return;
         }
-        Output[baseIndex + 5] = -777;
+        Final[index] = -777;
     }
 }
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineGeneralNestedReturnJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Counts, Output;
-    public int Stride;
+    public NativeArray<int> Limits, Counts, Output, Final;
 
     public void Execute(int index)
     {
         int limit = Limits[index];
         int count = Counts[index];
         int total = 0;
-        int baseIndex = index * Stride;
+        int baseIndex = index * 16;
         for (int i = 0; i < limit; i++)
         {
             for (int k = 0; k < count; k++)
@@ -233,21 +241,20 @@ public struct SimdStraightLineGeneralNestedReturnJob : IJobParallelFor
                 if (total == 5) return;
             }
         }
-        Output[baseIndex + Stride - 1] = -777;
+        Final[index] = -777;
     }
 }
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineGeneralUniformOuterReturnJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Output;
-    public int Stride;
+    public NativeArray<int> Limits, Output, Final;
 
     public void Execute(int index)
     {
         int limit = Limits[index];
         int total = 0;
-        int baseIndex = index * Stride;
+        int baseIndex = index * 16;
         for (int i = 0; i < 3; i++)
         {
             for (int k = 0; k < limit; k++)
@@ -257,22 +264,21 @@ public struct SimdStraightLineGeneralUniformOuterReturnJob : IJobParallelFor
                 if (total == 5) return;
             }
         }
-        Output[baseIndex + Stride - 1] = -777;
+        Final[index] = -777;
     }
 }
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineGeneralWhileReturnJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Output;
-    public int Stride;
+    public NativeArray<int> Limits, Output, Final;
 
     public void Execute(int index)
     {
         int limit = Limits[index];
         int total = 0;
         int k = 0;
-        int baseIndex = index * Stride;
+        int baseIndex = index * 16;
         while (k < limit)
         {
             Output[baseIndex + total] = total;
@@ -280,22 +286,21 @@ public struct SimdStraightLineGeneralWhileReturnJob : IJobParallelFor
             k++;
             if (total == 5) return;
         }
-        Output[baseIndex + Stride - 1] = -777;
+        Final[index] = -777;
     }
 }
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineGeneralDoReturnJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Output;
-    public int Stride;
+    public NativeArray<int> Limits, Output, Final;
 
     public void Execute(int index)
     {
         int limit = Limits[index];
         int total = 0;
         int k = 0;
-        int baseIndex = index * Stride;
+        int baseIndex = index * 16;
         do
         {
             Output[baseIndex + total] = total;
@@ -303,27 +308,26 @@ public struct SimdStraightLineGeneralDoReturnJob : IJobParallelFor
             k++;
             if (total == 5) return;
         } while (k < limit);
-        Output[baseIndex + Stride - 1] = -777;
+        Final[index] = -777;
     }
 }
 
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct SimdStraightLineGeneralUniformDirectReturnJob : IJobParallelFor
 {
-    public NativeArray<int> StopAt, Output;
-    public int Stride;
+    public NativeArray<int> StopAt, Output, Final;
 
     public void Execute(int index)
     {
         int total = 0;
-        int baseIndex = index * Stride;
+        int baseIndex = index * 8;
         for (int i = 0; i < 4; i++)
         {
             Output[baseIndex + total] = total + 100 + i;
             total++;
             if (StopAt[index] == i) return;
         }
-        Output[baseIndex + Stride - 1] = -777;
+        Final[index] = -777;
     }
 }
 
@@ -338,8 +342,9 @@ public struct SimdStraightLineGuardedSideEffectJob : IJobParallelFor
         int total = 0;
         int count = 0;
         int baseIndex = index * 8;
-        for (int i = 0; i < limit; i++)
+        for (int i = 0; i < 8; i++)
         {
+            if (i >= limit) break;
             int value = Input[i];
             if ((value & 1) == 0)
             {
@@ -391,8 +396,9 @@ public struct SimdStraightLineGuardedNestedSingleArmJob : IJobParallelFor
         int total = 0;
         int count = 0;
         int baseIndex = index * 8;
-        for (int i = 0; i < limit; i++)
+        for (int i = 0; i < 8; i++)
         {
+            if (i >= limit) break;
             int value = Input[i];
             if ((value & 2) == 0)
             {
@@ -1492,10 +1498,12 @@ public static unsafe class StraightLineMaskedScatterFixture
                 using var ends = new NativeArray<int>(length, Allocator.Persistent);
                 using var values = new NativeArray<int>(length + 8, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * limit, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* startsPtr = (int*)starts.GetUnsafePtr();
                 int* endsPtr = (int*)ends.GetUnsafePtr();
                 int* valuesPtr = (int*)values.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 for (int i = 0; i < length; i++)
                 {
                     startsPtr[i] = i % 3;
@@ -1505,7 +1513,8 @@ public static unsafe class StraightLineMaskedScatterFixture
                 foreach (int chunk in new[] { 1, 7, 8, 13, 127 })
                 {
                     for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                    var job = new SimdStraightLineGuardedScatterJob { Starts = starts, Ends = ends, Values = values, Output = output, Limit = limit };
+                    for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                    var job = new SimdStraightLineGuardedScatterJob { Starts = starts, Ends = ends, Values = values, Output = output, Final = final, Limit = limit };
                     RunRange(library, ref job, length, chunk);
                     for (int i = 0; i < length; i++)
                     {
@@ -1520,7 +1529,9 @@ public static unsafe class StraightLineMaskedScatterFixture
                             found++;
                             if (found == limit) { returned = true; break; }
                         }
-                        if (!returned) expected[limit - 1] = -777;
+                        int expectedFinal = returned ? -999 : -777;
+                        if (finalPtr[i] != expectedFinal)
+                            throw new InvalidOperationException($"StraightLine guarded scatter final {i}: {finalPtr[i]} != {expectedFinal}");
                         for (int j = 0; j < limit; j++)
                         {
                             int actual = outputPtr[i * limit + j];
@@ -1539,10 +1550,12 @@ public static unsafe class StraightLineMaskedScatterFixture
                 using var ends = new NativeArray<int>(length, Allocator.Persistent);
                 using var values = new NativeArray<int>(length + 8, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * limit, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* startsPtr = (int*)starts.GetUnsafePtr();
                 int* endsPtr = (int*)ends.GetUnsafePtr();
                 int* valuesPtr = (int*)values.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 for (int i = 0; i < length; i++)
                 {
                     startsPtr[i] = i % 3;
@@ -1552,7 +1565,8 @@ public static unsafe class StraightLineMaskedScatterFixture
                 foreach (int chunk in new[] { 1, 7, 8, 13, 127 })
                 {
                     for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                    var job = new SimdStraightLineReturnFlowJob { Starts = starts, Ends = ends, Values = values, Output = output, Limit = limit };
+                    for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                    var job = new SimdStraightLineReturnFlowJob { Starts = starts, Ends = ends, Values = values, Output = output, Final = final, Limit = limit };
                     RunRange(library, ref job, length, chunk);
                     for (int i = 0; i < length; i++)
                     {
@@ -1591,7 +1605,9 @@ public static unsafe class StraightLineMaskedScatterFixture
                                 break;
                             }
                         }
-                        if (!returned) expected[limit - 1] = -777;
+                        int expectedFinal = returned ? -999 : -777;
+                        if (finalPtr[i] != expectedFinal)
+                            throw new InvalidOperationException($"StraightLine return flow final {i}: {finalPtr[i]} != {expectedFinal}");
                         for (int j = 0; j < limit; j++)
                         {
                             int actual = outputPtr[i * limit + j];
@@ -1635,9 +1651,11 @@ public static unsafe class StraightLineMaskedScatterFixture
                 using var limits = new NativeArray<int>(length, Allocator.Persistent);
                 using var counts = new NativeArray<int>(length, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * stride, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* limitsPtr = (int*)limits.GetUnsafePtr();
                 int* countsPtr = (int*)counts.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 for (int i = 0; i < length; i++)
                 {
                     limitsPtr[i] = i % 4 + 2;
@@ -1646,7 +1664,8 @@ public static unsafe class StraightLineMaskedScatterFixture
                 foreach (int chunk in new[] { 1, 7, 8, 127 })
                 {
                     for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                    var job = new SimdStraightLineNestedMaskedReturnJob { Limits = limits, Counts = counts, Output = output, Stride = stride };
+                    for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                    var job = new SimdStraightLineNestedMaskedReturnJob { Limits = limits, Counts = counts, Output = output, Final = final };
                     RunRange(library, ref job, length, chunk);
                     for (int i = 0; i < length; i++)
                     {
@@ -1663,7 +1682,9 @@ public static unsafe class StraightLineMaskedScatterFixture
                                 if (total == 5) { returned = true; break; }
                             }
                         }
-                        if (!returned) expected[stride - 1] = -777;
+                        int expectedFinal = returned ? -999 : -777;
+                        if (finalPtr[i] != expectedFinal)
+                            throw new InvalidOperationException($"StraightLine nested masked return final {i}: {finalPtr[i]} != {expectedFinal}");
                         for (int slot = 0; slot < stride; slot++)
                         {
                             int actual = outputPtr[i * stride + slot];
@@ -1727,14 +1748,17 @@ public static unsafe class StraightLineMaskedScatterFixture
             {
                 using var starts = new NativeArray<int>(length, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * 6, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* startsPtr = (int*)starts.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 for (int i = 0; i < length; i++)
                 {
                     startsPtr[i] = i % 5;
                 }
                 for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                var job = new SimdStraightLineReadBeforePromotionJob { Starts = starts, Output = output };
+                for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                var job = new SimdStraightLineReadBeforePromotionJob { Starts = starts, Output = output, Final = final };
                 RunRange(library, ref job, length, 8);
                 for (int i = 0; i < length; i++)
                 {
@@ -1746,7 +1770,8 @@ public static unsafe class StraightLineMaskedScatterFixture
                         expected[k] = total;
                         total += k;
                     }
-                    expected[5] = total;
+                    if (finalPtr[i] != total)
+                        throw new InvalidOperationException($"StraightLine promotion fallback final {i}: {finalPtr[i]} != {total}");
                     for (int slot = 0; slot < 6; slot++)
                     {
                         int actual = outputPtr[i * 6 + slot];
@@ -1762,13 +1787,16 @@ public static unsafe class StraightLineMaskedScatterFixture
             {
                 using var starts = new NativeArray<int>(length, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * 6, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* startsPtr = (int*)starts.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 for (int i = 0; i < length; i++) startsPtr[i] = i % 5;
                 foreach (int chunk in new[] { 1, 7, 8, 127 })
                 {
                     for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                    var job = new SimdStraightLineGeneralFallbackReturnJob { Starts = starts, Output = output };
+                    for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                    var job = new SimdStraightLineGeneralFallbackReturnJob { Starts = starts, Output = output, Final = final };
                     RunRange(library, ref job, length, chunk);
                     for (int i = 0; i < length; i++)
                     {
@@ -1782,7 +1810,9 @@ public static unsafe class StraightLineMaskedScatterFixture
                             sum += k;
                             if (sum > 4) { returned = true; break; }
                         }
-                        if (!returned) expected[5] = -777;
+                        int expectedFinal = returned ? -999 : -777;
+                        if (finalPtr[i] != expectedFinal)
+                            throw new InvalidOperationException($"StraightLine general return final length={length} chunk={chunk} {i}: {finalPtr[i]} != {expectedFinal}");
                         for (int slot = 0; slot < 6; slot++)
                         {
                             int actual = outputPtr[i * 6 + slot];
@@ -1802,9 +1832,11 @@ public static unsafe class StraightLineMaskedScatterFixture
                 using var limits = new NativeArray<int>(length, Allocator.Persistent);
                 using var counts = new NativeArray<int>(length, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * stride, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* limitsPtr = (int*)limits.GetUnsafePtr();
                 int* countsPtr = (int*)counts.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 for (int i = 0; i < length; i++)
                 {
                     limitsPtr[i] = i % 4 + 2;
@@ -1813,7 +1845,8 @@ public static unsafe class StraightLineMaskedScatterFixture
                 foreach (int chunk in new[] { 1, 7, 8, 127 })
                 {
                     for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                    var job = new SimdStraightLineGeneralNestedReturnJob { Limits = limits, Counts = counts, Output = output, Stride = stride };
+                    for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                    var job = new SimdStraightLineGeneralNestedReturnJob { Limits = limits, Counts = counts, Output = output, Final = final };
                     RunRange(library, ref job, length, chunk);
                     for (int i = 0; i < length; i++)
                     {
@@ -1830,7 +1863,9 @@ public static unsafe class StraightLineMaskedScatterFixture
                                 if (total == 5) { returned = true; break; }
                             }
                         }
-                        if (!returned) expected[stride - 1] = -777;
+                        int expectedFinal = returned ? -999 : -777;
+                        if (finalPtr[i] != expectedFinal)
+                            throw new InvalidOperationException($"General nested return final {i}: {finalPtr[i]} != {expectedFinal}");
                         for (int slot = 0; slot < stride; slot++)
                         {
                             int actual = outputPtr[i * stride + slot];
@@ -1848,13 +1883,16 @@ public static unsafe class StraightLineMaskedScatterFixture
                 const int stride = 16;
                 using var limits = new NativeArray<int>(length, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * stride, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* limitsPtr = (int*)limits.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 for (int i = 0; i < length; i++) limitsPtr[i] = i % 4 + 2;
                 foreach (int chunk in new[] { 1, 7, 8, 127 })
                 {
                     for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                    var job = new SimdStraightLineGeneralUniformOuterReturnJob { Limits = limits, Output = output, Stride = stride };
+                    for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                    var job = new SimdStraightLineGeneralUniformOuterReturnJob { Limits = limits, Output = output, Final = final };
                     RunRange(library, ref job, length, chunk);
                     for (int i = 0; i < length; i++)
                     {
@@ -1871,7 +1909,9 @@ public static unsafe class StraightLineMaskedScatterFixture
                                 if (total == 5) { returned = true; break; }
                             }
                         }
-                        if (!returned) expected[stride - 1] = -777;
+                        int expectedFinal = returned ? -999 : -777;
+                        if (finalPtr[i] != expectedFinal)
+                            throw new InvalidOperationException($"General uniform-outer return final {i}: {finalPtr[i]} != {expectedFinal}");
                         for (int slot = 0; slot < stride; slot++)
                         {
                             int actual = outputPtr[i * stride + slot];
@@ -1889,13 +1929,16 @@ public static unsafe class StraightLineMaskedScatterFixture
                 const int stride = 16;
                 using var limits = new NativeArray<int>(length, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * stride, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* limitsPtr = (int*)limits.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 for (int i = 0; i < length; i++) limitsPtr[i] = i % 6 + 1;
                 foreach (int chunk in new[] { 1, 7, 8, 127 })
                 {
                     for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                    var job = new SimdStraightLineGeneralWhileReturnJob { Limits = limits, Output = output, Stride = stride };
+                    for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                    var job = new SimdStraightLineGeneralWhileReturnJob { Limits = limits, Output = output, Final = final };
                     RunRange(library, ref job, length, chunk);
                     for (int i = 0; i < length; i++)
                     {
@@ -1909,7 +1952,9 @@ public static unsafe class StraightLineMaskedScatterFixture
                             total++;
                             if (total == 5) { returned = true; break; }
                         }
-                        if (!returned) expected[stride - 1] = -777;
+                        int expectedFinal = returned ? -999 : -777;
+                        if (finalPtr[i] != expectedFinal)
+                            throw new InvalidOperationException($"General while return final {i}: {finalPtr[i]} != {expectedFinal}");
                         for (int slot = 0; slot < stride; slot++)
                         {
                             int actual = outputPtr[i * stride + slot];
@@ -1927,13 +1972,16 @@ public static unsafe class StraightLineMaskedScatterFixture
                 const int stride = 16;
                 using var limits = new NativeArray<int>(length, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * stride, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* limitsPtr = (int*)limits.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 for (int i = 0; i < length; i++) limitsPtr[i] = i % 6 + 1;
                 foreach (int chunk in new[] { 1, 7, 8, 127 })
                 {
                     for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                    var job = new SimdStraightLineGeneralDoReturnJob { Limits = limits, Output = output, Stride = stride };
+                    for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                    var job = new SimdStraightLineGeneralDoReturnJob { Limits = limits, Output = output, Final = final };
                     RunRange(library, ref job, length, chunk);
                     for (int i = 0; i < length; i++)
                     {
@@ -1947,7 +1995,9 @@ public static unsafe class StraightLineMaskedScatterFixture
                             total++;
                             if (total == 5) { returned = true; break; }
                         } while (total < limitsPtr[i]);
-                        if (!returned) expected[stride - 1] = -777;
+                        int expectedFinal = returned ? -999 : -777;
+                        if (finalPtr[i] != expectedFinal)
+                            throw new InvalidOperationException($"General do return final {i}: {finalPtr[i]} != {expectedFinal}");
                         for (int slot = 0; slot < stride; slot++)
                         {
                             int actual = outputPtr[i * stride + slot];
@@ -1965,14 +2015,17 @@ public static unsafe class StraightLineMaskedScatterFixture
                 const int stride = 8;
                 using var stops = new NativeArray<int>(length, Allocator.Persistent);
                 using var output = new NativeArray<int>(length * stride, Allocator.Persistent);
+                using var final = new NativeArray<int>(length, Allocator.Persistent);
                 int* stopsPtr = (int*)stops.GetUnsafePtr();
                 int* outputPtr = (int*)output.GetUnsafePtr();
+                int* finalPtr = (int*)final.GetUnsafePtr();
                 int[] stopPattern = { 0, 1, 2, 3, 5, 7 };
-                for (int i = 0; i < length; i++) stopsPtr[i] = stopPattern[i % stopPattern.Length];
+                for (int i = 0; i < length; i++) { stopsPtr[i] = stopPattern[i % stopPattern.Length]; finalPtr[i] = -999; }
                 foreach (int chunk in new[] { 1, 7, 8, 127 })
                 {
                     for (int j = 0; j < output.Length; j++) outputPtr[j] = -999;
-                    var job = new SimdStraightLineGeneralUniformDirectReturnJob { StopAt = stops, Output = output, Stride = stride };
+                    for (int i = 0; i < length; i++) finalPtr[i] = -999;
+                    var job = new SimdStraightLineGeneralUniformDirectReturnJob { StopAt = stops, Output = output, Final = final };
                     RunRange(library, ref job, length, chunk);
                     for (int i = 0; i < length; i++)
                     {
@@ -1984,7 +2037,9 @@ public static unsafe class StraightLineMaskedScatterFixture
                             expected[k] = k + 100 + k;
                             if (stopsPtr[i] == k) { returned = true; break; }
                         }
-                        if (!returned) expected[stride - 1] = -777;
+                        int expectedFinal = returned ? -999 : -777;
+                        if (finalPtr[i] != expectedFinal)
+                            throw new InvalidOperationException($"General uniform direct final {i}: {finalPtr[i]} != {expectedFinal}");
                         for (int slot = 0; slot < stride; slot++)
                         {
                             int actual = outputPtr[i * stride + slot];

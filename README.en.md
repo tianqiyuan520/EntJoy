@@ -19,7 +19,7 @@ Dependencies follow `ECS → Jobs → Collections → Mathematics`. Array jobs c
 
 ## Releases and installation
 
-All four packages share a version, currently **1.0.2**, defined by [EntJoyVersion](src/Directory.Build.props).
+All four packages share a version, currently **1.0.3** (since 1.0.3 `SharedBlob<T>.Value` returns `T` by value instead of `ref T`, a source/binary breaking change), defined by [EntJoyVersion](src/Directory.Build.props).
 
 | Package | NuGet |
 | --- | --- |
@@ -38,7 +38,7 @@ Install `EntJoy.ECS` for ECS applications, or `EntJoy.Jobs` for jobs alone. Depe
 dotnet add package EntJoy.ECS
 ```
 
-Target `net8.0` and enable `AllowUnsafeBlocks`. Ordinary C# jobs use the bundled runtime without a local C++ toolchain. Transpilation requires CMake and MSVC or ClangCL; the ISPC backend also requires Intel ISPC.
+The project targets `net8.0` and enables `AllowUnsafeBlocks`. Source builds use the .NET 9 SDK pinned by the repository-root `global.json` (the analyzer package still references Roslyn 4.14). Ordinary C# jobs use the bundled runtime without a local C++ toolchain. Transpilation requires CMake and MSVC or ClangCL; the ISPC backend also requires Intel ISPC.
 
 Source integration and build settings are covered in the [guide](docs/public/Native-Jobs-Guide.md) (Chinese).
 
@@ -105,21 +105,22 @@ Add this attribute before the `AddJob` declaration above to compile the same log
 [NativeTranspiler.NativeTranspile(Target = NativeTranspiler.BackendTarget.Cpp)]
 ```
 
-Use `BackendTarget.Ispc` for ISPC. See the [NativeTranspiler samples](samples/EntJoySample/03_NativeTranspiler) for array and ECS jobs.
+Use `BackendTarget.Ispc` for ISPC. See the [Native Jobs guide](docs/public/Native-Jobs-Guide.md) for translation APIs and boundaries; the translation examples under `samples/EntJoySample` are currently commented-out reference source, while runnable checks live in [NativeTranspilerFixture](tools/NativeTranspilerFixture).
 
 ## Samples
 
-Build from the repository root, then run `dotnet bin/EntJoySample.dll runtime` to check job dependencies, queries, snapshots, entity lookup, collections, and math. See [EntJoySample](samples/EntJoySample/README.en.md#build-and-run) for managed and native build commands.
+The default entry is `MultiComponentBatchSample` (26); examples 18 (native text) and 25 (Required Components) are also runnable. All three are managed-only. See [EntJoySample](samples/EntJoySample/README.en.md#build-and-run) for build and run commands. The source in `01`–`17` and `19`–`24` is currently fully commented out: it is not built and does not run in CI, and is kept for reference only; use `tools/NativeTranspilerFixture` for native-path verification.
 
 | Sample | Contents |
 | --- | --- |
-| [JobSystem](samples/EntJoySample/01_JobSystem) | Scheduling, dependencies, access checks, and Profiler |
-| [ECS jobs](samples/EntJoySample/02_IJobChunkECS) | Chunk/Entity jobs and movement comparisons |
-| [NativeTranspiler](samples/EntJoySample/03_NativeTranspiler) | C++, ISPC, and AutoSIMD |
-| [Collections](samples/EntJoySample/04_NativeCollections) | Native containers and atomics |
-| [ECS](samples/EntJoySample/08_ECS) | Queries, Systems, events, relations, and snapshots |
-| [Native Execution](samples/EntJoySample/15_NativeExecution/README.en.md) | Native execution, dependencies, and column views |
-| [All samples](samples/EntJoySample/README.en.md) | Runnable scenarios, reference source and build commands |
+| [JobSystem](samples/EntJoySample/01_JobSystem) | Reference: scheduling, dependencies, access checks, and Profiler |
+| [ECS jobs](samples/EntJoySample/02_IJobChunkECS) | Reference: Chunk/Entity jobs and movement comparisons |
+| [NativeTranspiler](samples/EntJoySample/03_NativeTranspiler) | Reference: C++, ISPC, and AutoSIMD |
+| [Collections](samples/EntJoySample/04_NativeCollections) | Reference: native containers and atomics |
+| [ECS](samples/EntJoySample/08_ECS) | Reference: queries, Systems, events, relations, and snapshots |
+| [Native Execution](samples/EntJoySample/15_NativeExecution/README.en.md) | Reference: native execution, dependencies, and column views |
+| [18 Native Text](samples/EntJoySample/18_NativeText/README.md) · [25 Required Components](samples/EntJoySample/25_RequiredComponents/README.md) · [26 Multi-Component Batch](samples/EntJoySample/26_MultiComponentBatch/README.md) | Runnable (CI smoke) |
+| [All samples](samples/EntJoySample/README.en.md) | Runnable status, reference source and build commands |
 
 ## Tests and tools
 
@@ -133,6 +134,7 @@ See the [Tools directory guide](tools/README.md) for entry points, CI coverage, 
 | [NativeDll.Tests](tests/NativeDll.Tests) | C++ scheduling, queues, wakeups, and lifetime |
 | [NativeTranspiler.Tests](tests/NativeTranspiler.Tests/README.en.md) | Generated code and diagnostics |
 | [HotReload.Tests](tests/HotReload.Tests) | Hot-reload contracts |
+| [JobConfigPrecedence](tests/JobConfigPrecedence/README.md) · [QueryCrossAssembly](tests/QueryCrossAssembly/README.md) | Config-precedence contract (Windows native leg) and cross-assembly query surface |
 | [JobsOnlyTranspilerCheck](tests/JobsOnlyTranspilerCheck) | Transpilation without ECS dependencies |
 | [NuGetConsumer](tests/NuGetConsumer) · [NuGetJobsConsumer](tests/NuGetJobsConsumer) | Package consumption and native execution |
 | [DocLinksCheck](tests/DocLinksCheck) | Documentation links and anchors |
@@ -147,7 +149,7 @@ Local files under `tools/` are ignored by default; selected tools are tracked. J
 
 ## Usage notes
 
-- Native NuGet assets currently target **Windows x64**. Managed tests run on Windows/Linux; this does not imply native package support on every platform.
+- Native NuGet assets target **Windows x64** and **Windows ARM64**. Managed tests run on Windows/Linux; this does not imply native package support on every platform.
 - Wait for jobs before accessing or releasing their data, or making related structural changes. Use `JobHandle` for ordering.
 - Jobs are copied by value. Callers remain responsible for concurrent access to referenced managed objects.
 - NativeTranspiler accepts a C# subset with supported unmanaged data and APIs. See [translation diagnostics](docs/public/NativeTranspiler-Boundaries-and-Diagnostics.md) (Chinese).

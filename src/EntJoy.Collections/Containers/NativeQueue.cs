@@ -138,7 +138,9 @@ namespace EntJoy.Collections
             dst = default;
             if (!src._header.IsCreated) return;
             Control source = src.GetReadControl();
-            var copy = new NativeQueue<T>(source.Buffer.Length, source.Buffer.AllocatorKind);
+            // 独立拷贝恒用 Persistent：源可能是 Temp/TempJob 宿主，帧末会被 TempAllocator 回收；
+            // 拷贝出的资源组件必须与源寿命解耦（与 NativeList.Clone 一致）。
+            var copy = new NativeQueue<T>(source.Buffer.Length, Allocator.Persistent);
             try
             {
                 int mask = source.Buffer.Length - 1;
@@ -155,6 +157,7 @@ namespace EntJoy.Collections
 
         public unsafe void WriteSnapshot(BinaryWriter writer)
         {
+            ArgumentNullException.ThrowIfNull(writer);
             Control control = GetReadControl();
             writer.Write(SnapshotMagic);
             writer.Write(SnapshotVersion);
@@ -169,11 +172,14 @@ namespace EntJoy.Collections
 
         public void ReadSnapshot(BinaryReader reader)
         {
+            ArgumentNullException.ThrowIfNull(reader);
             if (reader.ReadInt32() != SnapshotMagic || reader.ReadInt32() != SnapshotVersion)
                 throw new InvalidDataException("Invalid NativeQueue snapshot header.");
             int count = reader.ReadInt32();
             if (count < 0 || count > HighestCapacity())
                 throw new InvalidDataException("Invalid NativeQueue snapshot item count.");
+            NativeSnapshotCodec.ValidateAllocation(reader, count, Unsafe.SizeOf<T>(),
+                (long)NormalizeCapacity(count) * Unsafe.SizeOf<T>(), "NativeQueue snapshot");
             var restored = new NativeQueue<T>(count, Allocator.Persistent);
             try
             {

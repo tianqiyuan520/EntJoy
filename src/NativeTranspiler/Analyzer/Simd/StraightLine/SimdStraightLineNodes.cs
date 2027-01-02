@@ -57,8 +57,14 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
 
     internal sealed class SimdStraightLineName : SimdStraightLineExpr
     {
-        public SimdStraightLineName(SimdStraightLineType type, string name) : base(type) => Name = name;
+        public SimdStraightLineName(SimdStraightLineType type, string name, string? identity = null) : base(type)
+        {
+            Name = name;
+            Identity = identity ?? name;
+        }
         public string Name { get; }
+        /// <summary>Stable fact identity; display Name stays unchanged for generated C++.</summary>
+        public string Identity { get; }
     }
 
     internal sealed class SimdStraightLineUnary : SimdStraightLineExpr
@@ -251,14 +257,16 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
 
     internal sealed class SimdStraightLineBlock : SimdStraightLineStmt
     {
-        public SimdStraightLineBlock(SimdStraightLineStmt[] statements, string? annotation = null)
+        public SimdStraightLineBlock(SimdStraightLineStmt[] statements, string? annotation = null, bool isScope = false)
         {
             Statements = statements;
             Annotation = annotation;
+            IsScope = isScope;
         }
         public SimdStraightLineStmt[] Statements { get; }
         /// <summary>Optional printer annotation, emitted as a C++ line comment (not part of semantics).</summary>
         public string? Annotation { get; }
+        public bool IsScope { get; }
     }
 
     internal sealed class SimdStraightLineDeclaration : SimdStraightLineStmt
@@ -364,10 +372,12 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
     internal sealed class SimdStraightLineMaskLoop : SimdStraightLineStmt
     {
         public SimdStraightLineMaskLoop(string counterName, string endName, SimdStraightLineExpr start, SimdStraightLineExpr end, string comparison, int step,
-            SimdStraightLineExpr? entryMask, SimdStraightLineStmt[] body)
+            SimdStraightLineExpr? entryMask, SimdStraightLineStmt[] body, string? counterIdentity = null, string? endIdentity = null)
         {
             CounterName = counterName;
             EndName = endName;
+            CounterIdentity = counterIdentity ?? counterName;
+            EndIdentity = endIdentity ?? endName;
             Start = start;
             End = end;
             Comparison = comparison;
@@ -378,6 +388,8 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
 
         public string CounterName { get; }
         public string EndName { get; }
+        public string CounterIdentity { get; }
+        public string EndIdentity { get; }
         public SimdStraightLineExpr Start { get; }
         public SimdStraightLineExpr End { get; }
         public string Comparison { get; }
@@ -390,9 +402,11 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
     internal sealed class SimdStraightLineUniformForLoop : SimdStraightLineStmt
     {
         public SimdStraightLineUniformForLoop(string counter, SimdStraightLineExpr initializer, SimdStraightLineExpr condition,
-            string updateOperator, SimdStraightLineExpr? updateOperand, SimdStraightLineStmt[] body)
+            string updateOperator, SimdStraightLineExpr? updateOperand, SimdStraightLineStmt[] body,
+            string? counterIdentity = null)
         {
             Counter = counter;
+            CounterIdentity = counterIdentity ?? counter;
             Initializer = initializer;
             Condition = condition;
             UpdateOperator = updateOperator;
@@ -401,6 +415,7 @@ namespace NativeTranspiler.Analyzer.Simd.StraightLine
         }
 
         public string Counter { get; }
+        public string CounterIdentity { get; }
         public SimdStraightLineExpr Initializer { get; }
         public SimdStraightLineExpr Condition { get; }
         public string UpdateOperator { get; }

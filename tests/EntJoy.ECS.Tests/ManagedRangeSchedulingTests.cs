@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using EntJoy.JobSystem;
@@ -76,6 +77,26 @@ namespace EntJoy.ECS.Tests
             public void Execute() { }
         }
 
+        private struct NoopParallelJob : IJobParallelFor
+        {
+            public void Execute(int index) { }
+        }
+
+        private struct DependencyProbeJob : IJob
+        {
+            public int Node;
+            public int[] State, Visits, Failures, Dependencies;
+
+            public void Execute()
+            {
+                for (int i = 0; i < Dependencies.Length; i++)
+                    if (Volatile.Read(ref State[Dependencies[i]]) == 0)
+                        Interlocked.Increment(ref Failures[0]);
+                Volatile.Write(ref State[Node], 1);
+                Interlocked.Increment(ref Visits[Node]);
+            }
+        }
+
         // 上游 job 的异常留在它自己的句柄上：下游不继承、上游不被吞（与 native 后端同一语义）
         [Fact]
         public void DependencyException_StaysOnThrowingJob()
@@ -92,6 +113,192 @@ namespace EntJoy.ECS.Tests
                 Assert.Equal("dep-boom", depEx.Message);
                 dependent.Complete(); // 依赖方不继承上游异常（与 native 后端同一语义）
             });
+        }
+
+        [Fact]
+        public void ExpiredDependency_IsRejectedAcrossScheduleEntryPoints()
+        {
+            WithScheduler(() =>
+            {
+                var noop = new NoopJob();
+                var expired = ManagedJobScheduler.Schedule(ref noop);
+                expired.Complete();
+                Assert.True(expired.IsExpired);
+
+                bool threwDirect = false;
+                bool threwParallel = false;
+                bool threwEmpty = false;
+                try { var handle = ManagedJobScheduler.Schedule(ref noop, expired); handle.Complete(); }
+                catch (InvalidOperationException error) { threwDirect = error.Message.Contains("no longer valid"); }
+                var parallel = new NoopParallelJob();
+                try { var handle = ManagedJobScheduler.Schedule(ref parallel, 4, 1, expired); handle.Complete(); }
+                catch (InvalidOperationException error) { threwParallel = error.Message.Contains("no longer valid"); }
+                try { var handle = ManagedJobScheduler.Schedule(ref parallel, 0, 1, expired); handle.Complete(); }
+                catch (InvalidOperationException error) { threwEmpty = error.Message.Contains("no longer valid"); }
+                Assert.True(threwDirect);
+                Assert.True(threwParallel);
+                Assert.True(threwEmpty);
+
+                var valid = ManagedJobScheduler.Schedule(ref noop);
+                try
+                {
+                    Assert.Throws<InvalidOperationException>(() =>
+                        ManagedJobHandle.CombineDependencies(new[] { expired, valid }));
+                }
+                finally { valid.Complete(); }
+
+                var after = ManagedJobScheduler.Schedule(ref noop);
+                after.Complete();
+            });
+        }
+
+        [Fact]
+        public void AutoReturnedCompletedDependency_RemainsUsableForLaterSchedules()
+        {
+            WithScheduler(() =>
+            {
+                var noop = new NoopJob();
+                var root = ManagedJobScheduler.Schedule(ref noop);
+                var first = ManagedJobScheduler.Schedule(ref noop, root);
+                Assert.True(SpinWait.SpinUntil(() => root.IsExpired, TimeSpan.FromSeconds(10)),
+                    "root should complete and auto-return after its first dependent is registered");
+
+                var second = ManagedJobScheduler.Schedule(ref noop, root);
+                first.Complete();
+                second.Complete();
+            });
+        }
+
+        [Fact]
+        public void RandomizedDependencyScheduling_PreservesOrderingAndExactlyOnce()
+        {
+            WithScheduler(() =>
+            {
+                foreach (int seed in new[] { 1, 17, 97, 1234 })
+                {
+                    var random = new Random(seed);
+                    const int maxNodes = 160;
+                    var state = new int[maxNodes];
+                    var visits = new int[maxNodes];
+                    var failures = new int[1];
+                    var active = new List<(ManagedJobHandle Handle, int Node)>(maxNodes);
+                    int nextNode = 0;
+
+                    for (int operation = 0; operation < 120; operation++)
+                    {
+                        if (active.Count != 0 && random.Next(100) < 15)
+                        {
+                            int completed = random.Next(active.Count);
+                            active[completed].Handle.Complete();
+                            active.RemoveAt(completed);
+                            continue;
+                        }
+
+                        int dependencyCount = 0;
+                        if (active.Count >= 2 && random.Next(100) < 30)
+                            dependencyCount = random.Next(2, Math.Min(4, active.Count) + 1);
+                        else if (active.Count != 0 && random.Next(100) < 60)
+                            dependencyCount = 1;
+
+                        ManagedJobHandle dependency = default;
+                        int[] dependencies = Array.Empty<int>();
+                        if (dependencyCount == 1)
+                        {
+                            int picked = random.Next(active.Count);
+                            dependency = active[picked].Handle;
+                            dependencies = new[] { active[picked].Node };
+                        }
+                        else if (dependencyCount > 1)
+                        {
+                            var picks = new List<int>(dependencyCount);
+                            while (picks.Count < dependencyCount)
+                            {
+                                int picked = random.Next(active.Count);
+                                if (!picks.Contains(picked)) picks.Add(picked);
+                            }
+                            var handles = new ManagedJobHandle[dependencyCount];
+                            dependencies = new int[dependencyCount];
+                            for (int i = 0; i < dependencyCount; i++)
+                            {
+                                handles[i] = active[picks[i]].Handle;
+                                dependencies[i] = active[picks[i]].Node;
+                            }
+                            dependency = ManagedJobHandle.CombineDependencies(handles);
+                        }
+
+                        int node = nextNode++;
+                        var job = new DependencyProbeJob
+                        {
+                            Node = node, State = state, Visits = visits, Failures = failures, Dependencies = dependencies
+                        };
+                        var handle = dependencyCount == 0
+                            ? ManagedJobScheduler.Schedule(ref job)
+                            : ManagedJobScheduler.Schedule(ref job, dependency);
+                        active.Add((handle, node));
+                    }
+
+                    foreach (var entry in active) entry.Handle.Complete();
+                    Assert.Equal(0, failures[0]);
+                    for (int node = 0; node < nextNode; node++)
+                        Assert.Equal(1, visits[node]);
+                }
+            });
+        }
+
+        [Fact]
+        public void SubmissionDuringShutdown_ReturnsDefaultHandleWithoutThrowing()
+        {
+            var initialized = typeof(ManagedJobScheduler).GetField("_isInitialized", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(initialized);
+            // 共享调度器由测试后端持有本测试不接管其生命周期。
+            if ((bool)initialized.GetValue(null)) return;
+
+            ManagedJobScheduler.Initialize(2);
+            bool shutdown = false;
+            using var started = new CountdownEvent(1);
+            using var release = new ManualResetEventSlim(false);
+            bool sawDefault = false;
+            Exception submitterError = null;
+            Thread submitter = null;
+            try
+            {
+                var blocker = new BlockingJob { Started = started, Release = release };
+                var blockerHandle = ManagedJobScheduler.Schedule(ref blocker);
+                Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+                submitter = new Thread(() =>
+                {
+                    try
+                    {
+                        var noop = new NoopJob();
+                        while (true)
+                        {
+                            var handle = ManagedJobScheduler.Schedule(ref noop);
+                            if (handle.Completion == null)
+                            {
+                                sawDefault = true;
+                                break;
+                            }
+                            handle.Complete();
+                        }
+                    }
+                    catch (Exception error) { submitterError = error; }
+                    finally { release.Set(); }
+                }) { IsBackground = true };
+                submitter.Start();
+
+                ManagedJobScheduler.Shutdown();
+                shutdown = true;
+                Assert.True(submitter.Join(TimeSpan.FromSeconds(3)), "submitter did not observe shutdown");
+                Assert.Null(submitterError);
+                Assert.True(sawDefault);
+                Record.Exception(blockerHandle.Complete);
+            }
+            finally
+            {
+                release.Set();
+                if (!shutdown) Record.Exception(ManagedJobScheduler.Shutdown);
+                if (submitter != null && submitter.IsAlive) submitter.Join(TimeSpan.FromSeconds(3));
+            }
         }
 
         [Theory]

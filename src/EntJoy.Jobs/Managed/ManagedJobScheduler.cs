@@ -225,18 +225,22 @@ namespace EntJoy.JobSystem.Managed
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static nint NextCtx() => (nint)((1L << 40) + Interlocked.Increment(ref _ctxCounter));
 
+        private static bool EnterSubmission()
+        {
+            Interlocked.Increment(ref _activeOperations);
+            if (_isInitialized && !_shutdown && !_stopping) return true;
+            ExitOperation();
+            if (_stopping)
+                return false;
+            throw new InvalidOperationException("ManagedJobScheduler must be running to accept work.");
+        }
+
         private static bool TryEnterOperation(int epoch)
         {
             Interlocked.Increment(ref _activeOperations);
             if (_isInitialized && !_shutdown && epoch == Epoch) return true;
             ExitOperation();
             return false;
-        }
-
-        private static void EnterSubmission()
-        {
-            if (!TryEnterOperation(Epoch))
-                throw new InvalidOperationException("ManagedJobScheduler must be running to accept work.");
         }
 
         private static void ExitOperation() => Interlocked.Decrement(ref _activeOperations);
@@ -246,7 +250,7 @@ namespace EntJoy.JobSystem.Managed
 
         public static ManagedJobHandle Schedule<T>(ref T job, ManagedJobHandle dependsOn) where T : struct, IJob
         {
-            EnterSubmission();
+            if (!EnterSubmission()) return default;
             try
             {
                 return ScheduleDirect(ref job, SingleRunner<T>.Run, 1, dependsOn);
@@ -259,7 +263,7 @@ namespace EntJoy.JobSystem.Managed
         {
             if (arrayLength < 0) throw new ArgumentOutOfRangeException(nameof(arrayLength));
             if (innerBatchCount == int.MinValue) throw new ArgumentOutOfRangeException(nameof(innerBatchCount));
-            EnterSubmission();
+            if (!EnterSubmission()) return default;
             try
             {
                 if (arrayLength > 0)
@@ -276,14 +280,33 @@ namespace EntJoy.JobSystem.Managed
             var handle = new ManagedJobHandle(completion);
             completion._autoReturn = 1;
             var task = new ManagedTileTask(null!, static (_, _, _) => { }, null, completion, 0, 1);
-            Submit(dependsOn, task, 1);
+            try { Submit(dependsOn, task, 1); }
+            catch
+            {
+                ReturnCompletion(completion, completion.Generation);
+                throw;
+            }
             return handle;
         }
 
         private static void Submit(ManagedJobHandle dependsOn, ManagedTileTask task, int tokens)
         {
-            if (dependsOn.IsExpired) PublishTokens(task, tokens);
-            else SubmitDependent(dependsOn, task, tokens);
+            if (dependsOn.Completion == null)
+            {
+                PublishTokens(task, tokens);
+                return;
+            }
+            if (dependsOn.IsExpired)
+            {
+                if (dependsOn.IsSatisfiedAutoReturned)
+                {
+                    PublishTokens(task, tokens);
+                    return;
+                }
+                throw new InvalidOperationException(
+                    "The dependsOn handle is no longer valid; it was already completed or released.");
+            }
+            SubmitDependent(dependsOn, task, tokens);
         }
 
         private static void SubmitDependent(ManagedJobHandle dependsOn, ManagedTileTask task, int tokens)
@@ -339,7 +362,12 @@ namespace EntJoy.JobSystem.Managed
                 bool mayExit = draining && Volatile.Read(ref _activeOperations) == 0;
                 if (queue.TryDequeue(out var task))
                 {
-                    ExecuteTileTask(task);
+                    try { ExecuteTileTask(task); }
+                    catch (Exception ex)
+                    {
+                        // 兜底：任何漏网异常都不得带走 worker；只记日志并继续消费队列。
+                        try { Console.Error.WriteLine($"[ManagedJobScheduler] worker recovered from {ex.GetType().Name}: {ex.Message}"); } catch { }
+                    }
                     continue;
                 }
                 if (mayExit) return;
@@ -390,14 +418,27 @@ namespace EntJoy.JobSystem.Managed
             finally
             {
                 if (profile)
-                    ProfilerRecorder.Record(task.ProfilerNameHash, profileStart, System.Diagnostics.Stopwatch.GetTimestamp(),
-                        Environment.CurrentManagedThreadId, task.ProfilerJobKind);
+                {
+                    try
+                    {
+                        ProfilerRecorder.Record(task.ProfilerNameHash, profileStart, System.Diagnostics.Stopwatch.GetTimestamp(),
+                            Environment.CurrentManagedThreadId, task.ProfilerJobKind);
+                    }
+                    catch { }
+                }
                 NativeJobCore.ExitJobExecution();
                 // 写声明不在此（tile 级）释放：tile 级释放会与仍在运行的同 ctx tile 竞争，导致 _writerCtx 残留该 ctx
                 // → Complete() 后主线程被误拦。由完成点 ManagedJobHandle.Signal 统一释放（与 Native 侧 Cleanup 一致）。
                 EntJoy.Collections.JobIdentity.SetCurrentContext(prevCtx);
-                task.Release?.Invoke(task.Job);
-                task.Completion?.Signal();
+                try { task.Release?.Invoke(task.Job); }
+                catch (Exception ex) { task.Completion?.RecordException(ex); }
+                try { task.Completion?.Signal(); }
+                catch (Exception ex)
+                {
+                    // Signal 内部已对安全声明/回调异常兜底并记录到完成体；此处只记录日志，
+                    // 不再触碰可能已归还复用的 completion。
+                    try { Console.Error.WriteLine($"[ManagedJobScheduler] completion signal failed: {ex.GetType().Name}: {ex.Message}"); } catch { }
+                }
             }
         }
 
@@ -455,7 +496,13 @@ namespace EntJoy.JobSystem.Managed
                 ProfilerNameHash = RegisterProfilerName<T>(),
                 ProfilerJobKind = profilerKind
             };
-            Submit(dependsOn, task, 1);
+            try { Submit(dependsOn, task, 1); }
+            catch
+            {
+                JobBoxPool<T>.Release(box);
+                ReturnCompletion(completion, completion.Generation);
+                throw;
+            }
             return new ManagedJobHandle(completion);
         }
 
@@ -467,7 +514,10 @@ namespace EntJoy.JobSystem.Managed
         {
             int executors = _workerCount + 1;
             long targetTiles = (long)_workerCount * 16;
-            int batch = innerBatchCount > 0 ? innerBatchCount : Math.Max(16, (int)((length + targetTiles - 1) / targetTiles));
+            // 与原生 Scheduler::ScheduleParallelForBatch 一致：负 innerBatchCount = 强制
+            // abs(innerBatchCount) 的内批（int.MinValue 已在入口拒绝）；0/正数按显式/自动分块。
+            int requestedBatch = innerBatchCount < 0 ? -innerBatchCount : innerBatchCount;
+            int batch = requestedBatch > 0 ? requestedBatch : Math.Max(16, (int)((length + targetTiles - 1) / targetTiles));
             int tiles = 1 + (length - 1) / batch;
             if (tiles == 1) return ScheduleDirect(ref job, ParallelRunner<T>.Run, length, dependsOn, 2);
 
@@ -494,7 +544,13 @@ namespace EntJoy.JobSystem.Managed
                 ProfilerNameHash = RegisterProfilerName<T>(),
                 ProfilerJobKind = 2
             };
-            Submit(dependsOn, task, tokens);
+            try { Submit(dependsOn, task, tokens); }
+            catch
+            {
+                JobBoxPool<T>.Release(box);
+                ReturnCompletion(completion, completion.Generation);
+                throw;
+            }
             return new ManagedJobHandle(completion);
         }
 

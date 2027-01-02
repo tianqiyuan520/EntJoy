@@ -17,6 +17,9 @@ namespace EntJoy.JobSystem
             public IntPtr Handle;
             public Slot* Next;
             public DependencyBlock* Dependencies;
+            // 关停竞态返回的句柄（Create/Duplicate/Combine 时准入已关闭）由调用方持有，
+            // ReleaseAll 只清扫关停前已登记的句柄，不能吞掉竞态中刚交给调用方的 token。
+            public bool PreserveOnShutdown;
         }
         private struct Page { public Page* Next; }
         // 副本各自持有原生引用。依赖信息保留到最后一个副本释放。
@@ -47,7 +50,7 @@ namespace EntJoy.JobSystem
         private static void Exit() => Volatile.Write(ref _gate, 0);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static NativeJobHandle CreateLocked(IntPtr handle, DependencyBlock* dependencies)
+        private static NativeJobHandle CreateLocked(IntPtr handle, DependencyBlock* dependencies, bool preserveOnShutdown = false)
         {
             if (_free == null)
             {
@@ -66,6 +69,7 @@ namespace EntJoy.JobSystem
             _free = slot->Next;
             Volatile.Write(ref slot->Generation, slot->Generation + 1);
             slot->Dependencies = dependencies;
+            slot->PreserveOnShutdown = preserveOnShutdown;
             Volatile.Write(ref slot->Handle, handle);
             return new NativeJobHandle((IntPtr)slot, slot->Generation);
         }
@@ -73,8 +77,7 @@ namespace EntJoy.JobSystem
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         internal static NativeJobHandle Create(IntPtr handle)
         {
-            NativeJobHandle created = default;
-            bool accepted = false;
+            NativeJobHandle created;
             bool drainDeferred = false;
             try
             {
@@ -84,7 +87,11 @@ namespace EntJoy.JobSystem
                     // 槽位复用点顺带排空一次补释放表：它只在 Release 与这里排空，
                     // 最后一个 owner 之后若再无 Release，未完成子句柄的引用就永远不会归还。
                     drainDeferred = _deferredChildren.Count != 0;
-                    if (_accepting) { created = CreateLocked(handle, null); accepted = true; }
+                    // 原生返回的句柄已经代表一个真实结果：要么已排队，要么在关停竞态下
+                    // 以已完成句柄返回。这里必须把它包装成可观察的 token，不能把已受理
+                    // 或已取消的作业当成"未提交"抛给调用方。
+                    // 关停竞态返回的句柄归调用方；ReleaseAll 只清扫关停前登记的句柄。
+                    created = CreateLocked(handle, null, !_accepting);
                 }
                 finally { Exit(); }
             }
@@ -93,17 +100,8 @@ namespace EntJoy.JobSystem
                 NativeJobCore.JobSystem_ReleaseHandle(handle);
                 throw;
             }
-            if (accepted)
-            {
-                if (drainDeferred) DrainDeferredChildren();
-                return created;
-            }
-            // 调度器已关停：原生侧受理过的句柄在这里释放，作业不会执行。
-            // 返回 default 会让调用方拿到 IsCompleted==true 的假句柄，必须显式失败。
-            NativeJobCore.JobSystem_ReleaseHandle(handle);
-            throw new ObjectDisposedException(
-                nameof(JobScheduler),
-                "The job scheduler has been shut down; the job was not submitted.");
+            if (drainDeferred) DrainDeferredChildren();
+            return created;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -140,13 +138,12 @@ namespace EntJoy.JobSystem
             {
                 IntPtr handle = GetHandle(token);
                 if (handle == IntPtr.Zero) return default;
-                if (!_accepting) throw new ObjectDisposedException(nameof(JobScheduler));
 
                 var source = (Slot*)token.Slot;
                 var block = source->Dependencies;
                 if (block == null)
                     source->Dependencies = block = RentDependencies(0, combined: false);
-                var duplicate = CreateLocked(handle, block);
+                var duplicate = CreateLocked(handle, block, !_accepting);
                 block->Owners++;
                 NativeJobCore.JobSystem_RetainHandle(handle);
                 return duplicate;
@@ -160,8 +157,16 @@ namespace EntJoy.JobSystem
             Enter();
             try
             {
-                if (GetHandle(root) == IntPtr.Zero || ((Slot*)root.Slot)->Dependencies == null
-                    || !((Slot*)root.Slot)->Dependencies->Combined) return;
+                IntPtr rootHandle = GetHandle(root);
+                if (rootHandle == IntPtr.Zero) return;
+                DependencyBlock* rootBlock = ((Slot*)root.Slot)->Dependencies;
+                if (rootBlock == null || !rootBlock->Combined)
+                {
+                    // 原生 C ABI 组合句柄经公开 NativeJobHandle(IntPtr) 包装：C# 侧没有
+                    // DependencyBlock；向原生查询传递依赖句柄并逐个收集子批异常/批 id。
+                    CollectOpaqueDependencyFailures(rootHandle, nativeErrors, managedErrors, batchIds, failures);
+                    return;
+                }
 
                 var pending = new Stack<NativeJobHandle>();
                 var visited = new HashSet<NativeJobHandle> { root };
@@ -179,11 +184,42 @@ namespace EntJoy.JobSystem
                         if (nativeErrors && NativeJobCore.TakeCompletedError(handle) is Exception failure)
                             failures.Add(ExceptionDispatchInfo.Capture(failure));
                         if (managedErrors) batchIds.Add(NativeJobCore.JobSystem_GetDiagnosticBatchId(handle));
-                        pending.Push(child);
+                        DependencyBlock* childBlock = ((Slot*)child.Slot)->Dependencies;
+                        if (childBlock != null && childBlock->Combined)
+                            pending.Push(child);
+                        else
+                            CollectOpaqueDependencyFailures(handle, nativeErrors, managedErrors, batchIds, failures);
                     }
                 }
             }
             finally { Exit(); }
+        }
+
+        // 收集一个原生组合 state 的传递依赖（C# 块缺失或子项本身是 C# 不明的原生组合）。
+        private static void CollectOpaqueDependencyFailures(IntPtr handle, bool nativeErrors, bool managedErrors,
+            List<ulong> batchIds, List<ExceptionDispatchInfo> failures)
+        {
+            if (!NativeJobCore.TryCollectDependencyHandles(handle, out IntPtr[] children)) return;
+            try
+            {
+                for (int i = 0; i < children.Length; i++)
+                {
+                    IntPtr child = children[i];
+                    if (nativeErrors && NativeJobCore.TakeCompletedError(child) is Exception failure)
+                        failures.Add(ExceptionDispatchInfo.Capture(failure));
+                    if (managedErrors)
+                    {
+                        ulong id = NativeJobCore.JobSystem_GetDiagnosticBatchId(child);
+                        if (id != 0) batchIds.Add(id);
+                    }
+                }
+            }
+            finally
+            {
+                // TryCollectDependencyHandles 为每个返回项取了一个原生引用。
+                for (int i = 0; i < children.Length; i++)
+                    if (children[i] != IntPtr.Zero) NativeJobCore.JobSystem_ReleaseHandle(children[i]);
+            }
         }
 
         private static bool HasUnobservedFailureLocked(NativeJobHandle token, IntPtr handle, bool checkNativeErrors)
@@ -255,12 +291,6 @@ namespace EntJoy.JobSystem
                 Enter();
                 try
                 {
-                    // 关停期必须显式失败：返回 default 会让调用方拿到"无依赖"的假句柄，
-                    // 依赖被静默丢弃、下游作业越过依赖提前执行（与 Create 的关停语义一致）。
-                    if (!_accepting)
-                        throw new ObjectDisposedException(
-                            nameof(JobScheduler),
-                            "The job scheduler has been shut down; the dependencies were not combined.");
                     for (int i = 0; i < length; i++)
                     {
                         NativeJobHandle token = jobs.IsEmpty ? native[i] : jobs[i]._nativeHandle;
@@ -285,7 +315,7 @@ namespace EntJoy.JobSystem
                     if (combined == IntPtr.Zero)
                         throw new InvalidOperationException(
                             "A dependency handle is no longer valid; the dependencies were not combined.");
-                    NativeJobHandle result = CreateLocked(combined, block);
+                    NativeJobHandle result = CreateLocked(combined, block, !_accepting);
                     combined = IntPtr.Zero;
                     block = null;
                     return result;
@@ -455,20 +485,43 @@ namespace EntJoy.JobSystem
         internal static void SetAccepting(bool accepting)
         {
             Enter();
-            try { _accepting = accepting; }
+            try
+            {
+                _accepting = accepting;
+                if (accepting)
+                {
+                    // 新一次调度器生命周期：上一轮关停竞态保留的句柄重新纳入清扫范围。
+                    for (Page* page = _pages; page != null; page = page->Next)
+                    {
+                        var slots = (Slot*)((byte*)page + PageHeaderSize);
+                        for (int i = 0; i < SlotsPerPage; i++)
+                            slots[i].PreserveOnShutdown = false;
+                    }
+                }
+            }
             finally { Exit(); }
         }
 
         // 槽位页为进程内高水位缓存，关闭并排空后仍保留地址，以便旧副本安全失效。
         internal static void ReleaseAll()
         {
-            for (Page* page = _pages; page != null; page = page->Next)
+            // 与 Create/Duplicate/Combine 共用 _gate：快照之后新建的 token 不会被本轮清扫吞掉；
+            // 快照内的槽仍被本线程/调用方持有，槽未被放回 _free，不会被复用。
+            var toRelease = new List<NativeJobHandle>();
+            Enter();
+            try
             {
-                var slots = (Slot*)((byte*)page + PageHeaderSize);
-                for (int i = 0; i < SlotsPerPage; i++)
-                    if (slots[i].Handle != IntPtr.Zero)
-                        Release(new NativeJobHandle((IntPtr)(slots + i), slots[i].Generation));
+                for (Page* page = _pages; page != null; page = page->Next)
+                {
+                    var slots = (Slot*)((byte*)page + PageHeaderSize);
+                    for (int i = 0; i < SlotsPerPage; i++)
+                        if (slots[i].Handle != IntPtr.Zero && !slots[i].PreserveOnShutdown)
+                            toRelease.Add(new NativeJobHandle((IntPtr)(slots + i), slots[i].Generation));
+                }
             }
+            finally { Exit(); }
+            for (int i = 0; i < toRelease.Count; i++)
+                Release(toRelease[i]);
         }
     }
 }

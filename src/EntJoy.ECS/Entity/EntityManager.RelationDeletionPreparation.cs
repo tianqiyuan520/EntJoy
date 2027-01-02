@@ -39,7 +39,14 @@ namespace EntJoy.ECS
             var arch = info.Archetype;
             foreach (var type in arch.Types)
             {
-                if (type.IsDisposable) continue;
+                if (type.IsDisposable)
+                {
+                    // Disposable resources may already be (or soon be) released. Deliver a zeroed
+                    // logical value so subscribers are notified without observing dangling handles.
+                    if (_observers.TryGetValue(type.Id, out var disposableRegistry) && disposableRegistry.Destroyed.Count != 0)
+                        notifications.Add(new RelationNotification(entity, type.Id, ObserverEvents.Destroyed, new byte[type.Size]));
+                    continue;
+                }
                 int column = arch.GetComponentTypeIndex(type);
                 var chunk = arch.ChunkListInternal[info.ChunkIndex];
                 if (type.IsManagedShared)

@@ -2,7 +2,7 @@
 
 关系表达“谁指向谁”。例如：苹果指向背包，表示苹果放在这个背包里。
 
-启用 [SnapshotRuntimeExample](../08_ECS/Demos/World/SnapshotRuntimeExample.cs) 的 `Main` 可验证关系快照和组克隆时的端点重映射。以下是单目标、多目标、原生访问和关系生命周期的建模参考。
+本目录源码当前整体为注释状态，不参与 `EntJoySample` 构建；[SnapshotRuntimeExample](../08_ECS/Demos/World/SnapshotRuntimeExample.cs) 等关联源码同样是参考源码。以下是单目标、多目标、原生访问和关系生命周期的建模参考；关系与快照的可运行验证由 `tests/EntJoy.ECS.Tests` 覆盖。
 
 ## 1. 物品放进背包
 

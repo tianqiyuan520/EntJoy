@@ -75,6 +75,7 @@ namespace EntJoy.JobSystem
         private static void ApplyDefaultPresets()
         {
             ConfigureBoolPreset("ENTJOY_JOB_COST_CACHE", NativeJobScheduler.JobCostCacheEnabled);
+            ConfigureBoolPreset("ENTJOY_MAIN_ASSIST", false);
         }
 
         private static void ApplyJobConfigPresets(JobConfig config)

@@ -56,6 +56,10 @@ namespace NativeTranspiler.Analyzer
                 case ulong u:
                     return FormatConstant(u);
                 case uint _:
+                    // C# 的十进制无后缀字面量在 int.MaxValue 之上是 uint；C++ 在 LLP64 下会把同样
+                    // 的十进制字面量选成 64 位 long long，必须显式加 u 固定为 32 位无符号。
+                    if (sourceText.EndsWith("u", StringComparison.OrdinalIgnoreCase)) return sourceText;
+                    return sourceText + "u";
                 case int _:
                 case short _:
                 case ushort _:

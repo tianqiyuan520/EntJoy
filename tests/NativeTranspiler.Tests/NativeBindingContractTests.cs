@@ -13,6 +13,33 @@ namespace NativeTranspiler.Tests;
 public class NativeBindingContractTests
 {
     [Fact]
+    public void NativeSchedulingBindings_RejectMixedBackendDependencies()
+    {
+        var parallel = GeneratorHarness.EmitFor(@"
+using NativeTranspiler;
+using EntJoy.JobSystem;
+using EntJoy.Collections;
+[NativeTranspile] public struct DependencyJob : IJobParallelFor
+{
+    public NativeArray<int> Values;
+    public void Execute(int index) { Values[index] = index; }
+}");
+        Assert.DoesNotContain(parallel.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
+        Assert.Contains("dependsOn.ValidateScheduleDependency(nativeBackend: true);", parallel.Bindings);
+
+        var chunk = GeneratorHarness.EmitFor(@"
+using NativeTranspiler;
+using EntJoy.JobSystem;
+using EntJoy.ECS;
+[NativeTranspile] public struct DependencyChunkJob : IJobChunk
+{
+    public void Execute(ArchetypeChunk chunk, in ChunkEnabledMask mask) { }
+}");
+        Assert.DoesNotContain(chunk.Diagnostics, d => d.Severity == DiagnosticSeverity.Error);
+        Assert.Contains("dependsOn.ValidateScheduleDependency(nativeBackend: true);", chunk.Bindings);
+    }
+
+    [Fact]
     public void SameNameJobsInDifferentNamespaces_HaveDistinctBindingIdentifiers()
     {
         const string source = @"

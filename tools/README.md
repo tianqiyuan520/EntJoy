@@ -27,7 +27,7 @@ CI 命令以工作流为准，Windows 原生路径需要对应 MSVC/CMake 工具
 |---|---|---|
 | [EcsComparison](EcsComparison) | 与 Arch、Unity/原生实现的遍历、过滤、步长和结构变更对照 | `EcsComparison.csproj`、各 `*.ps1`、原生/Unity 子目录 |
 | [InspectorE2E](InspectorE2E/README.md) | 只读 Inspector 浏览器端到端验证 | `InspectorE2E.csproj`；配合 `tests/InspectorE2E/inspector-e2e.mjs` |
-| [JobLibsBenchmark](JobLibsBenchmark/README.md) | 与第三方 Job 库对照 | 需本地准备完整工程/依赖；仓库只跟踪部分源码 |
+| [JobLibsBenchmark](JobLibsBenchmark) | 与第三方 Job 库对照 | 需本地准备完整工程/依赖；仓库只跟踪部分源码 |
 | [JobSubmitBench](JobSubmitBench/JobSubmitBench.csproj) | 提交路径微基准 | 项目文件 |
 | [JobSystemPerfBench](JobSystemPerfBench) | 原生调度器原语性能夹具 | `CMakeLists.txt` |
 | [perf-guard](perf-guard/perf-guard.ps1) | 配对性能门禁脚本与[基线](perf-guard/baseline.json) | 按需运行；是否属于发布门禁看当前工作流 |

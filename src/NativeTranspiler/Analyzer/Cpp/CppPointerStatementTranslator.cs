@@ -24,9 +24,11 @@ namespace NativeTranspiler.Analyzer
         protected readonly HashSet<ISymbol> _pointerParameterSymbols = new(SymbolEqualityComparer.Default);
         protected readonly HashSet<ISymbol> _nativeArrayListSymbols = new(SymbolEqualityComparer.Default);
         protected readonly HashSet<ISymbol> _nativeListSymbols = new(SymbolEqualityComparer.Default);
+        private readonly Dictionary<ISymbol, string> _nativeArrayAliases = new(SymbolEqualityComparer.Default);
         private readonly HashSet<ISymbol> _boundSymbols = new(SymbolEqualityComparer.Default);
         private readonly Dictionary<SwitchStatementSyntax, string> _patternSwitchExitLabels = new();
         private int _patternSwitchExitCounter;
+        internal string PatternSwitchLabelScope { get; set; } = "";
         private readonly bool _enableLoopReduction;
         private readonly bool _contextScalarFieldsByReference;
         protected virtual bool EmitLoopUnrollHints => true;
@@ -149,6 +151,44 @@ namespace NativeTranspiler.Analyzer
             => expression.SyntaxTree != _semanticModel.SyntaxTree
                 || SymbolHelper.GetBoundSymbol(_semanticModel, expression) is ISymbol symbol && _boundSymbols.Contains(symbol);
 
+        protected string? NativeArrayStorageName(ExpressionSyntax? expression)
+        {
+            if (expression == null) return null;
+            var symbol = SymbolHelper.GetBoundSymbol(_semanticModel, expression);
+            if (symbol == null) return null;
+            if (_nativeArrayListSymbols.Contains(symbol))
+                return SimpleMemberName(expression) ?? symbol.Name;
+            return _nativeArrayAliases.TryGetValue(symbol, out var root) ? root : null;
+        }
+
+        protected override void TranslateLocalDeclaration(LocalDeclarationStatementSyntax localDecl)
+        {
+            var aliases = new List<(ISymbol Local, string Root)>();
+            bool allAliases = true;
+            foreach (var variable in localDecl.Declaration.Variables)
+            {
+                var type = _semanticModel.GetTypeInfo(localDecl.Declaration.Type).Type;
+                var local = _semanticModel.GetDeclaredSymbol(variable) as ILocalSymbol;
+                string? root = variable.Initializer?.Value is { } initializer
+                    ? NativeArrayStorageName(initializer) : null;
+                if (type == null || local == null || root == null
+                    || !NativeTranspiler.IsEntJoyContainerNamed(type, Config.NativeArray))
+                {
+                    allAliases = false;
+                    break;
+                }
+                aliases.Add((local, root));
+            }
+            if (allAliases && aliases.Count > 0)
+            {
+                foreach (var (local, root) in aliases) _nativeArrayAliases[local] = root;
+                AppendIndent();
+                _builder.AppendLine("// native array alias resolved to its source view");
+                return;
+            }
+            base.TranslateLocalDeclaration(localDecl);
+        }
+
         protected override void TranslateIdentifier(IdentifierNameSyntax identifier)
         {
             string name = identifier.Identifier.Text;
@@ -158,6 +198,11 @@ namespace NativeTranspiler.Analyzer
             if (symbol != null && _nativeArrayListSymbols.Contains(symbol))
             {
                 _builder.Append(ContextScalarFieldsByReference ? NativeArrayViewAccess.View(name) : name);
+                return;
+            }
+            if (symbol != null && _nativeArrayAliases.TryGetValue(symbol, out var aliasRoot))
+            {
+                _builder.Append(ContextScalarFieldsByReference ? NativeArrayViewAccess.View(aliasRoot) : aliasRoot);
                 return;
             }
             if (symbol != null && _nativeListSymbols.Contains(symbol))
@@ -181,9 +226,18 @@ namespace NativeTranspiler.Analyzer
         protected override void TranslateAssignment(AssignmentExpressionSyntax assignment)
         {
             string op = assignment.OperatorToken.Text;
+            if (assignment.Left is IdentifierNameSyntax aliasTarget
+                && SymbolHelper.GetBoundSymbol(_semanticModel, aliasTarget) is { } aliasSymbol
+                && _nativeArrayAliases.ContainsKey(aliasSymbol))
+            {
+                AppendIndent();
+                _builder.AppendLine($"/*{UnsupportedMarkers.Stmt}ArrayAliasReassignment*/");
+                return;
+            }
             if (op == "=" && assignment.Right.IsKind(SyntaxKind.DefaultLiteralExpression)
-                && SimpleMemberName(assignment.Left) is { } defaultedField
-                && IsNativeArrayMember(assignment.Left) && ContextScalarFieldsByReference)
+                && NativeArrayStorageName(assignment.Left) is { } defaultedField
+                && SymbolHelper.GetBoundSymbol(_semanticModel, assignment.Left) is IFieldSymbol
+                && ContextScalarFieldsByReference)
             {
                 _builder.Append(NativeArrayViewAccess.View(defaultedField)).Append(" = {};");
                 return;
@@ -205,10 +259,11 @@ namespace NativeTranspiler.Analyzer
                     _builder.Append("auto __ej_rhs = ").Append(rhs)
                         .Append("; return entjoy_unsigned_right_shift_assign(__ej_target, __ej_rhs); }())");
                 }
-                else if (op == "%=")
+                else if (op is "/=" or "%=")
                 {
                     _builder.Append("auto __ej_rhs = ").Append(rhs)
-                        .Append("; return entjoy_mod_assign(__ej_target, __ej_rhs); }())");
+                        .Append("; return ").Append(op == "/=" ? "entjoy_div_assign" : "entjoy_mod_assign")
+                        .Append("(__ej_target, __ej_rhs); }())");
                 }
                 else
                 {
@@ -225,11 +280,12 @@ namespace NativeTranspiler.Analyzer
                 _builder.Append("entjoy_unsigned_right_shift_assign(").Append(left).Append(", ").Append(right).Append(")");
                 return;
             }
-            if (op == "%=")
+            if (op is "/=" or "%=")
             {
                 string left = CaptureExpression(assignment.Left);
                 string right = CaptureExpression(assignment.Right);
-                _builder.Append("entjoy_mod_assign(").Append(left).Append(", ").Append(right).Append(")");
+                _builder.Append(op == "/=" ? "entjoy_div_assign" : "entjoy_mod_assign")
+                    .Append("(").Append(left).Append(", ").Append(right).Append(")");
                 return;
             }
             if (assignment.Left is IdentifierNameSyntax id)
@@ -309,8 +365,8 @@ namespace NativeTranspiler.Analyzer
             var collectionType = _semanticModel.GetTypeInfo(forEach.Expression).Type;
             if (collectionType == null
                 || !NativeTranspiler.IsEntJoyContainerNamed(collectionType, Config.NativeArray)) return false;
-            string fieldName = SimpleMemberName(forEach.Expression);
-            if (fieldName == null || !IsNativeArrayMember(forEach.Expression)) return false;
+            string? fieldName = NativeArrayStorageName(forEach.Expression);
+            if (fieldName == null) return false;
             var elementType = _semanticModel.GetTypeInfo(forEach.Type).Type;
             if (elementType == null || elementType.TypeKind == TypeKind.Error) return false;
             string elementCpp = NativeTranspiler.MapCSharpTypeToCpp(elementType);

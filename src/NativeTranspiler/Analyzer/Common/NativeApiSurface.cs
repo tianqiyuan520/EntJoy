@@ -86,6 +86,8 @@ namespace NativeTranspiler.Analyzer.Common
             ["EntJoy.Mathematics.math.floor"] = ApiKind.EntJoyMath,
             ["EntJoy.Mathematics.math.ceil"] = ApiKind.EntJoyMath,
             ["EntJoy.Mathematics.math.distancesq"] = ApiKind.EntJoyMath,
+            ["EntJoy.Mathematics.math.asuint"] = ApiKind.EntJoyMath,
+            ["EntJoy.Mathematics.math.hash"] = ApiKind.EntJoyMath,
 
             ["EntJoy.Collections.UnsafeUtility.ArrayElementAsRef"] = ApiKind.UnsafeUtility,
             ["EntJoy.Hint.Likely"] = ApiKind.Hint,

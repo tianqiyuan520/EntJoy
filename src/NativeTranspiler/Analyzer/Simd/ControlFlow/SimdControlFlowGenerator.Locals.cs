@@ -41,7 +41,12 @@ namespace NativeTranspiler.Analyzer
 
                 // Varying or Reduction
                 string varType = GetSIMDTypeString(info.CppType);
-                if (varType == null) continue;
+                if (varType == null)
+                {
+                    if (IsUnsupportedBuiltinScalarType(info.CppType))
+                        AppendLine($"/*{UnsupportedMarkers.Expr}SIMD_UnsupportedVaryingType*/ 0;");
+                    continue;
+                }
 
                 // Default construct: all variables are immediately overwritten
                 // (v_q=gather, v_cell=convert, v_bestDistSq=max, etc.)
@@ -58,6 +63,10 @@ namespace NativeTranspiler.Analyzer
                 }
             }
         }
+
+        private static bool IsUnsupportedBuiltinScalarType(string cppType)
+            => cppType is "long long" or "unsigned long long" or "long" or "unsigned long"
+                or "intptr_t" or "uintptr_t";
 
         // Uniform Broadcast Hoisting (generic, no hardcoded field names)
 
@@ -134,6 +143,28 @@ namespace NativeTranspiler.Analyzer
         /// <summary>初始化式是否是钳位表达式（clamp / min(max(…), …)）：这类索引已保证在界内，后续 gather 不再钳位。</summary>
         private void GenerateLocalDeclaration(LocalDeclarationStatementSyntax stmt)
         {
+            var declaredType = SymbolHelper.GetBoundType(_semanticModel, stmt.Declaration.Type)?.SpecialType ?? SpecialType.None;
+            if (declaredType is not (SpecialType.System_Int64 or SpecialType.System_UInt64
+                or SpecialType.System_IntPtr or SpecialType.System_UIntPtr))
+            {
+                foreach (var declaredVariable in stmt.Declaration.Variables)
+                {
+                    if (SourceSyntax.Original(_semanticModel, declaredVariable) is VariableDeclaratorSyntax sourceVariable
+                        && _semanticModel.GetDeclaredSymbol(sourceVariable) is ILocalSymbol local
+                        && local.Type.SpecialType is (SpecialType.System_Int64 or SpecialType.System_UInt64
+                            or SpecialType.System_IntPtr or SpecialType.System_UIntPtr))
+                    {
+                        declaredType = local.Type.SpecialType;
+                        break;
+                    }
+                }
+            }
+            if (declaredType is (SpecialType.System_Int64 or SpecialType.System_UInt64
+                or SpecialType.System_IntPtr or SpecialType.System_UIntPtr))
+            {
+                AppendLine($"/*{UnsupportedMarkers.Expr}SIMD_Int64Local*/ 0;");
+                return;
+            }
             foreach (var variable in stmt.Declaration.Variables)
             {
                 string name = variable.Identifier.Text;
@@ -164,7 +195,11 @@ namespace NativeTranspiler.Analyzer
                 if (_varAnalyzer.TryGetVariable(variable, out var info) && info.Kind >= VarKind.Varying)
                 {
                     string varType = GetSIMDTypeString(info.CppType);
-                    if (varType == null) continue;
+                    if (varType == null)
+                    {
+                        AppendLine($"/*{UnsupportedMarkers.Expr}SIMD_UnsupportedVaryingType*/ 0;");
+                        continue;
+                    }
 
                     if (variable.Initializer != null)
                     {

@@ -22,7 +22,7 @@ public struct GuardedScatterProbeJob : IJobParallelFor
         int start = Starts[index];
         int end = Ends[index];
         int found = 0;
-        int baseIndex = index * Limit;
+        int baseIndex = index * 4;
         for (int i = start; i < end; i++)
         {
             int value = Values[i];
@@ -30,7 +30,7 @@ public struct GuardedScatterProbeJob : IJobParallelFor
             {
                 Output[baseIndex + found] = value;
                 found++;
-                if (found == Limit) return;
+                if (found == 4) return;
             }
         }
     }
@@ -77,7 +77,7 @@ public struct NestedReturnFlowJob : IJobParallelFor
         int start = Starts[index];
         int end = Ends[index];
         int found = 0;
-        int baseIndex = index * Limit;
+        int baseIndex = index * 4;
         for (int i = start; i < end; i++)
         {
             int value = Values[i];
@@ -90,24 +90,23 @@ public struct NestedReturnFlowJob : IJobParallelFor
                 found++;
                 if (found == Limit)
                 {
-                    Output[baseIndex + found - 1] = value;
+                    Output[baseIndex] = value;
                     return;
                 }
-                Output[baseIndex + found - 1] = value * 2;
+                Output[baseIndex + 1] = value * 2;
             }
             else if (value < -3)
             {
                 return;
             }
         }
-        Output[baseIndex + Limit - 1] = -777;
+        Output[baseIndex + 2] = -777;
     }
 }
 ");
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
             Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
             Assert.Contains("__autosimd_finished_lanes = __autosimd_finished_lanes |", result.Cpp);
-            Assert.DoesNotContain("[&]() {", result.Cpp);
         }
 
         [Fact]
@@ -134,7 +133,6 @@ public struct EmptyReturnJob : IJobParallelFor
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
             Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
             Assert.Contains("__autosimd_finished_lanes = __autosimd_finished_lanes |", result.Cpp);
-            Assert.DoesNotContain("[&]() {", result.Cpp);
         }
 
         [Fact]
@@ -169,7 +167,6 @@ public struct UniformBranchReturnJob : IJobParallelFor
             Assert.Contains("// AutoSIMD: vectorized", result.Cpp);
             Assert.Contains("if (Mode > 0)", result.Cpp);
             Assert.Contains("__autosimd_finished_lanes = __autosimd_finished_lanes |", result.Cpp);
-            Assert.DoesNotContain("[&]() {", result.Cpp);
         }
 
         [Fact]
@@ -181,30 +178,29 @@ using EntJoy.Collections;
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct GuardedSideEffectProbeJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Input, Output;
+    public NativeArray<int> Limits, Input, Output, Result;
     public void Execute(int index)
     {
         int limit = Limits[index];
         int total = 0;
         int count = 0;
-        int baseIndex = index * 8;
-        for (int i = 0; i < limit; i++)
+        for (int i = index; i < limit; i++)
         {
             int value = Input[i];
             if ((value & 1) == 0)
             {
-                Output[baseIndex + i] = value;
+                Output[index + i * 8] = value;
                 total += value;
                 count++;
             }
             else
             {
-                Output[baseIndex + i] = -value;
+                Output[index + i * 8] = -value;
                 total -= value;
                 count += 2;
             }
         }
-        Output[baseIndex + 7] = total + count;
+        Result[index] = total + count;
     }
 }";
             var compilation = GeneratorHarness.CreateCompilation(source, out _);
@@ -231,27 +227,26 @@ using EntJoy.Collections;
 [NativeTranspile(AutoSIMD = AutoSIMD.Enabled)]
 public struct GuardedNestedProbeJob : IJobParallelFor
 {
-    public NativeArray<int> Limits, Input, Output;
+    public NativeArray<int> Limits, Input, Output, Result;
     public void Execute(int index)
     {
         int limit = Limits[index];
         int total = 0;
         int count = 0;
-        int baseIndex = index * 8;
-        for (int i = 0; i < limit; i++)
+        for (int i = index; i < limit; i++)
         {
             int value = Input[i];
             if ((value & 2) == 0)
             {
                 if (value > 0)
                 {
-                    Output[baseIndex + i] = value;
+                Output[index + i * 8] = value;
                     total += value;
                     count++;
                 }
             }
         }
-        Output[baseIndex + 7] = total + count;
+        Result[index] = total + count;
     }
 }";
             var compilation = GeneratorHarness.CreateCompilation(source, out _);

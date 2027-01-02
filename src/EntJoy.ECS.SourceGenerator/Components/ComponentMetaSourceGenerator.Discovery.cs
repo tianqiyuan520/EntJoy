@@ -43,9 +43,20 @@ namespace EntJoy.ECS.SourceGenerator
             var entries = new List<FieldEntry>();
             CollectFields(typeSymbol, "", entries);
 
+            var diagnostics = new List<Diagnostic>();
+            if (!typeSymbol.AllInterfaces.Any(i => i.ToDisplayString() == "System.IDisposable")
+                && !typeSymbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == Config.ECSComponentLifecycleAttributeFullName))
+            {
+                var resourceFields = new List<string>();
+                CollectResourceFields(typeSymbol, "", resourceFields, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default));
+                if (resourceFields.Count != 0)
+                    diagnostics.Add(Diagnostic.Create(EJ2036, declaration.Identifier.GetLocation(),
+                        typeSymbol.Name, string.Join(", ", resourceFields)));
+            }
+
             string fullName = typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
             ulong layoutHash = ComputeLayoutHash(typeSymbol);
-            return new MetaResult
+            var result = new MetaResult
             {
                 HintName = $"{HintNames.Sanitize(fullName)}_Meta.g.cs",
                 Source = Generate(typeSymbol, fullName, entries, layoutHash),
@@ -53,6 +64,41 @@ namespace EntJoy.ECS.SourceGenerator
                 LayoutTypeName = fullName,
                 AssemblyName = context.SemanticModel.Compilation.AssemblyName ?? "",
             };
+            result.Diagnostics.AddRange(diagnostics);
+            return result;
+        }
+
+        private static void CollectResourceFields(ITypeSymbol type, string prefix,
+            List<string> fields, HashSet<ITypeSymbol> visited)
+        {
+            foreach (var member in type.GetMembers())
+            {
+                if (member is not IFieldSymbol field || field.IsStatic || field.IsConst || !field.CanBeReferencedByName
+                    || field.IsImplicitlyDeclared || field.Type is IPointerTypeSymbol)
+                    continue;
+                string path = prefix.Length == 0 ? field.Name : prefix + "." + field.Name;
+                if (IsResourceType(field.Type, visited))
+                {
+                    fields.Add(path);
+                    continue;
+                }
+                if (field.Type.TypeKind == TypeKind.Struct && field.Type.SpecialType == SpecialType.None)
+                    CollectResourceFields(field.Type, path, fields, visited);
+            }
+        }
+
+        private static bool IsResourceType(ITypeSymbol type, HashSet<ITypeSymbol> visited)
+        {
+            if (type.AllInterfaces.Any(i => i.ToDisplayString() == "System.IDisposable")) return true;
+            string name = type.ToDisplayString();
+            if (name.StartsWith("EntJoy.Collections.", StringComparison.Ordinal)
+                && type.Name is "NativeList" or "NativeArray" or "NativeHashMap" or "NativeHashSet"
+                    or "NativeQueue" or "NativeRingQueue" or "NativeReference" or "UnsafeList")
+                return true;
+            if (!type.IsValueType || type.SpecialType != SpecialType.None || !visited.Add(type)) return false;
+            foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
+                if (!field.IsStatic && !field.IsConst && IsResourceType(field.Type, visited)) return true;
+            return false;
         }
 
 

@@ -21,7 +21,7 @@
 
 ## 发布与安装
 
-四个包同步发布；当前仓库版本为 **1.0.2**，版本由 [EntJoyVersion](src/Directory.Build.props) 统一管理。
+四个包同步发布；当前仓库版本为 **1.0.3**（1.0.3 起 `SharedBlob<T>.Value` 由 `ref T` 改为按值返回，属源/二进制不兼容变更），版本由 [EntJoyVersion](src/Directory.Build.props) 统一管理。
 
 | 包 | NuGet |
 | --- | --- |
@@ -40,7 +40,7 @@
 dotnet add package EntJoy.ECS
 ```
 
-项目使用 `net8.0` 并启用 `AllowUnsafeBlocks`。普通 C# Job 使用包内预编译运行时，无需本地 C++ 工具链；原生转译需要 CMake + MSVC 或 ClangCL，ISPC 后端还需 Intel ISPC。
+项目目标框架为 `net8.0` 并启用 `AllowUnsafeBlocks`。源码构建使用的 SDK 由仓库根 `global.json` 固定为 .NET 9（分析器包仍引用 Roslyn 4.14）。普通 C# Job 使用包内预编译运行时，无需本地 C++ 工具链；原生转译需要 CMake + MSVC 或 ClangCL，ISPC 后端还需 Intel ISPC。
 
 源码接入与构建配置见[使用指南](docs/public/Native-Jobs-Guide.md)。
 
@@ -107,21 +107,22 @@ foreach (var item in world.Query<Position, Velocity>())
 [NativeTranspiler.NativeTranspile(Target = NativeTranspiler.BackendTarget.Cpp)]
 ```
 
-改为 `BackendTarget.Ispc` 使用 ISPC。完整的数组与 ECS 转译示例见 [NativeTranspiler Sample](samples/EntJoySample/03_NativeTranspiler)。
+改为 `BackendTarget.Ispc` 使用 ISPC。转译的 API 与边界见 [Native Jobs 指南](docs/public/Native-Jobs-Guide.md)；样例源码中的转译示例当前为注释参考，可运行验证见 [NativeTranspilerFixture](tools/NativeTranspilerFixture)。
 
 ## Sample 导航
 
-在仓库根目录构建后运行 `dotnet bin/EntJoySample.dll runtime`，可验证调度依赖、查询、快照、实体定位、容器和数学。托管与原生构建命令见 [EntJoySample](samples/EntJoySample/README.md#构建与运行)。
+默认入口是 26 号 `MultiComponentBatchSample`；18 号（原生文本）与 25 号（Required Components）也可运行。三者均为托管路径，构建与运行命令见 [EntJoySample](samples/EntJoySample/README.md#构建与运行)。`01`–`17`、`19`–`24` 的源码当前整体为注释状态，不参与构建、不在 CI 运行，仅作参考；原生路径验证使用 `tools/NativeTranspilerFixture`。
 
 | Sample | 内容 |
 | --- | --- |
-| [JobSystem](samples/EntJoySample/01_JobSystem) | 调度、依赖、并行读写检查与 Profiler |
-| [ECS Job](samples/EntJoySample/02_IJobChunkECS) | Chunk / Entity Job 与移动对比 |
-| [NativeTranspiler](samples/EntJoySample/03_NativeTranspiler) | C++ / ISPC 与 AutoSIMD |
-| [Collections](samples/EntJoySample/04_NativeCollections) | 原生容器与原子操作 |
-| [ECS](samples/EntJoySample/08_ECS) | 查询、System、事件、关系与快照 |
-| [Native Execution](samples/EntJoySample/15_NativeExecution/README.md) | 原生执行、依赖与列视图 |
-| [全部 Sample](samples/EntJoySample/README.md) | 可运行场景、专题源码与构建方式 |
+| [JobSystem](samples/EntJoySample/01_JobSystem) | 参考：调度、依赖、并行读写检查与 Profiler |
+| [ECS Job](samples/EntJoySample/02_IJobChunkECS) | 参考：Chunk / Entity Job 与移动对比 |
+| [NativeTranspiler](samples/EntJoySample/03_NativeTranspiler) | 参考：C++ / ISPC 与 AutoSIMD |
+| [Collections](samples/EntJoySample/04_NativeCollections) | 参考：原生容器与原子操作 |
+| [ECS](samples/EntJoySample/08_ECS) | 参考：查询、System、事件、关系与快照 |
+| [Native Execution](samples/EntJoySample/15_NativeExecution/README.md) | 参考：原生执行、依赖与列视图 |
+| [18 原生文本](samples/EntJoySample/18_NativeText/README.md) · [25 Required Components](samples/EntJoySample/25_RequiredComponents/README.md) · [26 多组件批次](samples/EntJoySample/26_MultiComponentBatch/README.md) | 可运行（CI 冒烟覆盖） |
+| [全部 Sample](samples/EntJoySample/README.md) | 可运行状态、专题源码与构建方式 |
 
 ## Tests 与 Tools
 
@@ -135,6 +136,7 @@ foreach (var item in world.Query<Position, Velocity>())
 | [NativeDll.Tests](tests/NativeDll.Tests) | C++ 调度、队列、唤醒与生命周期 |
 | [NativeTranspiler.Tests](tests/NativeTranspiler.Tests/README.md) | 生成代码与诊断 |
 | [HotReload.Tests](tests/HotReload.Tests) | 热重载契约 |
+| [JobConfigPrecedence](tests/JobConfigPrecedence/README.md) · [QueryCrossAssembly](tests/QueryCrossAssembly/README.md) | 配置优先级契约（Windows 原生腿）与跨程序集查询面 |
 | [JobsOnlyTranspilerCheck](tests/JobsOnlyTranspilerCheck) | 无 ECS 依赖的转译检查 |
 | [NuGetConsumer](tests/NuGetConsumer) · [NuGetJobsConsumer](tests/NuGetJobsConsumer) | 包消费与原生执行 |
 | [DocLinksCheck](tests/DocLinksCheck) | 文档链接与锚点 |
@@ -149,7 +151,7 @@ foreach (var item in world.Query<Position, Velocity>())
 
 ## 注意事项
 
-- 当前 NuGet 原生包仅提供 **Windows x64**；托管测试在 Windows / Linux 运行，不代表原生包支持所有平台。
+- NuGet 原生包同时提供 **Windows x64** 与 **Windows ARM64**；托管测试在 Windows / Linux 运行，不代表原生包支持所有平台。
 - Job 完成后才能读写或释放其占用的数据；结构变化前完成相关 Job，任务顺序通过 `JobHandle` 表达。
 - Job 按值复制；携带托管对象引用时，对象的并发访问仍由调用方保证。
 - NativeTranspiler 支持 C# 子集，原生 Job 使用受支持的非托管数据与 API。边界见[转译诊断](docs/public/NativeTranspiler-Boundaries-and-Diagnostics.md)。

@@ -21,8 +21,9 @@ namespace EntJoy {
 		};
 
 		// 原生容器按标签调用托管分配器；回调存储由 NativeDll 共享。
-		using PersistentAllocCallback = void* (*)(int32_t size);
-		using PersistentFreeCallback  = void  (*)(void* ptr);
+		// 分配回调接收字节数与元素对齐（alignof(T)）并写出 owner token；释放回调回传同一 token。
+		using PersistentAllocCallback = void* (*)(int32_t size, int32_t alignment, uint64_t* outOwnerToken);
+		using PersistentFreeCallback  = void  (*)(void* ptr, uint64_t ownerToken);
 
 		// 本头自足导出宏：NativeContainers.h 会被生成代码（NativeTranspiled）直接 include，
 		// 彼处不定义 JOB_API，故不能依赖 Exports.h，需在此声明本地宏按编译方切换导出/导入。
@@ -106,6 +107,7 @@ namespace EntJoy {
 			int32_t Capacity;             // 容量
 			EntJoy::Collections::Allocator Allocator; // 分配器类型
 			uint32_t BufferVersion = 1;
+			uint64_t AllocationToken = 0; // 分配器 owner token；Temp 分配为 0
 
 			// 辅助方法
 			T* data() const { return Ptr; }
@@ -134,14 +136,19 @@ namespace EntJoy {
 				PersistentAllocCallback alloc = EntJoy_GetAllocatorAlloc(Allocator);
 				PersistentFreeCallback fre = EntJoy_GetAllocatorFree(Allocator);
 				if (!alloc || !fre) FailFast();
-				T* newPtr = static_cast<T*>(alloc(static_cast<int32_t>(bytes)));
-				if (!newPtr) FailFast();
+				constexpr int32_t alignment = static_cast<int32_t>(alignof(T));
+				uint64_t newToken = 0;
+				T* newPtr = static_cast<T*>(alloc(static_cast<int32_t>(bytes), alignment, &newToken));
+				if (!newPtr ||
+					reinterpret_cast<uintptr_t>(newPtr) % static_cast<uintptr_t>(alignof(T)) != 0)
+					FailFast();
 				if (Ptr) {
 					if (Length > 0) std::memcpy(newPtr, Ptr, static_cast<size_t>(Length) * sizeof(T));
-					fre(Ptr);
+					fre(Ptr, AllocationToken);
 				}
 				Ptr = newPtr;
 				Capacity = newCapacity;
+				AllocationToken = newToken;
 				++BufferVersion;
 			}
 
@@ -153,14 +160,19 @@ namespace EntJoy {
 				PersistentAllocCallback alloc = EntJoy_GetAllocatorAlloc(Allocator);
 				PersistentFreeCallback fre = EntJoy_GetAllocatorFree(Allocator);
 				if (!alloc || !fre) FailFast();
-				T* newPtr = static_cast<T*>(alloc(static_cast<int32_t>(bytes)));
-				if (!newPtr) FailFast();
+				constexpr int32_t alignment = static_cast<int32_t>(alignof(T));
+				uint64_t newToken = 0;
+				T* newPtr = static_cast<T*>(alloc(static_cast<int32_t>(bytes), alignment, &newToken));
+				if (!newPtr ||
+					reinterpret_cast<uintptr_t>(newPtr) % static_cast<uintptr_t>(alignof(T)) != 0)
+					FailFast();
 				if (Ptr) {
 					if (Length > 0) std::memcpy(newPtr, Ptr, static_cast<size_t>(Length) * sizeof(T));
-					fre(Ptr);
+					fre(Ptr, AllocationToken);
 				}
 				Ptr = newPtr;
 				Capacity = newCapacity;
+				AllocationToken = newToken;
 				++BufferVersion;
 			}
 
@@ -222,19 +234,21 @@ namespace EntJoy {
 				if (Ptr) {
 					PersistentFreeCallback fre = EntJoy_GetAllocatorFree(Allocator);
 					if (!fre) FailFast();
-					fre(Ptr);
+					fre(Ptr, AllocationToken);
 					Ptr = nullptr;
 					Length = 0;
 					Capacity = 0;
+					AllocationToken = 0;
 					++BufferVersion;
 				}
 			}
 		};
-		static_assert(sizeof(UnsafeList<int>) == 24, "UnsafeList layout drift.");
+		static_assert(sizeof(UnsafeList<int>) == 32, "UnsafeList layout drift.");
 		static_assert(offsetof(UnsafeList<int>, Length) == 8, "UnsafeList length offset drift.");
 		static_assert(offsetof(UnsafeList<int>, Capacity) == 12, "UnsafeList capacity offset drift.");
 		static_assert(offsetof(UnsafeList<int>, Allocator) == 16, "UnsafeList allocator offset drift.");
 		static_assert(offsetof(UnsafeList<int>, BufferVersion) == 20, "UnsafeList version offset drift.");
+		static_assert(offsetof(UnsafeList<int>, AllocationToken) == 24, "UnsafeList allocation token offset drift.");
 
 		// The ISPC view reads the live header so aliases observe growth immediately.
 		template<typename View, typename T>

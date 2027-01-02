@@ -70,7 +70,7 @@ public struct HealthyScalarJob : IJob
         }
 
         [Fact]
-        public void WorldSendEventInJob_IsNotRejectedAsReferenceType()
+        public void WorldSendEventInNonChunkJob_IsRejectedWithDedicatedDiagnostic()
         {
             var result = GeneratorHarness.EmitFor(@"
 using NativeTranspiler;
@@ -89,7 +89,8 @@ public struct WorldSendJob : IJob
 
             Assert.False(result.HasDiagnostic("NT006"), GeneratorHarness.Fail(result, "SendEvent 调用链应豁免引用类型检查"));
             Assert.False(result.HasDiagnostic("NT026"), GeneratorHarness.Fail(result, "生成器不应崩溃"));
-            Assert.Contains("WorldSendJob", result.Bindings);
+            Assert.True(result.HasDiagnostic("NT050"), result.DiagnosticSummary);
+            Assert.DoesNotContain("WorldSendJob", result.Bindings);
         }
 
         [Fact]
@@ -116,6 +117,40 @@ public struct EventOverloadJob : IJobChunk
 
             Assert.DoesNotContain(result.Diagnostics, d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
             Assert.Contains("RegisterEventBufferMeta", result.Bindings);
+        }
+
+        [Fact]
+        public void ParallelForSendEvent_IsRejectedWithNT050()
+        {
+            var result = GeneratorHarness.EmitFor(@"
+using NativeTranspiler;
+using EntJoy.JobSystem;
+using EntJoy.ECS;
+using static EntJoy.ECS.SystemAPI;
+public struct ParallelSendEvent { public int Value; }
+[NativeTranspile]
+public struct ParallelSendJob : IJobParallelFor
+{
+    public void Execute(int index) { SendEvent(new ParallelSendEvent { Value = index }); }
+}");
+            Assert.True(result.HasDiagnostic("NT050"), result.DiagnosticSummary);
+            Assert.DoesNotContain("ParallelSendJob", result.Bindings);
+        }
+
+        [Fact]
+        public void StaticSendEvent_IsRejectedWithNT050()
+        {
+            var result = GeneratorHarness.EmitFor(@"
+using NativeTranspiler;
+using EntJoy.ECS;
+using static EntJoy.ECS.SystemAPI;
+public struct StaticSendEvent { public int Value; }
+public static class StaticSendEventProbe
+{
+    [NativeTranspile]
+    public static void Send() { SendEvent(new StaticSendEvent { Value = 1 }); }
+}");
+            Assert.True(result.HasDiagnostic("NT050"), result.DiagnosticSummary);
         }
 
         [Fact]

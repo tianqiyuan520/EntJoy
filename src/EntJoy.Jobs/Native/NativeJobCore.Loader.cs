@@ -137,7 +137,7 @@ namespace EntJoy.JobSystem
             _jobSystem_TakeLastError = (delegate* unmanaged[Cdecl]<byte*, int, int>)takeLastErrorPtr;
         if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_BindBatchName", out IntPtr bindBatchNamePtr))
                 _jobSystem_BindBatchName = (delegate* unmanaged[Cdecl]<byte*, IntPtr, int>)bindBatchNamePtr;
-            _jobSystem_RegisterAllocator = (delegate* unmanaged[Cdecl]<int, delegate* unmanaged[Cdecl]<int, void*>, delegate* unmanaged[Cdecl]<void*, void>, void>)
+            _jobSystem_RegisterAllocator = (delegate* unmanaged[Cdecl]<int, delegate* unmanaged[Cdecl]<int, int, ulong*, void*>, delegate* unmanaged[Cdecl]<void*, ulong, void>, void>)
                 registerAllocatorPtr;
             _jobSystem_Schedule = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, IntPtr, IntPtr>)
                 NativeLibrary.GetExport(dllHandle, "JobSystem_Schedule");
@@ -206,6 +206,8 @@ namespace EntJoy.JobSystem
             }
             _jobSystem_CombineDependencies = (delegate* unmanaged[Cdecl]<IntPtr*, int, IntPtr>)
                 NativeLibrary.GetExport(dllHandle, "JobSystem_CombineDependencies");
+            if (NativeLibrary.TryGetExport(dllHandle, "JobSystem_CollectDependencyHandles", out IntPtr collectDependencyHandles))
+                _jobSystem_CollectDependencyHandles = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr*, int, int>)collectDependencyHandles;
             _jobSystem_GetStats = (delegate* unmanaged[Cdecl]<NativeJobSystemStats*, void>)
                 NativeLibrary.GetExport(dllHandle, "JobSystem_GetStats");
             _jobSystem_GetStatsSize = (delegate* unmanaged[Cdecl]<uint>)

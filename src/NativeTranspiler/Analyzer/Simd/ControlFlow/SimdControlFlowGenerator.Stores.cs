@@ -149,6 +149,8 @@ namespace NativeTranspiler.Analyzer
                 return $"/*{UnsupportedMarkers.Expr}SIMD_ObjectInitializerStore*/ 0";
             VarKind idxKind = _varAnalyzer.ClassifyExpression(indexSyntax ?? assign.Left);
             VarKind rhsKind = _varAnalyzer.ClassifyExpression(assign.Right);
+            if (idxKind < VarKind.Varying)
+                return $"/*{UnsupportedMarkers.Expr}SIMD_NonInjectiveStore*/ 0";
             if (elemType == "double")
             {
                 string value = ToDoubleVector(rhsExpr, assign.Right);
@@ -282,11 +284,13 @@ namespace NativeTranspiler.Analyzer
                         // Normalize to a SIMD expression so per-lane extract works.
                         string rhsSimdExpr;
                         if (rhsKind < VarKind.Varying)
-                            rhsSimdExpr = $"simd_value<{elemType}>{{ {setFnScalar}({rhsExpr}) }}";
+                            rhsSimdExpr = $"simd_value<{(elemType == "unsigned int" ? "int" : elemType)}>{{ {setFnScalar}({rhsExpr}) }}";
                         else
                             rhsSimdExpr = rhsExpr;
-                        string extractExpr = (elemType == "float" && IsInt32Expr(assign.Right))
-                            ? $"static_cast<float>({LaneAt(rhsSimdExpr, "__l")})"
+                        string extractExpr = elemType == "float" && IsInt32Expr(assign.Right)
+                            ? (IsUnsignedInteger(assign.Right)
+                                ? $"static_cast<float>(static_cast<unsigned int>({LaneAt(rhsSimdExpr, "__l")}))"
+                                : $"static_cast<float>({LaneAt(rhsSimdExpr, "__l")})")
                             : LaneAt(rhsSimdExpr, "__l");
                         AppendInlineLaneLoopLine($"{{for(int __l=0;__l<g_simdWidthInt;__l++){{if(!{CppIntegerSemantics.MemberOperand(_currentMask)}.test(__l)) continue;{basePtr}[{LaneAt(idxExpr, "__l")}]={extractExpr};}}}}");
                         return "";
@@ -332,11 +336,13 @@ namespace NativeTranspiler.Analyzer
                         {
                             string rhsSimdExpr;
                             if (rhsKind < VarKind.Varying)
-                                rhsSimdExpr = $"simd_value<{elemType}>{{ {setFnScalar}({rhsExpr}) }}";
+                                rhsSimdExpr = $"simd_value<{(elemType == "unsigned int" ? "int" : elemType)}>{{ {setFnScalar}({rhsExpr}) }}";
                             else
                                 rhsSimdExpr = rhsExpr;
                             string storeValue = elemType == "float" && IsInt32Expr(assign.Right)
-                                ? $"static_cast<float>({LaneAt(rhsSimdExpr, "__l")})"
+                                ? (IsUnsignedInteger(assign.Right)
+                                    ? $"static_cast<float>(static_cast<unsigned int>({LaneAt(rhsSimdExpr, "__l")}))"
+                                    : $"static_cast<float>({LaneAt(rhsSimdExpr, "__l")})")
                                 : LaneAt(rhsSimdExpr, "__l");
                             AppendInlineLaneLoopLine($"{{for(int __l=0;__l<g_simdWidthInt;__l++){{if((~{_returnedMaskVar}).test(__l)){{{basePtr}[{LaneAt(idxExpr, "__l")}]={storeValue};}}}}}}");
                             return "";
@@ -349,7 +355,9 @@ namespace NativeTranspiler.Analyzer
                             return $"{storeFnScalar}({storeBase} + {contOffset}, {setFnScalar}({rhsExpr}))";
                         // int→float 跨类型写回：向量转换 + 向量 store（避免 scatter）
                         if (elemType == "float" && IsInt32Expr(assign.Right))
-                            return $"{storeFn}({storeBase} + {contOffset}, n_cvtepi32_ps({rhsExpr}.v))";
+                            return IsUnsignedInteger(assign.Right)
+                                ? $"{storeFn}({storeBase} + {contOffset}, simd_convert_u32_to_float(simd_value<int>{{ {CppIntegerSemantics.MemberOperand(rhsExpr)}.v }}).v)"
+                                : $"{storeFn}({storeBase} + {contOffset}, n_cvtepi32_ps({rhsExpr}.v))";
                         return $"{storeFn}({storeBase} + {contOffset}, {rhsExpr}.v)";
                     }
 
@@ -502,8 +510,40 @@ namespace NativeTranspiler.Analyzer
             return $"{ArrayData(info.arrName)}[{info.indexExpr}].{fieldName} {op} {rhs}";
         }
 
+        private SpecialType UnderlyingCompoundResultType(AssignmentExpressionSyntax assign)
+        {
+            SyntaxKind binaryKind = assign.Kind() switch
+            {
+                SyntaxKind.AddAssignmentExpression => SyntaxKind.AddExpression,
+                SyntaxKind.SubtractAssignmentExpression => SyntaxKind.SubtractExpression,
+                SyntaxKind.MultiplyAssignmentExpression => SyntaxKind.MultiplyExpression,
+                SyntaxKind.DivideAssignmentExpression => SyntaxKind.DivideExpression,
+                SyntaxKind.ModuloAssignmentExpression => SyntaxKind.ModuloExpression,
+                SyntaxKind.AndAssignmentExpression => SyntaxKind.BitwiseAndExpression,
+                SyntaxKind.OrAssignmentExpression => SyntaxKind.BitwiseOrExpression,
+                SyntaxKind.ExclusiveOrAssignmentExpression => SyntaxKind.ExclusiveOrExpression,
+                SyntaxKind.LeftShiftAssignmentExpression => SyntaxKind.LeftShiftExpression,
+                SyntaxKind.RightShiftAssignmentExpression => SyntaxKind.RightShiftExpression,
+                _ => SyntaxKind.None
+            };
+            if (binaryKind == SyntaxKind.None) return SpecialType.None;
+            var source = SourceSyntax.Original(_semanticModel, assign) as AssignmentExpressionSyntax ?? assign;
+            var binary = SyntaxFactory.BinaryExpression(binaryKind,
+                source.Left.WithoutTrivia(), source.Right.WithoutTrivia());
+            return _semanticModel.GetSpeculativeTypeInfo(source.SpanStart, binary, SpeculativeBindingOption.BindAsExpression)
+                .Type?.SpecialType ?? SpecialType.None;
+        }
+
         private string TranslateAssignment(AssignmentExpressionSyntax assign)
         {
+            if (SymbolHelper.GetBoundType(_semanticModel, assign.Left)?.SpecialType is (SpecialType.System_Int64 or SpecialType.System_UInt64
+                or SpecialType.System_IntPtr or SpecialType.System_UIntPtr))
+                return $"/*{UnsupportedMarkers.Expr}SIMD_Int64Assignment*/ 0";
+            if (!assign.IsKind(SyntaxKind.SimpleAssignmentExpression)
+                && assign.OperatorToken.Text is ("/=" or "%=")
+                && UnderlyingCompoundResultType(assign) is (SpecialType.System_Int64 or SpecialType.System_UInt64
+                    or SpecialType.System_IntPtr or SpecialType.System_UIntPtr))
+                return $"/*{UnsupportedMarkers.Expr}SIMD_Int64CompoundArithmetic*/ 0";
             // UnsafeUtility.ArrayElementAsRef<T>(ptr, i) = value
             //   之前完全无处理 → 原样吐 C#（A4）。
             if (TryGetArrayElementAsRef(assign.Left) is { } asRefTarget)
@@ -633,6 +673,8 @@ namespace NativeTranspiler.Analyzer
             if (assign.Left is IdentifierNameSyntax lhsId
                 && _varAnalyzer.TryGetVariable(lhsId, out var vector) && vector.Kind >= VarKind.Varying)
             {
+                if (GetSIMDTypeString(vector.CppType) == null)
+                    return $"/*{UnsupportedMarkers.Expr}SIMD_UnsupportedVaryingType*/ 0";
                 string value = op == "=" ? rhs : $"{lhs} {op.Substring(0, op.Length - 1)} ({rhs})";
                 return _currentMask.IsAllTrue
                     ? $"{lhs} = {value}" : $"{lhs} = blend({lhs}, {value}, {_currentMask})";

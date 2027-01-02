@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace EntJoy {
 	namespace FastMath {
@@ -78,6 +79,9 @@ namespace EntJoy {
 			float2 operator*(float s) const { return float2(x * s, y * s); }
 			friend float2 operator*(float s, const float2& v) { return v * s; }
 			float2 operator/(float s) const { return float2(x / s, y / s); }
+			friend float2 operator+(float s, const float2& v) { return float2(s + v.x, s + v.y); }
+			friend float2 operator-(float s, const float2& v) { return float2(s - v.x, s - v.y); }
+			friend float2 operator/(float s, const float2& v) { return float2(s / v.x, s / v.y); }
 			float2 operator-() const { return float2(-x, -y); }
 			float2 operator+() const { return *this; }
 
@@ -87,6 +91,15 @@ namespace EntJoy {
 			float2& operator/=(const float2& rhs) { x /= rhs.x; y /= rhs.y; return *this; }
 			float2& operator*=(float s) { x *= s; y *= s; return *this; }
 			float2& operator/=(float s) { x /= s; y /= s; return *this; }
+			float2 operator%(const float2& rhs) const { return float2(std::fmod(x, rhs.x), std::fmod(y, rhs.y)); }
+			float2 operator%(float s) const { return float2(std::fmod(x, s), std::fmod(y, s)); }
+			friend float2 operator%(float s, const float2& v) { return float2(std::fmod(s, v.x), std::fmod(s, v.y)); }
+			float2& operator%=(const float2& rhs) { x = std::fmod(x, rhs.x); y = std::fmod(y, rhs.y); return *this; }
+			float2& operator%=(float s) { x = std::fmod(x, s); y = std::fmod(y, s); return *this; }
+			float2& operator++() { ++x; ++y; return *this; }
+			float2 operator++(int) { float2 previous = *this; ++x; ++y; return previous; }
+			float2& operator--() { --x; --y; return *this; }
+			float2 operator--(int) { float2 previous = *this; --x; --y; return previous; }
 
 			bool operator==(const float2& rhs) const { return x == rhs.x && y == rhs.y; }
 			bool operator!=(const float2& rhs) const { return !(*this == rhs); }
@@ -120,6 +133,24 @@ namespace EntJoy {
 
 			int2& operator+=(const int2& rhs) { x += rhs.x; y += rhs.y; return *this; }
 			int2& operator-=(const int2& rhs) { x -= rhs.x; y -= rhs.y; return *this; }
+			int2 operator/(int s) const { return int2(x / s, y / s); }
+			int2 operator%(const int2& rhs) const { return int2(x % rhs.x, y % rhs.y); }
+			int2 operator%(int s) const { return int2(x % s, y % s); }
+			friend int2 operator+(int s, const int2& v) { return int2(s + v.x, s + v.y); }
+			friend int2 operator-(int s, const int2& v) { return int2(s - v.x, s - v.y); }
+			friend int2 operator/(int s, const int2& v) { return int2(s / v.x, s / v.y); }
+			friend int2 operator%(int s, const int2& v) { return int2(s % v.x, s % v.y); }
+			int2 operator+() const { return *this; }
+			int2& operator*=(const int2& rhs) { x *= rhs.x; y *= rhs.y; return *this; }
+			int2& operator*=(int s) { x *= s; y *= s; return *this; }
+			int2& operator/=(const int2& rhs) { x /= rhs.x; y /= rhs.y; return *this; }
+			int2& operator/=(int s) { x /= s; y /= s; return *this; }
+			int2& operator%=(const int2& rhs) { x %= rhs.x; y %= rhs.y; return *this; }
+			int2& operator%=(int s) { x %= s; y %= s; return *this; }
+			int2& operator++() { ++x; ++y; return *this; }
+			int2 operator++(int) { int2 previous = *this; ++x; ++y; return previous; }
+			int2& operator--() { --x; --y; return *this; }
+			int2 operator--(int) { int2 previous = *this; --x; --y; return previous; }
 
 			bool operator==(const int2& rhs) const { return x == rhs.x && y == rhs.y; }
 			bool operator!=(const int2& rhs) const { return !(*this == rhs); }
@@ -147,6 +178,18 @@ namespace EntJoy {
 			uint2 operator-(const uint2& rhs) const { return uint2(x - rhs.x, y - rhs.y); }
 			uint2 operator*(const uint2& rhs) const { return uint2(x * rhs.x, y * rhs.y); }
 			uint2 operator*(uint32_t s) const { return uint2(x * s, y * s); }
+			uint2 operator/(const uint2& rhs) const { return uint2(x / rhs.x, y / rhs.y); }
+			uint2 operator%(const uint2& rhs) const { return uint2(x % rhs.x, y % rhs.y); }
+			uint2& operator+=(const uint2& rhs) { x += rhs.x; y += rhs.y; return *this; }
+			uint2& operator-=(const uint2& rhs) { x -= rhs.x; y -= rhs.y; return *this; }
+			uint2& operator*=(const uint2& rhs) { x *= rhs.x; y *= rhs.y; return *this; }
+			uint2& operator*=(uint32_t s) { x *= s; y *= s; return *this; }
+			uint2& operator/=(const uint2& rhs) { x /= rhs.x; y /= rhs.y; return *this; }
+			uint2& operator%=(const uint2& rhs) { x %= rhs.x; y %= rhs.y; return *this; }
+			uint2& operator++() { ++x; ++y; return *this; }
+			uint2 operator++(int) { uint2 previous = *this; ++x; ++y; return previous; }
+			uint2& operator--() { --x; --y; return *this; }
+			uint2 operator--(int) { uint2 previous = *this; --x; --y; return previous; }
 
 			bool operator==(const uint2& rhs) const { return x == rhs.x && y == rhs.y; }
 			bool operator!=(const uint2& rhs) const { return !(*this == rhs); }
@@ -167,6 +210,30 @@ namespace EntJoy {
 			&& std::is_standard_layout_v<uint2>);
 		static_assert(std::is_trivially_copyable_v<float2> && std::is_trivially_copyable_v<int2>
 			&& std::is_trivially_copyable_v<uint2>);
+
+		// C# 的隐式转换允许标量在左：float/int/uint→float2（故 2f % v、1 / v、2 * v 合法），
+		// int→int2（故 1 / v、2 % v 合法）；uint2 无隐式 scalar→pair 转换，不声明标量左重载。
+		// 这里锁定重载解析结果类型，生成代码用到这些表达式时头文件编译即验证。
+		static_assert(std::is_same_v<decltype(2.0f + std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2.0f - std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2.0f * std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2.0f / std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2.0f % std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2 + std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2 - std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2 * std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2 / std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2 % std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2u + std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2u - std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2u * std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2u / std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2u % std::declval<float2>()), float2>);
+		static_assert(std::is_same_v<decltype(2 + std::declval<int2>()), int2>);
+		static_assert(std::is_same_v<decltype(2 - std::declval<int2>()), int2>);
+		static_assert(std::is_same_v<decltype(2 * std::declval<int2>()), int2>);
+		static_assert(std::is_same_v<decltype(2 / std::declval<int2>()), int2>);
+		static_assert(std::is_same_v<decltype(2 % std::declval<int2>()), int2>);
 
 		// ---------- 数学函数 ----------
 		namespace Implementation {
@@ -351,6 +418,8 @@ namespace EntJoy {
 
 		template<typename T>
 		inline T roundDigitsMode(T value, int digits, int mode) {
+			// .NET 8 MathF.Round / Math.Round use the same-width rounding: float multiplies by
+			// 10^digits in float (limit 1e8f, digits 0..6), double in double (limit 1e16, digits 0..15).
 			constexpr int maxDigits = sizeof(T) == sizeof(float) ? 6 : 15;
 			if (digits < 0 || digits > maxDigits)
 				throw ExecutionError{ ExecutionErrorKind::Digits, "Rounding digits are out of range." };
@@ -377,6 +446,31 @@ namespace EntJoy {
 
 		template<typename T>
 		inline T roundDigits(T value, int digits) { return roundDigitsMode(value, digits, 0); }
+
+		template<typename T, typename U>
+		inline T unsignedRightShift(T value, U shift) {
+			using Unsigned = std::conditional_t<sizeof(T) <= 4, uint32_t, uint64_t>;
+			unsigned count = static_cast<unsigned>(shift) & (sizeof(T) * 8u - 1u);
+			return static_cast<T>(static_cast<Unsigned>(value) >> count);
+		}
+
+		inline uint32_t asuint(float f) { return std::bit_cast<uint32_t>(f); }
+		inline uint2 asuint(const float2& v) { return uint2(asuint(v.x), asuint(v.y)); }
+
+		// C# `(uint)(float expression)` on x64 truncates through a 64-bit integer and keeps
+		// the low 32 bits; NaN converts to 0 and values outside int64 also yield 0. Match
+		// that in the C++ mirror instead of relying on an undefined out-of-range cast.
+		inline uint32_t hashFloatToUint(float value) {
+			if (std::isnan(value) || value >= 9223372036854775808.0f || value < -9223372036854775808.0f)
+				return 0;
+			return static_cast<uint32_t>(static_cast<int64_t>(value));
+		}
+		inline uint32_t hash(const float2& v) {
+			return hashFloatToUint(v.x * 0x9e3779b9u) ^ hashFloatToUint(v.y * 0x85ebca77u);
+		}
+		inline uint32_t hash(const int2& v) {
+			return (static_cast<uint32_t>(v.x) * 0x9e3779b9u) ^ (static_cast<uint32_t>(v.y) * 0x85ebca77u);
+		}
 
 		inline float2::float2(const int2& v) { x = static_cast<float>(v.x); y = static_cast<float>(v.y); }
 		inline float2::float2(const uint2& v) { x = static_cast<float>(v.x); y = static_cast<float>(v.y); }

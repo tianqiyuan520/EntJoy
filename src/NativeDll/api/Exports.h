@@ -61,8 +61,9 @@ JOB_API uint64_t JobSystem_GetEcsLayout(int index);
 
     // 注册托管 Persistent 分配器回调（NativeContainers.h 的 UnsafeList 扩容/释放走托管侧，
     // 杜绝原生 free 内部指针导致的堆损坏）。alloc/free 参数为 C# 侧函数指针（cdecl）。
-    typedef void* (*PersistentAllocCallback)(int32_t size);
-    typedef void  (*PersistentFreeCallback)(void* ptr);
+    // 分配回调接收元素对齐（字节）并写出 owner token；释放回调回传同一 token。
+typedef void* (*PersistentAllocCallback)(int32_t size, int32_t alignment, uint64_t* outOwnerToken);
+typedef void  (*PersistentFreeCallback)(void* ptr, uint64_t ownerToken);
     JOB_API void JobSystem_RegisterPersistentAllocator(PersistentAllocCallback alloc, PersistentFreeCallback free);
     JOB_API void JobSystem_RegisterAllocator(int32_t label, PersistentAllocCallback alloc, PersistentFreeCallback free);
 
@@ -149,6 +150,9 @@ JOB_API int JobSystem_TakeLastError(char* buffer, int capacity);
     JOB_API void JobSystem_ReleaseJobContext(void* context);
     JOB_API uint64_t JobSystem_GetCurrentBatchId();
     JOB_API void* JobSystem_CombineDependencies(void** handles, int count);
+    // 枚举组合句柄的传递依赖（不含自身）：outHandles 为 nullptr 时只查询总数；
+    // 写入的每项带一个新引用，调用方用 JobSystem_ReleaseHandle 归还。
+    JOB_API int JobSystem_CollectDependencyHandles(void* handle, void** outHandles, int capacity);
     // 存活句柄 state 数（CreateState 分配 - RecycleState 回收）。诊断/测试用：托管侧据此
     // 断言"组合依赖句柄被确定性回收"（不受 ENTJOY_STATS 门控）。
     JOB_API int64_t JobSystem_GetLiveHandleCount();
